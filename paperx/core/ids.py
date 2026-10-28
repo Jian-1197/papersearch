@@ -1,0 +1,253 @@
+"""Unified identifier handling.
+
+The two upstream projects each normalised a *different* subset of the same
+problem and neither reused the other:
+
+* paper-search-mcp had 'utils.extract_doi' -- one regex, nothing else.
+* arxiv-mcp-server had 'arxiv_ids.py' -- thorough, but arXiv-only.
+
+This module is the single place that answers "what did the user point at?".
+It normalises arXiv / DOI / PMID / PMCID / OpenAlex IDs and keeps the
+provider-specific canonical form so callers never re-derive it.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Optional
+
+ARXIV = "arxiv"
+DOI = "doi"
+PMID = "pmid"
+PMCID = "pmcid"
+OPENALEX = "openalex"
+UNKNOWN = "unknown"
+
+# --------------------------------------------------------------------------
+# arXiv
+# --------------------------------------------------------------------------
+
+# New-style (2406.13155[v3]) and old-style (hep-th/9901001[v2]) identifiers.
+_ARXIV_RE = re.compile(
+    r"^(?P<stem>"
+    r"\d{4}\.\d{4,5}"
+    r"|[a-z][a-z\-]*(?:\.[a-z]{2})?(?:/[a-z\-]+)?/\d{7}"
+    r")(?P<version>v\d+)?$",
+    re.IGNORECASE,
+)
+_ARXIV_PREFIX_RE = re.compile(r"^arxiv:", re.IGNORECASE)
+_ARXIV_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?arxiv\.org/(?:abs|pdf|html)/([^?#]+?)(?:\.pdf)?/?$",
+    re.IGNORECASE,
+)
+
+# --------------------------------------------------------------------------
+# DOI
+# --------------------------------------------------------------------------
+
+_DOI_RE = re.compile(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+")
+_DOI_URL_RE = re.compile(
+    r"^(?:https?://)?(?:dx\.)?doi\.org/(10\.[^\s]+)$", re.IGNORECASE
+)
+_DOI_PREFIX_RE = re.compile(r"^doi:\s*", re.IGNORECASE)
+
+# --------------------------------------------------------------------------
+# PubMed
+# --------------------------------------------------------------------------
+
+_PMID_RE = re.compile(r"^pmid:\s*(\d{1,9})$", re.IGNORECASE)
+_PMID_BARE_RE = re.compile(r"^(\d{1,9})$")
+_PMCID_RE = re.compile(r"^(?:pmcid:\s*)?(PMC\d{1,9})$", re.IGNORECASE)
+_PMC_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/(PMC\d+)/?",
+    re.IGNORECASE,
+)
+
+# --------------------------------------------------------------------------
+# OpenAlex
+# --------------------------------------------------------------------------
+
+_OPENALEX_RE = re.compile(r"^(?:openalex:\s*)?(W\d{4,12})$", re.IGNORECASE)
+_OPENALEX_URL_RE = re.compile(
+    r"^(?:https?://)?(?:api\.)?openalex\.org/(?:works/)?(W\d{4,12})/?$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PaperId:
+    """A parsed identifier.
+
+    Attributes:
+        kind: One of the module-level kind constants.
+        value: Canonical, provider-ready form (bare arXiv stem, bare DOI,
+            bare numeric PMID, 'PMC123', or 'W123').
+        version: arXiv version suffix as 'v3' (lowercase), else None.
+        raw: The caller's original string, whitespace-stripped.
+
+    'value' never carries a version suffix; 'version' holds it separately so
+    that a versioned and a bare request resolve to the same record.
+    """
+
+    kind: str
+    value: str
+    version: Optional[str] = None
+    raw: str = ""
+
+    @property
+    def is_known(self) -> bool:
+        return self.kind != UNKNOWN
+
+    @property
+    def versioned(self) -> str:
+        """Value with the version suffix re-attached (arXiv only)."""
+        return f"{self.value}{self.version}" if self.version else self.value
+
+    @property
+    def filesystem_stem(self) -> str:
+        """Flat on-disk stem, safe for every kind.
+
+        Legacy arXiv IDs contain '/', which would create an uncreated parent
+        directory; 'arxiv_ids.filesystem_arxiv_stem' solved this with '__' and
+        the LaTeX cache already used the same convention, so it is kept.
+        """
+        return self.value.replace("/", "__")
+
+    def __str__(self) -> str:  # pragma: no cover - convenience only
+        return f"{self.kind}:{self.versioned}"
+
+
+def parse_arxiv(raw: str) -> Optional[PaperId]:
+    """Parse an arXiv id or arXiv abs/pdf/html URL. Returns None if invalid."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+
+    # Drop query/fragment BEFORE URL matching: the URL pattern is anchored with
+    # '$', so a trailing '?context=cs' made the whole match fail and the string
+    # fell through to UNKNOWN.
+    text = text.split("?", 1)[0].split("#", 1)[0].strip()
+
+    url = _ARXIV_URL_RE.match(text)
+    if url:
+        text = url.group(1).strip()
+    text = _ARXIV_PREFIX_RE.sub("", text).strip()
+    text = text[:-4] if text.lower().endswith(".pdf") else text
+
+    match = _ARXIV_RE.match(text.strip("/"))
+    if not match:
+        return None
+    version = match.group("version")
+    return PaperId(
+        kind=ARXIV,
+        value=match.group("stem"),
+        version=version.lower() if version else None,
+        raw=raw.strip(),
+    )
+
+
+def parse_doi(raw: str) -> Optional[PaperId]:
+    """Parse a DOI, doi: URI, or doi.org URL."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+
+    url = _DOI_URL_RE.match(text)
+    if url:
+        text = url.group(1)
+    text = _DOI_PREFIX_RE.sub("", text).strip()
+
+    match = _DOI_RE.search(text)
+    if not match:
+        return None
+    # Sentence punctuation commonly trails a DOI pasted from prose.
+    value = match.group(0).rstrip(".,;)")
+    return PaperId(kind=DOI, value=value, raw=raw.strip())
+
+
+def parse_pmid(raw: str) -> Optional[PaperId]:
+    """Parse 'pmid:123', a bare integer, or a PMC article URL."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+
+    pmc = _PMC_URL_RE.match(text)
+    if pmc:
+        return PaperId(kind=PMCID, value=pmc.group(1).upper(), raw=raw.strip())
+
+    prefixed = _PMID_RE.match(text)
+    if prefixed:
+        return PaperId(kind=PMID, value=prefixed.group(1), raw=raw.strip())
+    if _PMID_BARE_RE.match(text):
+        return PaperId(kind=PMID, value=text, raw=raw.strip())
+    return None
+
+
+def parse_pmcid(raw: str) -> Optional[PaperId]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    url = _PMC_URL_RE.match(text)
+    if url:
+        text = url.group(1)
+    match = _PMCID_RE.match(text)
+    if not match:
+        return None
+    return PaperId(kind=PMCID, value=match.group(1).upper(), raw=raw.strip())
+
+
+def parse_openalex(raw: str) -> Optional[PaperId]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    url = _OPENALEX_URL_RE.match(text)
+    if url:
+        return PaperId(kind=OPENALEX, value=url.group(1).upper(), raw=raw.strip())
+    match = _OPENALEX_RE.match(text)
+    if not match:
+        return None
+    return PaperId(kind=OPENALEX, value=match.group(1).upper(), raw=raw.strip())
+
+
+def parse_id(raw: str) -> PaperId:
+    """Parse any supported identifier.
+
+    Precedence is deliberate: URL/DOI forms are unambiguous, an arXiv id is
+    checked before a bare integer (which could be a PMID) because arXiv ids
+    contain a dot and can never be confused with one.
+
+    Anything unrecognised comes back as kind=UNKNOWN with the stripped raw
+    string as its value, so callers can still use it as a free-text query.
+    """
+    if not isinstance(raw, str):
+        raise TypeError("identifier must be a string")
+
+    for parser in (parse_doi, parse_arxiv, parse_pmcid, parse_openalex, parse_pmid):
+        parsed = parser(raw)
+        if parsed is not None:
+            return parsed
+
+    return PaperId(kind=UNKNOWN, value=raw.strip(), raw=raw.strip())
+
+
+def extract_doi(text: str) -> str:
+    """Return the first DOI found anywhere in arbitrary text, or ''.
+
+    Kept as a free function because upstream connectors call it on abstracts,
+    titles and URLs rather than on a clean identifier.
+    """
+    if not text:
+        return ""
+    match = _DOI_RE.search(text)
+    return match.group(0).rstrip(".,;)") if match else ""

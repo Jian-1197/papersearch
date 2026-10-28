@@ -1,0 +1,129 @@
+---
+name: paperx
+description: 需要搜索、下载、深读学术论文时使用——多源并发搜索（arXiv/Crossref/OpenAlex 等 8 源）、下载 PDF/LaTeX/HTML、读取 arXiv 完整 LaTeX 源码与插图渲染、提取 HTML 表格、生成 BibTeX/RIS 引用、查引文图（谁引用了它/它引用了谁）、批量检索、主题订阅追踪新论文。适用于用户给出 arXiv id、DOI、PMID/PMCID，或要求"找论文""下载这篇""读原文/看表格/渲染插图""生成引用""谁引用了这篇""批量搜一批关键词"的任务。
+---
+
+# paperx 学术文献 CLI
+
+## 前置检查
+
+```bash
+paperx --version
+paperx sources          # 查看可用源、host 及是否需要 key
+paperx config list      # 确认 email 是否已配置
+```
+
+- **未配置 `email` 时，DOI 论文会跳过 Unpaywall**（表现类似无开放版本）。首次使用提示用户配置：
+  ```bash
+  paperx config set email you@example.org
+  ```
+- 若 `paperx` 命令不存在，不要自行执行安装，把安装命令给用户。
+
+## 常用命令
+
+```bash
+# ⚠ 同一时刻只跑一个 paperx 进程（见「注意事项」）
+
+# 搜索
+paperx search "attention is all you need" -s arxiv,crossref -n 5
+paperx search "graph neural networks" --year 2024 --fields title,doi,year
+paperx search "gnn" --json
+paperx search "gnn" --fail-on-source-error          # 有源失败时退出 3
+
+# 批量检索（几十条查询用这个，不要循环调 search）
+paperx search-batch queries.json -o results.json
+paperx search-batch queries.json -o results.json --fresh
+
+# 下载到本地缓存（默认同时尝试 latex + html + pdf）
+paperx fetch 1706.03762
+paperx fetch 10.1038/nature12373 --pdf --json
+paperx fetch 1706.03762 --pdf -f                    # 忽略缓存强制重取
+
+# 深读 arXiv：LaTeX 源码（默认，无损保留表格/公式/引用）
+paperx tex 1706.03762                               # 拼接后的完整 LaTeX 源码
+paperx tex 1706.03762 --files                       # 包内文件与图片清单（vector/raster）
+paperx tex 1706.03762 --render 2 --output fig2.png  # 将第 2 张矢量图渲染为 PNG
+paperx tex 1706.03762 --offset 12000                # 分页续读
+paperx tex 1706.03762 --extract ./src               # 解包到目录
+
+# 深读 arXiv：HTML 渲染（展开后的矩形表格与图片 URL）
+paperx html 1706.03762                              # Markdown 投影
+paperx html 1706.03762 --table 2                    # 按序号/id/标题片段提取单表
+paperx html 1706.03762 --files                      # 表格与图片清单
+paperx html 1706.03762 --raw                        # 原始 HTML
+
+# 引用与引文图
+paperx cite 1706.03762 10.1038/nature12373          # BibTeX（可选 --format ris）
+paperx graph 1706.03762 --references                # 它引用了谁（默认）
+paperx graph 1706.03762 --cited-by -n 10            # 谁引用了它
+paperx graph 10.1038/nature12373 --cited-by --filter "from_publication_date:2024-01-01"
+
+# 主题订阅、缓存维护与配置
+paperx watch add "diffusion models" -s arxiv
+paperx watch check
+paperx store stats
+paperx store gc -y                                  # 不加 -y 为干跑
+```
+
+## 读论文路由
+
+**先 `tex`，取表格精确数字用 `html --table N`，非 arXiv 或无源码回退 `fetch --pdf --json`。**
+
+| 需求 | 推荐命令 | 说明 |
+|---|---|---|
+| 正文、公式、引用 | `paperx tex <arxiv-id>` | 自动拼接 `\input`，表格/公式/`\cite` 无损 |
+| **表格行列数值** | `paperx html <arxiv-id> --table N` | 已展开 `rowspan`/`colspan`；拿不准序号先 `--files` |
+| 查看矢量插图 | `paperx tex <arxiv-id> --files` → `--render N` | `kind=vector` 的 PDF/EPS 必须渲染成 PNG 再看 |
+| 图片链接 / 补全缺表 | `paperx html <arxiv-id> --files` | 给绝对 URL；部分论文 HTML 表格比源码更全 |
+| 非 arXiv / 无源码 | `paperx fetch <id> --pdf --json` | 从返回的 `artifacts.pdf.path` 直接读 PDF |
+
+- `html --files` 标为 `size=image`（正文显示 `[table published as an image; no extractable cells]`）表示图片型表格，需回到 `tex` 或 PDF 查看。
+- `html` 正文里的 `[[latex-error: ...]]` 表示 LaTeXML 渲染失败，以 `tex` 原文为准。
+
+## 批量检索（`search-batch`）
+
+输入支持 JSON 数组或 JSONL，每项为字符串或对象：
+
+```json
+[
+  {"id": "q1", "query": "multi-organ segmentation", "sources": ["arxiv", "openalex"], "limit": 8, "year": 2024, "timeout": 45},
+  "segment anything medical"
+]
+```
+
+- 允许字段：`id`、`query`、`sources`、`limit`、`year`、`timeout`（未知字段会报错；省略 `id` 自动编号）。
+- 每条完成后原子落盘；重跑时仅复用**全局配置与该项选项完全一致且上次成功**的结果，失败项自动重试；加 `--fresh` 强制全量重跑。
+
+## 标识符与退出码
+
+- **支持标识符**：arXiv（`1706.03762`、`1706.03762v3`、`hep-th/9901001`、`arxiv.org` URL）、DOI（`10.1038/...`、`doi:...`、`doi.org` URL）、PMID（裸数字）、PMCID（`PMC...`）、OpenAlex（`W...`）。
+- **仅 arXiv 支持 `tex` / `html`**；`graph` 仅接受 DOI / arXiv ID / OpenAlex W-ID（不接受标题）。
+- **退出码**：`0` 成功（含零结果）｜`1` 用法/输入错误｜`2` 未找到或格式不可用｜`3` 部分源失败（`search --fail-on-source-error` 或 `search-batch`）｜`130` 中断。
+- `--json` 写在子命令前后均可；用 `--fields` 直接筛列，无需 `jq`。
+
+## 注意事项与已知陷阱
+
+1. **严禁同时运行多个 `paperx` 进程**（最重要）：限流在进程内生效，多终端并行跑 `search`/`fetch` 或脚本里循环 `subprocess` 会突破 arXiv 3 秒 IP 限制，导致 429 或封 IP。多查询一律用 `paperx search-batch`；多批次串行等待上一批完成。
+2. **Windows PowerShell 5.1 重定向坑**：`>` 默认写 UTF-16 LE，会导致下游 JSON 解析失败。存文件必须用 `| Out-File -Encoding utf8` 或 PowerShell 7。
+3. **`graph --filter` 方向与 CLI flag 相反**：`--references`（它引了谁）/ `--cited-by`（谁引了它）以目标论文为主语；`--filter` 直接透传 OpenAlex 原生语法（如 `cites:W123` 表示引用了 W123 的论文）。
+4. **`tex` 只拉取 LaTeX 一种 artifact**：不会顺带缓存 HTML/PDF；需要全量缓存请显式用 `paperx fetch`。
+5. **arXiv 老论文 `/e-print/` 可能实际是 PDF**：若 `tex` 提示 `is a PDF, not a LaTeX source package`，改用 `html` 或 `fetch --pdf --json`（`fetch --json` 的 `format` 字段由字节魔数判定）。
+6. **单源失败默认不返回非零码**：失败源记录在 `errors`/`warnings`，不影响其它源；脚本需严格判定全成功时加 `--fail-on-source-error`。
+7. **`store gc` 默认干跑**：必须加 `-y` 才实际删除孤儿对象。
+8. **`html --table` 序号从 1 开始**：若论文含无编号表，序号可能与标题编号错位，先跑 `--files` 确认。
+
+## 常见报错速查
+
+| 报错 / 现象 | 处理 |
+|---|---|
+| `Unpaywall was not queried` | 执行 `paperx config set email ...` 后重试 |
+| `core` 缺失 + 429 | 等 1 分钟，或配置 `core_api_key` |
+| `no artifact available` | 跑 `paperx fetch <id>` 看详细回退报告（区分付费墙、缺邮箱或无效 ID） |
+| `LaTeX source / HTML rendering is only available for arXiv papers` | 正常：非 arXiv 改用 `paperx fetch <id> --pdf --json` |
+| `is a PDF, not a LaTeX source package` / `no .tex files` / `has no LaTeX source` | 改用 `paperx html <id>` 或 `paperx fetch <id> --pdf --json` |
+| `no table matching` | 按提示列表改用 `--table <id>` 或先跑 `--files` |
+| preprint 的 `graph --references` 为空 | 换该论文正式出版版本的 DOI 重查 |
+
+## 参数纪律
+
+不要凭记忆猜参数或字段名。完整 `--help` 与 JSON 返回结构见同目录 [reference.md](reference.md)，不确定时直接运行 `paperx <command> --help`。

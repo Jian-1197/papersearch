@@ -1,0 +1,368 @@
+"""Offline tests for resumable batch searching."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from paperx.cli import search_batch
+from paperx.cli.search_batch import BatchInputError, load_queries, run_batch
+from paperx.core.config import DEFAULT_SOURCES
+from paperx.core.model import Paper
+from paperx.sources import SearchResult
+
+
+def write_input(path: Path, value: Any, *, jsonl: bool = False) -> Path:
+    if jsonl:
+        text = "\n".join(json.dumps(item) for item in value) + "\n"
+    else:
+        text = json.dumps(value)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def result(query: str = "", title: str = "A paper", **kwargs: Any) -> SearchResult:
+    return SearchResult(
+        papers=[Paper(title=title, source="arxiv")],
+        per_source={"arxiv": 1},
+        query=query,
+        **kwargs,
+    )
+
+
+class TestInput:
+    def test_json_array_strings_get_default_ids_and_options(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["first", " second "])
+        queries = load_queries(path, sources="arxiv,crossref", limit=4, timeout=12)
+        assert [item["id"] for item in queries] == ["q001", "q002"]
+        assert queries[0] == {
+            "id": "q001",
+            "query": "first",
+            "sources": ["arxiv", "crossref"],
+            "limit": 4,
+            "year": None,
+            "timeout": 12.0,
+            "cache_key": queries[0]["cache_key"],
+        }
+        assert queries[0]["cache_key"] != queries[1]["cache_key"]
+
+    def test_jsonl_objects_accept_source_string_array_and_overrides(self, tmp_path: Path):
+        path = write_input(
+            tmp_path / "queries.jsonl",
+            [
+                {"id": "custom", "query": "one", "sources": "arxiv, crossref"},
+                {"query": "two", "sources": ["openalex"], "limit": 2, "year": 2024, "timeout": 3.5},
+            ],
+            jsonl=True,
+        )
+        queries = load_queries(path)
+        assert queries[0]["sources"] == ["arxiv", "crossref"]
+        assert queries[0]["limit"] == 10
+        assert queries[0]["timeout"] == 60.0
+        assert queries[1] == {
+            "id": "q002",
+            "query": "two",
+            "sources": ["openalex"],
+            "limit": 2,
+            "year": 2024,
+            "timeout": 3.5,
+            "cache_key": queries[1]["cache_key"],
+        }
+
+    @pytest.mark.parametrize(
+        "value, message",
+        [
+            (["  "], "non-empty string query"),
+            ([{"id": "same", "query": "a"}, {"id": "same", "query": "b"}], "duplicate query id"),
+            ([{"query": "a", "limit": 0}], "limit"),
+            ([{"query": "a", "limit": True}], "limit"),
+            ([{"query": "a", "year": 2024.0}], "year"),
+            ([{"query": "a", "timeout": 0}], "timeout"),
+            ([{"query": "a", "timeout": float("inf")}], "timeout"),
+            ([{"query": "a", "sources": []}], "sources"),
+            ([{"query": "a", "sources": "arxiv,arxiv"}], "duplicates"),
+            ([{"query": "a", "sources": "unknown"}], "unknown source"),
+            ([{"query": "a", "extra": 1}], "unknown field"),
+            ([42], "string or an object"),
+        ],
+    )
+    def test_rejects_invalid_entries(self, tmp_path: Path, value: Any, message: str):
+        path = write_input(tmp_path / "bad.json", value)
+        with pytest.raises(BatchInputError, match=message):
+            load_queries(path)
+
+    def test_invalid_jsonl_reports_line(self, tmp_path: Path):
+        path = tmp_path / "bad.jsonl"
+        path.write_text('"valid"\n{not json}\n', encoding="utf-8")
+        with pytest.raises(BatchInputError, match="line 2"):
+            load_queries(path)
+
+
+class TestExecution:
+    def test_serial_calls_use_existing_signature_and_save_results(self, tmp_path: Path):
+        path = write_input(
+            tmp_path / "queries.json",
+            [
+                {"query": "one", "sources": "arxiv", "year": 2023},
+                {"query": "two", "sources": ["crossref"], "limit": 3, "timeout": 7},
+            ],
+        )
+        output = tmp_path / "nested" / "results.json"
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append((query, sources, kwargs))
+            return result(query, title=query)
+
+        payload = run_batch(path, output, limit=5, timeout=11, search_fn=fake_search)
+        assert calls == [
+            ("one", ["arxiv"], {"limit": 5, "timeout": 11.0, "year": 2023}),
+            ("two", ["crossref"], {"limit": 3, "timeout": 7.0}),
+        ]
+        assert [entry["status"] for entry in payload["queries"]] == ["ok", "ok"]
+        assert payload["failed"] == 0
+        assert payload["source_errors"] == {}
+        assert payload["stats"]["papers"] == 2
+        assert json.loads(output.read_text(encoding="utf-8")) == payload
+        assert payload["schema_version"] == 1
+        assert len(payload["config_fingerprint"]) == 64
+
+    def test_defaults_match_single_search_cli(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one"])
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append((query, sources, kwargs))
+            return SearchResult(query=query)
+
+        run_batch(path, tmp_path / "out.json", search_fn=fake_search)
+        assert calls == [("one", list(DEFAULT_SOURCES), {"limit": 10, "timeout": 60.0})]
+
+    def test_exception_marks_one_error_and_continues(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one", "two", "three"])
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append(query)
+            if query == "two":
+                raise RuntimeError("offline failure")
+            return result(query)
+
+        payload = run_batch(path, tmp_path / "out.json", search_fn=fake_search)
+        assert calls == ["one", "two", "three"]
+        assert [entry["status"] for entry in payload["queries"]] == ["ok", "error", "ok"]
+        assert payload["queries"][1]["error"] == "RuntimeError: offline failure"
+        assert payload["queries"][1]["papers"] == []
+        assert payload["failed"] == payload["stats"]["failed"] == 1
+        assert payload["stats"]["completed"] == 3
+
+    def test_source_failure_is_not_empty_success_and_keeps_diagnostics(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one"])
+
+        def fake_search(query, sources, **kwargs):
+            return SearchResult(
+                papers=[Paper(title="partial", source="arxiv")],
+                per_source={"arxiv": 1, "crossref": 0},
+                errors={"crossref": "TimeoutError: timed out"},
+                query=query,
+            )
+
+        payload = run_batch(path, tmp_path / "out.json", search_fn=fake_search)
+        entry = payload["queries"][0]
+        assert entry["status"] == "error"
+        assert len(entry["papers"]) == 1
+        assert entry["errors"] == {"crossref": "TimeoutError: timed out"}
+        assert payload["failed"] == 1
+        assert payload["source_errors"] == {"q001": entry["errors"]}
+        assert payload["stats"]["papers"] == 1
+        assert payload["stats"]["source_errors"] == 1
+
+
+class TestResume:
+    def test_success_is_cached_and_resume_does_not_search(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one", "two"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append(query)
+            return result(query)
+
+        first = run_batch(path, output, search_fn=fake_search)
+        second = run_batch(path, output, search_fn=fake_search)
+        assert calls == ["one", "two"]
+        assert first["stats"]["ok"] == 2
+        assert [entry["status"] for entry in second["queries"]] == ["cached", "cached"]
+        assert second["stats"]["cached"] == second["stats"]["completed"] == 2
+
+    def test_zero_result_success_is_cached(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["none"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append(query)
+            return SearchResult(query=query, per_source={"arxiv": 0})
+
+        run_batch(path, output, search_fn=fake_search)
+        resumed = run_batch(path, output, search_fn=fake_search)
+        assert calls == ["none"]
+        assert resumed["queries"][0]["status"] == "cached"
+        assert resumed["failed"] == 0
+
+    def test_error_is_retried_while_success_is_cached(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["bad", "good"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def failing(query, sources, **kwargs):
+            calls.append(query)
+            if query == "bad":
+                raise RuntimeError("try again")
+            return result(query)
+
+        run_batch(path, output, search_fn=failing)
+
+        def succeeding(query, sources, **kwargs):
+            calls.append(query)
+            return result(query)
+
+        resumed = run_batch(path, output, search_fn=succeeding)
+        assert calls == ["bad", "good", "bad"]
+        assert [entry["status"] for entry in resumed["queries"]] == ["ok", "cached"]
+        assert resumed["failed"] == 0
+
+    def test_source_error_is_also_retried(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def failing(query, sources, **kwargs):
+            calls.append(query)
+            return SearchResult(query=query, errors={"arxiv": "boom"})
+
+        run_batch(path, output, search_fn=failing)
+        resumed = run_batch(path, output, search_fn=lambda *args, **kwargs: result("one"))
+        assert calls == ["one"]
+        assert resumed["queries"][0]["status"] == "ok"
+
+    def test_global_config_mismatch_forces_new_search(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append(kwargs)
+            return result(query)
+
+        old = run_batch(path, output, limit=10, search_fn=fake_search)
+        new = run_batch(path, output, limit=11, search_fn=fake_search)
+        assert len(calls) == 2
+        assert old["config_fingerprint"] != new["config_fingerprint"]
+        assert new["queries"][0]["status"] == "ok"
+        assert new["queries"][0]["options"]["limit"] == 11
+
+    def test_changed_item_options_do_not_reuse_cache(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", [{"query": "one", "limit": 2}])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append(kwargs["limit"])
+            return result(query)
+
+        run_batch(path, output, search_fn=fake_search)
+        write_input(path, [{"query": "one", "limit": 3}])
+        run_batch(path, output, search_fn=fake_search)
+        assert calls == [2, 3]
+
+    def test_changed_query_with_same_id_does_not_reuse_cache(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", [{"id": "x", "query": "old"}])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append(query)
+            return result(query)
+
+        run_batch(path, output, search_fn=fake_search)
+        write_input(path, [{"id": "x", "query": "new"}])
+        run_batch(path, output, search_fn=fake_search)
+        assert calls == ["old", "new"]
+
+    def test_resume_false_forces_rerun(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one", "two"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append(query)
+            return result(query)
+
+        run_batch(path, output, search_fn=fake_search)
+        forced = run_batch(path, output, resume=False, search_fn=fake_search)
+        assert calls == ["one", "two", "one", "two"]
+        assert [entry["status"] for entry in forced["queries"]] == ["ok", "ok"]
+
+    def test_keyboard_interrupt_preserves_completed_and_pending(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one", "two", "three"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def interrupted(query, sources, **kwargs):
+            calls.append(query)
+            if query == "two":
+                raise KeyboardInterrupt
+            return result(query)
+
+        with pytest.raises(KeyboardInterrupt):
+            run_batch(path, output, search_fn=interrupted)
+        saved = json.loads(output.read_text(encoding="utf-8"))
+        assert calls == ["one", "two"]
+        assert [entry["status"] for entry in saved["queries"]] == ["ok", "pending", "pending"]
+        assert saved["stats"]["completed"] == 1
+
+        def succeeding(query, sources, **kwargs):
+            calls.append(query)
+            return result(query)
+
+        resumed = run_batch(path, output, search_fn=succeeding)
+        assert calls == ["one", "two", "two", "three"]
+        assert [entry["status"] for entry in resumed["queries"]] == ["cached", "ok", "ok"]
+
+
+class TestPersistence:
+    def test_saves_after_each_item(self, tmp_path: Path, monkeypatch):
+        path = write_input(tmp_path / "queries.json", ["one", "two"])
+        snapshots = []
+        real_save = search_batch._atomic_save
+
+        def recording_save(destination, document):
+            snapshots.append([entry["status"] for entry in document["queries"]])
+            real_save(destination, document)
+
+        monkeypatch.setattr(search_batch, "_atomic_save", recording_save)
+        run_batch(path, tmp_path / "out.json", search_fn=lambda *args, **kwargs: result())
+        assert snapshots == [["ok", "pending"], ["ok", "ok"]]
+
+    def test_failed_replace_keeps_old_file_and_cleans_temp(self, tmp_path: Path, monkeypatch):
+        path = write_input(tmp_path / "queries.json", ["one"])
+        output = tmp_path / "out.json"
+        output.write_text('{"old": true}\n', encoding="utf-8")
+        before = output.read_bytes()
+
+        def fail_replace(source, destination):
+            assert Path(source).parent == output.parent
+            assert Path(destination) == output
+            raise OSError("simulated replace failure")
+
+        monkeypatch.setattr(search_batch.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            run_batch(path, output, resume=False, search_fn=lambda *args, **kwargs: result())
+        assert output.read_bytes() == before
+        assert list(output.parent.glob("*.tmp")) == []
+        assert list(output.parent.glob(".*.tmp")) == []

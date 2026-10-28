@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+.venv/
+.paperx/
+.pytest_cache/
+.pytest_basetemp/
+.pytest_tmp/
+.pytest_temproot/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db
+# pytest's tmp-path root when TMP happens to resolve inside the workspace.
+pytest-of-*/
+

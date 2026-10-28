@@ -1,0 +1,192 @@
+"""Europe PMC -- biomedical literature, plus its open-access full-text links.
+
+Ported from paper-search-mcp. Beyond the usual three changes, one upstream bug
+is fixed: the connector's own docstring promised a 'max: 1000' page size while
+the code sent 'pageSize' straight through. The value is now clamped here, and
+the loop also stops at 'limit' -- upstream could return more records than the
+caller asked for when the API ignored pageSize.
+
+Requests go through 'BaseSource._get_retrying': Europe PMC was observed
+returning a transient 5xx in live testing, and a single unretried failure used
+to drop this source out of a concurrent search entirely.
+
+Europe PMC is the best free source for PubMed/PMC identity because every record
+carries pmid, pmcid and often a direct 'fullTextUrlList' PDF, which is exactly
+what the fetch layer's fallback chain wants. That metadata is preserved in
+'extra' and in the canonical paper_id prefix (PMID:/PMC...).
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any, Optional
+
+from ..core.ids import extract_doi
+from ..core.model import Paper
+from .base import BaseSource
+
+logger = logging.getLogger(__name__)
+
+
+class EuropePMCSearcher(BaseSource):
+    """Searcher for Europe PMC."""
+
+    name = "europepmc"
+    BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+    ACCEPT = "application/json"
+
+    #: Europe PMC honours pageSize up to 1000; this endpoint's documented
+    #: default is 25, so the clamp is what makes 'limit' mean anything.
+    MAX_PAGE_SIZE = 1000
+
+    def search(self, query: str, *, limit: int = 10, **kwargs: Any) -> list[Paper]:
+        """Search Europe PMC.
+
+        Args:
+            query: Europe PMC query syntax (free text works).
+            limit: Maximum records to return, clamped to 1000.
+            **kwargs: 'year', 'has_fulltext', 'open_access', 'source'
+                (MED / PMC / AGR / ...) and 'sort'.
+
+        Raises:
+            requests.RequestException: on transport failure or non-2xx.
+        """
+        wanted = max(1, min(int(limit), self.MAX_PAGE_SIZE))
+        params: dict[str, Any] = {
+            "query": query,
+            "pageSize": wanted,
+            "format": "json",
+            "resultType": "core",
+        }
+        if kwargs.get("year"):
+            params["year"] = kwargs["year"]
+        for flag in ("has_fulltext", "open_access"):
+            if flag in kwargs:
+                params[flag] = "y" if kwargs[flag] else "n"
+        if kwargs.get("source"):
+            params["source"] = kwargs["source"]
+        if kwargs.get("sort"):
+            params["sort"] = kwargs["sort"]
+
+        response = self._get_retrying("/search", params=params)
+        response.raise_for_status()
+        data = response.json()
+
+        papers: list[Paper] = []
+        for item in data.get("resultList", {}).get("result", []):
+            try:
+                paper = self._parse_item(item)
+            except Exception as exc:
+                logger.warning("Error parsing Europe PMC item: %s", exc)
+                continue
+            if paper is not None:
+                papers.append(paper)
+            if len(papers) >= wanted:
+                break
+        return papers
+
+    def _parse_item(self, item: dict[str, Any]) -> Optional[Paper]:
+        """Map one Europe PMC result to a Paper."""
+        paper_id = item.get("id", "")
+        if not paper_id:
+            return None
+
+        id_type = item.get("source", "")
+        # Canonicalise the identifier so the same paper from PubMed and from PMC
+        # does not become two records downstream.
+        if id_type == "MED":
+            paper_id = f"PMID:{paper_id}"
+        elif id_type == "PMC" and not paper_id.startswith("PMC"):
+            paper_id = f"PMC{paper_id}"
+
+        title = (item.get("title", "") or "").strip()
+        if not title:
+            return None
+
+        authors: list[str] = []
+        author_list = item.get("authorList", {}).get("author", [])
+        if isinstance(author_list, list):
+            for author in author_list:
+                if isinstance(author, dict):
+                    full_name = author.get("fullName", "")
+                    if full_name:
+                        authors.append(full_name)
+                elif isinstance(author, str):
+                    authors.append(author)
+        elif isinstance(author_list, str):
+            authors = [author_list]
+
+        abstract = item.get("abstractText", "") or ""
+        doi = item.get("doi", "") or item.get("doiId", "")
+        if not doi and abstract:
+            doi = extract_doi(abstract)
+
+        pub_date = None
+        pub_year = item.get("pubYear")
+        if pub_year:
+            pub_month = str(item.get("pubMonth", "1")).zfill(2)
+            pub_day = str(item.get("pubDay", "1")).zfill(2)
+            try:
+                pub_date = datetime.strptime(f"{pub_year}-{pub_month}-{pub_day}", "%Y-%m-%d")
+            except ValueError:
+                try:
+                    pub_date = datetime.strptime(str(pub_year), "%Y")
+                except ValueError:
+                    pub_date = None
+
+        landing_url = ""
+        pdf_url = ""
+        urls = item.get("fullTextUrlList", {}).get("fullTextUrl", [])
+        entries = urls if isinstance(urls, list) else [urls] if isinstance(urls, dict) else []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            style = entry.get("documentStyle", "")
+            value = entry.get("url", "")
+            if style == "html" and not landing_url:
+                landing_url = value
+            elif style == "pdf" and not pdf_url:
+                pdf_url = value
+
+        if not landing_url:
+            if doi:
+                landing_url = f"https://doi.org/{doi}"
+            elif id_type == "MED":
+                landing_url = f"https://pubmed.ncbi.nlm.nih.gov/{paper_id.removeprefix('PMID:')}/"
+            elif id_type == "PMC":
+                landing_url = (
+                    "https://www.ncbi.nlm.nih.gov/pmc/articles/"
+                    f"{paper_id.removeprefix('PMC')}/"
+                )
+
+        keywords: list[str] = []
+        keyword_list = item.get("keywordList", {}).get("keyword", [])
+        if isinstance(keyword_list, list):
+            keywords = [kw for kw in keyword_list if isinstance(kw, str)]
+        elif isinstance(keyword_list, str):
+            keywords = [keyword_list]
+
+        journal_title = item.get("journalTitle", "")
+        return Paper(
+            paper_id=paper_id,
+            title=title,
+            authors=authors,
+            abstract=abstract,
+            url=landing_url,
+            pdf_url=pdf_url,
+            published_date=pub_date,
+            source=self.name,
+            categories=[journal_title] if journal_title else [],
+            keywords=keywords[:10],
+            doi=doi,
+            citations=item.get("citedByCount", 0),
+            extra={
+                "journal": journal_title,
+                "issn": item.get("journalISSN", ""),
+                "is_open_access": item.get("isOpenAccess", "N") == "Y",
+                "open_access_licence": item.get("openAccessLicence", ""),
+                "pmid": item.get("pmid", ""),
+                "pmcid": item.get("pmcid", ""),
+            },
+        )

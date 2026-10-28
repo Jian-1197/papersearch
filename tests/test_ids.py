@@ -1,0 +1,135 @@
+"""Identifier normalisation: the contract every layer depends on."""
+
+from __future__ import annotations
+
+import pytest
+
+from paperx.core.ids import (
+    ARXIV,
+    DOI,
+    OPENALEX,
+    PMCID,
+    PMID,
+    UNKNOWN,
+    extract_doi,
+    parse_id,
+)
+
+
+class TestArxiv:
+    @pytest.mark.parametrize(
+        "raw,value,version",
+        [
+            ("2406.13155", "2406.13155", None),
+            ("2406.13155v3", "2406.13155", "v3"),
+            ("  2406.13155V7  ", "2406.13155", "v7"),
+            ("arxiv:2406.13155", "2406.13155", None),
+            ("arXiv:2406.13155v2", "2406.13155", "v2"),
+            ("https://arxiv.org/abs/2406.13155", "2406.13155", None),
+            ("https://arxiv.org/pdf/2406.13155v3.pdf", "2406.13155", "v3"),
+            ("arxiv.org/html/2406.13155", "2406.13155", None),
+            ("hep-th/9901001", "hep-th/9901001", None),
+            ("hep-th/9901001v2", "hep-th/9901001", "v2"),
+            ("cs.AI/0601001", "cs.AI/0601001", None),
+        ],
+    )
+    def test_valid(self, raw, value, version):
+        parsed = parse_id(raw)
+        assert parsed.kind == ARXIV
+        assert parsed.value == value
+        assert parsed.version == version
+
+    def test_version_separated_from_value(self):
+        """A versioned and a bare request must resolve to one record."""
+        versioned = parse_id("2406.13155v3")
+        bare = parse_id("2406.13155")
+        assert versioned.value == bare.value
+        assert versioned.versioned == "2406.13155v3"
+        assert bare.versioned == "2406.13155"
+        assert versioned.filesystem_stem == bare.filesystem_stem
+
+    def test_legacy_slash_flattened_for_filesystem(self):
+        parsed = parse_id("hep-th/9901001")
+        assert parsed.value == "hep-th/9901001"
+        assert parsed.filesystem_stem == "hep-th__9901001"
+        assert "/" not in parsed.filesystem_stem
+
+    def test_url_with_query_stripped(self):
+        parsed = parse_id("https://arxiv.org/abs/2406.13155?context=cs")
+        assert parsed.kind == ARXIV
+        assert parsed.value == "2406.13155"
+
+
+class TestDoi:
+    @pytest.mark.parametrize(
+        "raw,value",
+        [
+            ("10.1038/nature12373", "10.1038/nature12373"),
+            ("doi:10.1145/3708319", "10.1145/3708319"),
+            ("DOI: 10.1145/3708319", "10.1145/3708319"),
+            ("https://doi.org/10.1038/nature12373", "10.1038/nature12373"),
+            ("http://dx.doi.org/10.1038/nature12373", "10.1038/nature12373"),
+            ("10.1145/3708319.", "10.1145/3708319"),
+        ],
+    )
+    def test_valid(self, raw, value):
+        parsed = parse_id(raw)
+        assert parsed.kind == DOI
+        assert parsed.value == value
+
+    def test_trailing_punctuation_stripped(self):
+        assert parse_id("see 10.1038/nature12373.").value == "10.1038/nature12373"
+        assert parse_id("(10.1038/nature12373)").value == "10.1038/nature12373"
+
+    def test_extract_doi_from_prose(self):
+        text = "As shown previously (doi 10.1145/3708319), the method..."
+        assert extract_doi(text) == "10.1145/3708319"
+        assert extract_doi("no doi here") == ""
+
+
+class TestPubmed:
+    def test_prefixed_pmid(self):
+        assert parse_id("pmid:12345678").kind == PMID
+        assert parse_id("pmid:12345678").value == "12345678"
+
+    def test_bare_integer_is_pmid(self):
+        assert parse_id("12345678").kind == PMID
+
+    def test_pmcid_beats_bare(self):
+        assert parse_id("PMC7654321").kind == PMCID
+        assert parse_id("PMC7654321").value == "PMC7654321"
+
+    def test_pmc_url(self):
+        parsed = parse_id("https://www.ncbi.nlm.nih.gov/pmc/articles/PMC7654321/")
+        assert parsed.kind == PMCID
+
+
+class TestOpenAlex:
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "W2741809807",
+            "openalex:W2741809807",
+            "https://openalex.org/W2741809807",
+            "https://api.openalex.org/works/W2741809807",
+        ],
+    )
+    def test_variants(self, raw):
+        parsed = parse_id(raw)
+        assert parsed.kind == OPENALEX
+        assert parsed.value == "W2741809807"
+
+
+class TestUnknown:
+    def test_free_text_falls_through(self):
+        parsed = parse_id("graph neural networks")
+        assert parsed.kind == UNKNOWN
+        assert parsed.value == "graph neural networks"
+        assert not parsed.is_known
+
+    def test_empty_raises_nothing_but_is_unknown(self):
+        assert parse_id("   ").kind == UNKNOWN
+
+    def test_non_string_rejected(self):
+        with pytest.raises(TypeError):
+            parse_id(12345)  # type: ignore[arg-type]

@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "paperx"
+version = "0.1.0"
+description = "Unified academic paper CLI: multi-source search plus deep arXiv reading."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Jian-1197" }]
+keywords = ["academic", "arxiv", "cli", "literature", "papers"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering",
+]
+
+# 'tex' is the primary way to read a paper, and it cannot show a figure
+# without a rasteriser: many figure files in arXiv source packages are vector
+# PDFs with no extractable text. PyMuPDF is kept as a core dependency so
+# figure rendering works out of the box, while everything else is lazily
+# imported so the core model layer stays lightweight.
+dependencies = ["pymupdf>=1.24"]
+
+[project.optional-dependencies]
+# lxml is deliberately omitted: BeautifulSoup uses Python's stdlib html.parser,
+# avoiding a heavy native dependency and keeping packaging simple.
+search = ["requests>=2.31", "feedparser>=6.0", "beautifulsoup4>=4.12"]
+# pypdf is used by the fetch layer for PDF title verification and degrades
+# cleanly when absent; fetch otherwise reuses 'requests' from 'search'.
+pdf = ["pypdf>=4.0"]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/Jian-1197/papersearch"
+Repository = "https://github.com/Jian-1197/papersearch"
+Issues = "https://github.com/Jian-1197/papersearch/issues"
+
+[project.scripts]
+paperx = "paperx.cli.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["paperx"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
