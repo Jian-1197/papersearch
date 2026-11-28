@@ -65,8 +65,14 @@ class Output:
 
     # -- tables -----------------------------------------------------------
 
-    def table(self, rows: Iterable[Sequence[str]], headers: Sequence[str] | None = None) -> None:
-        """Fixed-width table, truncating cells that would wrap the terminal."""
+    def table(
+        self,
+        rows: Iterable[Sequence[str]],
+        headers: Sequence[str] | None = None,
+        *,
+        truncate_last: bool = True,
+    ) -> None:
+        """Fixed-width table, optionally truncating the last column to terminal width."""
         materialised = [[str(cell) for cell in row] for row in rows]
         if headers:
             materialised.insert(0, [str(h) for h in headers])
@@ -81,17 +87,19 @@ class Output:
 
         # Give the last column whatever space is left rather than truncating it
         # to death: it is usually the title, the one field worth reading.
-        available = _terminal_width(self.stream)
-        overhead = 2 * (columns - 1)
-        budget = max(20, available - overhead)
-        fixed = sum(widths[:-1])
-        if columns > 1 and fixed + widths[-1] > budget:
-            widths[-1] = max(20, budget - fixed)
+        # Callers printing fetchable URLs pass truncate_last=False so links stay intact.
+        if truncate_last:
+            available = _terminal_width(self.stream)
+            overhead = 2 * (columns - 1)
+            budget = max(20, available - overhead)
+            fixed = sum(widths[:-1])
+            if columns > 1 and fixed + widths[-1] > budget:
+                widths[-1] = max(20, budget - fixed)
 
         for index, row in enumerate(materialised):
             cells = []
             for column, cell in enumerate(row):
-                if column == len(row) - 1 and len(cell) > widths[column]:
+                if truncate_last and column == len(row) - 1 and len(cell) > widths[column]:
                     cell = cell[: max(0, widths[column] - 1)] + "\u2026"
                 cells.append(cell.ljust(widths[column]) if column < len(row) - 1 else cell)
             self.write("  ".join(cells).rstrip())

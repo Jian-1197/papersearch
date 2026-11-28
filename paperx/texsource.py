@@ -60,10 +60,7 @@ _INPUT_RE = re.compile(
 #: Verbatim blocks keep their text: a listing is part of the paper, and the
 #: '%' inside it is data rather than a comment marker.
 _VERBATIM_BEGIN = re.compile(
-    r"\\begin\{(verbatim|lstlisting|minted|Verbatim)\}", re.IGNORECASE
-)
-_VERBATIM_END = re.compile(
-    r"\\end\{(verbatim|lstlisting|minted|Verbatim)\}", re.IGNORECASE
+    r"\\begin\{(verbatim\*?|lstlisting|minted|Verbatim\*?)\}", re.IGNORECASE
 )
 
 #: The quoted "comment" package is the opposite of a verbatim block: everything
@@ -75,11 +72,53 @@ _COMMENT_ENV = re.compile(
     r"\\begin\{comment\}.*?\\end\{comment\}", re.DOTALL | re.IGNORECASE
 )
 
-#: The conditional form of the same thing.
-_IFFALSE_BLOCK = re.compile(r"\\iffalse\b.*?\\fi\b", re.DOTALL)
+#: Conditional tokens for balanced \\iffalse ... [\\else ...] \\fi stripping.
+_IF_TOKEN_RE = re.compile(r"\\(iffalse|if[a-zA-Z@]*|else|fi)\b")
+#: Commands whose following control sequence is being defined/aliased rather than
+#: evaluated as a live conditional (e.g. \\let\\foo\\iffalse, \\newif\\ifdraft,
+#: \\def\\myfalse{\\iffalse}, \\newcommand*{\\myif}[1]{\\iftrue}).
+_MACRO_PREFIX_RE = re.compile(
+    r"\\(?:let|def|edef|gdef|xdef|newif|(?:new|renew|provide)command\*?)\s*"
+    r"(?:\\[a-zA-Z@]+|\{[^}]*\})?\s*"
+    r"(?:(?:#\d+)|(?:\[\d+\])|(?:\[[^\]]*\]))*\s*"
+    r"(?:=|\{)?\s*$"
+)
+#: Macros starting with '\\if' that do NOT take a closing '\\fi' (math '\\iff',
+#: ifthen/etoolbox braced-argument tests, etc.). Note that real e-TeX
+#: primitives '\\ifdefined' and '\\ifcsname' DO take '\\fi' and are kept.
+_NON_FI_IF_NAMES = frozenset({
+    "iff",
+    "ifthenelse",
+    "ifdef",
+    "ifundef",
+    "ifblank",
+    "ifnotblank",
+    "ifbool",
+    "ifnotbool",
+    "iftoggle",
+    "ifnottoggle",
+    "ifboolexpr",
+    "ifboolexpe",
+    "ifrmnum",
+    "ifpatchable",
+    "ifstrempty",
+    "ifstrequal",
+    "ifstreq",
+    "ifnumcomp",
+    "ifnumequal",
+    "ifnumgreater",
+    "ifnumless",
+    "ifnumodd",
+    "ifdimcomp",
+    "ifdimequal",
+    "ifdimgreater",
+    "ifdimless",
+    "ifltxcounter",
+})
+_REAL_ETEX_IF_NAMES = frozenset({"ifdefined", "ifcsname"})
 
 _GRAPHICS_RE = re.compile(
-    r"\\includegraphics\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", re.IGNORECASE
+    r"\\includegraphics\*?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", re.IGNORECASE
 )
 
 _GRAPHICSPATH_RE = re.compile(
@@ -87,11 +126,19 @@ _GRAPHICSPATH_RE = re.compile(
 )
 
 _FIGURE_BLOCK_RE = re.compile(
-    r"\\begin\{(figure\*?|table\*?)\}(.*?)\\end\{\1\}", re.DOTALL
+    r"\\begin\{(figure\*?|table\*?|wrapfigure|sidewaysfigure|SCfigure)\}(.*?)\\end\{\1\}",
+    re.DOTALL,
 )
 
-_CAPTION_RE = re.compile(r"\\caption\s*(?:\[[^\]]*\])?\s*\{", re.IGNORECASE)
+_SUBFIGURE_BLOCK_RE = re.compile(
+    r"\\begin\{(subfigure\*?)\}(.*?)\\end\{\1\}",
+    re.DOTALL,
+)
+
+_CAPTION_RE = re.compile(r"\\caption\*?(?!of\b)\s*(?:\[[^\]]*\])?\s*\{", re.IGNORECASE)
+_CAPTIONOF_RE = re.compile(r"\\captionof\s*\{([^}]+)\}\s*(?:\[[^\]]*\])?\s*\{", re.IGNORECASE)
 _LABEL_RE = re.compile(r"\\label\s*\{([^}]+)\}", re.IGNORECASE)
+_TIKZ_RE = re.compile(r"\\begin\{tikzpicture\}")
 
 #: Beyond this the recursion is a bug (a file that \\input's itself).
 MAX_INCLUDE_DEPTH = 20
@@ -270,9 +317,14 @@ def find_entry(
     root = Path(root)
 
     if explicit:
+        root_resolved = root.resolve()
         for candidate in (root / explicit, root / f"{explicit}.tex"):
-            if candidate.is_file():
-                return candidate
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.is_relative_to(root_resolved) and resolved.is_file():
+                return resolved
         raise TexSourceError(f"entry file not found in package: {explicit}")
 
     with_class: list[Path] = []
@@ -324,43 +376,106 @@ def find_entry(
 # -- splicing --------------------------------------------------------------
 
 
-def strip_comments(text: str) -> str:
-    """Remove abandoned text, leaving verbatim blocks and escaped \\% alone.
+def _is_escaped_backslash(text: str, pos: int) -> bool:
+    """True when the backslash at 'pos' is the second half of a '\\\\' escape."""
+    backslashes = 0
+    probe = pos - 1
+    while probe >= 0 and text[probe] == "\\":
+        backslashes += 1
+        probe -= 1
+    return backslashes % 2 == 1
 
-    Three things are removed, all for the same reason: none of them reaches the
-    compiled PDF, so keeping them would put words in the paper's mouth.
 
-    * '%' to end of line, outside a verbatim block.
-    * '\\begin{comment}...\\end{comment}'.
-    * '\\iffalse ... \\fi'.
+def _is_non_fi_if_macro(token: str) -> bool:
+    """True for '\\if*' commands that do NOT pair with a closing '\\fi'."""
+    if token in _REAL_ETEX_IF_NAMES:
+        return False
+    if token in _NON_FI_IF_NAMES:
+        return True
+    return token.startswith(("ifdef", "ifcs"))
+
+
+def _strip_iffalse(text: str) -> str:
+    """Remove \\iffalse ... \\fi blocks while honouring nested \\if...\\fi pairs
+    and preserving any active \\else ... \\fi branch.
+
+    Leaves unclosed \\iffalse (or \\iffalse used as a macro definition/alias like
+    \\let\\foo\\iffalse, \\def\\myfalse{\\iffalse}, \\newcommand{\\myif}{\\iftrue})
+    untouched rather than deleting the rest of the paper. Ignores escaped
+    '\\\\if' line-break sequences and non-conditional '\\if*' macros such as
+    math '\\iff', '\\ifthenelse', etoolbox '\\ifdef*'/'\\ifcs*', and
+    '\\newif\\if...' definitions so they cannot corrupt nesting depth.
     """
-    text = _COMMENT_ENV.sub("", text)
-    text = _IFFALSE_BLOCK.sub("", text)
-    lines = text.splitlines(keepends=True)
     out: list[str] = []
-    in_verbatim = False
+    pos = 0
+    length = len(text)
+    while pos < length:
+        match = _IF_TOKEN_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        if match.group(1) != "iffalse" or _is_escaped_backslash(text, match.start()):
+            out.append(text[pos : match.end()])
+            pos = match.end()
+            continue
 
-    for line in lines:
-        if in_verbatim:
-            out.append(line)
-            if _VERBATIM_END.search(line):
-                in_verbatim = False
+        # Skip \\iffalse if preceded by \\let / \\def / \\newif / \\newcommand etc.
+        prefix = text[max(0, match.start() - 80) : match.start()]
+        if _MACRO_PREFIX_RE.search(prefix):
+            out.append(text[pos : match.end()])
+            pos = match.end()
             continue
-        if _VERBATIM_BEGIN.search(line):
-            in_verbatim = True
-            out.append(line)
+
+        # Walk forward tracking nested \\if* ... \\fi depth and top-level \\else.
+        depth = 1
+        scan = match.end()
+        else_end: Optional[int] = None
+        closed_start: Optional[int] = None
+        closed_end: Optional[int] = None
+        while depth > 0:
+            inner = _IF_TOKEN_RE.search(text, scan)
+            if inner is None:
+                break
+            scan = inner.end()
+            if _is_escaped_backslash(text, inner.start()):
+                continue
+            token = inner.group(1)
+            inner_prefix = text[max(0, inner.start() - 80) : inner.start()]
+            if _MACRO_PREFIX_RE.search(inner_prefix):
+                continue
+            if token == "fi":
+                depth -= 1
+                if depth == 0:
+                    closed_start = inner.start()
+                    closed_end = inner.end()
+                    break
+            elif token == "else":
+                if depth == 1 and else_end is None:
+                    else_end = inner.end()
+            elif not _is_non_fi_if_macro(token):
+                depth += 1
+
+        if closed_end is None or closed_start is None:
+            # Unmatched \\iffalse: do not eat the remainder of the document.
+            out.append(text[pos : match.end()])
+            pos = match.end()
             continue
-        out.append(_strip_line_comment(line))
+
+        out.append(text[pos : match.start()])
+        if else_end is not None:
+            # In TeX, \\iffalse A \\else B \\fi compiles and publishes B.
+            out.append(_strip_iffalse(text[else_end:closed_start]))
+        pos = closed_end
     return "".join(out)
 
 
-def _strip_line_comment(line: str) -> str:
-    """Drop a % comment, honouring the \\% escape."""
+def _first_comment_index(line: str) -> int:
+    """Return the index of the first unescaped '%' on 'line', or -1."""
     index = 0
     while True:
         index = line.find("%", index)
         if index < 0:
-            return line
+            return -1
         backslashes = 0
         probe = index - 1
         while probe >= 0 and line[probe] == "\\":
@@ -369,8 +484,92 @@ def _strip_line_comment(line: str) -> str:
         if backslashes % 2 == 1:
             index += 1
             continue
-        keep_newline = "\n" if line.endswith("\n") else ""
-        return line[:index].rstrip() + keep_newline
+        return index
+
+
+def strip_comments(text: str) -> str:
+    """Remove abandoned text, leaving verbatim blocks and escaped \\% alone.
+
+    Three things are removed, all for the same reason: none of them reaches the
+    compiled PDF, so keeping them would put words in the paper's mouth.
+
+    * '%' to end of line, outside a verbatim block.
+    * '\\begin{comment}...\\end{comment}' (outside verbatim blocks).
+    * '\\iffalse ... \\fi' with nested \\if tracking (outside verbatim blocks).
+
+    Line comments are checked BEFORE opening verbatim environments (so a
+    commented-out '% \\begin{verbatim}' cannot leak comments or fake figures)
+    and stripped BEFORE block-comment environments and \\iffalse (so a
+    commented-out '% \\iffalse' or '% \\begin{comment}' can never swallow real
+    sections and tables that follow it).
+    """
+    lines = text.splitlines(keepends=True)
+    segments: list[tuple[bool, str]] = []
+    buf: list[str] = []
+    verbatim_end_re: Optional[re.Pattern[str]] = None
+
+    def flush(verbatim: bool) -> None:
+        if buf:
+            segments.append((verbatim, "".join(buf)))
+            buf.clear()
+
+    for line in lines:
+        if verbatim_end_re is not None:
+            end_match = verbatim_end_re.search(line)
+            if end_match is not None:
+                buf.append(line[: end_match.end()])
+                flush(True)
+                verbatim_end_re = None
+                after = line[end_match.end() :]
+                if after:
+                    buf.append(_strip_line_comment(after))
+            else:
+                buf.append(line)
+            continue
+        begin_match = _VERBATIM_BEGIN.search(line)
+        if begin_match is not None:
+            comment_idx = _first_comment_index(line)
+            if comment_idx < 0 or begin_match.start() < comment_idx:
+                before = line[: begin_match.start()]
+                if before:
+                    buf.append(before)
+                flush(False)
+                env_name = begin_match.group(1)
+                verbatim_end_re = re.compile(
+                    rf"\\end\{{{re.escape(env_name)}\}}", re.IGNORECASE
+                )
+                end_match = verbatim_end_re.search(line, begin_match.end())
+                if end_match is not None:
+                    buf.append(line[begin_match.start() : end_match.end()])
+                    flush(True)
+                    verbatim_end_re = None
+                    after = line[end_match.end() :]
+                    if after:
+                        buf.append(_strip_line_comment(after))
+                else:
+                    buf.append(line[begin_match.start() :])
+                continue
+        buf.append(_strip_line_comment(line))
+    flush(verbatim_end_re is not None)
+
+    out: list[str] = []
+    for verbatim, seg in segments:
+        if verbatim:
+            out.append(seg)
+        else:
+            seg = _COMMENT_ENV.sub("", seg)
+            seg = _strip_iffalse(seg)
+            out.append(seg)
+    return "".join(out)
+
+
+def _strip_line_comment(line: str) -> str:
+    """Drop a % comment, honouring the \\% escape."""
+    index = _first_comment_index(line)
+    if index < 0:
+        return line
+    keep_newline = "\n" if line.endswith("\n") else ""
+    return line[:index].rstrip() + keep_newline
 
 
 def splice(
@@ -423,6 +622,34 @@ def splice(
     return spliced
 
 
+def _resolve_input_path(target_name: str, source: Path, root: Path) -> Optional[Path]:
+    """Resolve a \\input argument following TeX's lookup rules.
+
+    Tries the literal path first (so '\\input{paper.bbl}' resolves to
+    'paper.bbl' instead of mangling its extension into 'paper.tex'), then
+    appends '.tex' (so '\\input{tables/tab_v1.2}' resolves to
+    'tables/tab_v1.2.tex' instead of 'tables/tab_v1.tex').
+
+    Refuses any resolved path that escapes 'root' so a crafted archive cannot
+    read arbitrary files outside its unpacked working directory.
+    """
+    norm = target_name.replace("\\", "/")
+    candidates_rel = [norm] if norm.endswith(".tex") else [norm, norm + ".tex"]
+    root_resolved = Path(root).resolve()
+    for base in (source.parent, Path(root)):
+        for rel in candidates_rel:
+            candidate = base / rel
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    continue
+                if resolved.is_file():
+                    return resolved
+            except OSError:
+                continue
+    return None
+
+
 def _splice_target(
     target_name: str, source: Path, root: Path, warnings: list[str],
     depth: int, seen: set[Path], *, keep_comments: bool,
@@ -432,22 +659,13 @@ def _splice_target(
         warnings.append(f"ignored an unusual \\input argument: {target_name!r}")
         return ""
 
-    for base in (source.parent, Path(root)):
-        candidate = (
-            base / target_name
-            if target_name.endswith(".tex")
-            else (base / target_name).with_suffix(".tex")
+    resolved = _resolve_input_path(target_name, source, root)
+    if resolved is not None:
+        body = splice(
+            resolved, root, warnings=warnings, depth=depth + 1,
+            seen=seen, keep_comments=keep_comments,
         )
-        for variant in (candidate, base / target_name.replace("\\", "/")):
-            try:
-                if variant.is_file():
-                    body = splice(
-                        variant, root, warnings=warnings, depth=depth + 1,
-                        seen=seen, keep_comments=keep_comments,
-                    )
-                    return "\n" + body + "\n"
-            except OSError:
-                continue
+        return "\n" + body + "\n"
 
     warnings.append(f"could not resolve \\input{{{target_name}}}")
     return ""
@@ -510,15 +728,13 @@ def resolve_figures(text: str, root: Path) -> list[Figure]:
             for group in re.findall(r"\{([^}]*)\}", match.group(1))
         )
 
-    labels = _figure_annotations(text)
+    blocks = _parse_figure_blocks(text)
 
     figures: list[Figure] = []
-    indexed = 0
     for match in _GRAPHICS_RE.finditer(text):
         reference = match.group(1).strip()
         target = _resolve_one(reference, available, prefixes)
-        label, caption = labels.get(indexed, (None, None))
-        indexed += 1
+        label, caption = _annotation_at(blocks, match.start())
         figures.append(
             Figure(
                 ref=reference,
@@ -567,26 +783,133 @@ def _figure_kind(path: Optional[Path]) -> Optional[str]:
     return None
 
 
-def _figure_annotations(text: str) -> dict[int, tuple[Optional[str], Optional[str]]]:
-    """Map figure order to (label, caption), read from the enclosing block.
+@dataclass(slots=True)
+class _SubfigureSpan:
+    start: int
+    end: int
+    label: Optional[str]
+    caption: Optional[str]
 
-    Order is the only thing that ties a caption to an \\includegraphics when a
-    block holds several images, and it matches how a reader sees the page.
+
+@dataclass(slots=True)
+class _FigureBlock:
+    start: int
+    end: int
+    label: Optional[str]
+    caption: Optional[str]
+    subfigures: list[_SubfigureSpan]
+
+
+def _inside_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
+    return any(s <= pos < e for s, e in spans)
+
+
+def _parse_figure_blocks(text: str) -> list[_FigureBlock]:
+    """Parse float environments with their character spans, main caption/label,
+    and any nested subfigure spans.
+
+    Matching each \\includegraphics by character offset instead of a separate
+    counter prevents an inline/logo \\includegraphics outside a figure block
+    from shifting every subsequent figure's label and caption.
     """
-    annotations: dict[int, tuple[Optional[str], Optional[str]]] = {}
-    index = 0
+    parsed: list[_FigureBlock] = []
     for block in _FIGURE_BLOCK_RE.finditer(text):
         body = block.group(2)
-        count = len(_GRAPHICS_RE.findall(body))
-        if not count:
-            continue
-        label_match = _LABEL_RE.search(body)
-        caption = _read_group(body, _CAPTION_RE.search(body).end() - 1) if _CAPTION_RE.search(body) else None
-        label = label_match.group(1) if label_match else None
-        for _ in range(count):
-            annotations[index] = (label, _shorten(caption))
-            index += 1
-    return annotations
+        body_offset = block.start(2)
+
+        sub_spans: list[_SubfigureSpan] = []
+        raw_ranges: list[tuple[int, int]] = []
+        for sub in _SUBFIGURE_BLOCK_RE.finditer(body):
+            sub_body = sub.group(2)
+            raw_ranges.append((sub.start(), sub.end()))
+            sub_cap_match = _CAPTION_RE.search(sub_body)
+            sub_cap = (
+                _read_group(sub_body, sub_cap_match.end() - 1).strip()
+                if sub_cap_match
+                else None
+            )
+            sub_lbl_match = _LABEL_RE.search(sub_body)
+            sub_lbl = sub_lbl_match.group(1).strip() if sub_lbl_match else None
+            sub_spans.append(
+                _SubfigureSpan(
+                    start=body_offset + sub.start(),
+                    end=body_offset + sub.end(),
+                    label=sub_lbl or None,
+                    caption=sub_cap or None,
+                )
+            )
+
+        # Prefer the outer block's own \caption (not inside any subfigure).
+        outer_caps = [
+            m for m in _CAPTION_RE.finditer(body)
+            if not _inside_spans(m.start(), raw_ranges)
+        ]
+        main_cap_match = outer_caps[-1] if outer_caps else None
+        if main_cap_match is None:
+            all_caps = list(_CAPTION_RE.finditer(body))
+            main_cap_match = all_caps[-1] if all_caps else None
+        main_caption = (
+            _read_group(body, main_cap_match.end() - 1).strip()
+            if main_cap_match is not None
+            else None
+        ) or None
+
+        # Prefer the outer block's own \label, avoiding labels that belong to a
+        # \captionof{table} placed inside the same \begin{figure} (whether the
+        # table appears after or before the figure's \caption).
+        cap_start = main_cap_match.start() if main_cap_match is not None else 0
+        captionof_after_cap = None
+        for co in _CAPTIONOF_RE.finditer(body):
+            if co.group(1).strip().lower() == "table" and co.start() >= cap_start:
+                captionof_after_cap = co.start()
+                break
+
+        outer_labels = [
+            m for m in _LABEL_RE.finditer(body)
+            if not _inside_spans(m.start(), raw_ranges)
+            and (captionof_after_cap is None or m.start() < captionof_after_cap)
+        ]
+        if main_cap_match is not None and outer_labels:
+            after_cap = [m for m in outer_labels if m.start() >= main_cap_match.start()]
+            chosen_label = after_cap[0] if after_cap else outer_labels[-1]
+        elif outer_labels:
+            chosen_label = outer_labels[0]
+        else:
+            chosen_label = None
+        main_label = chosen_label.group(1).strip() if chosen_label else None
+
+        parsed.append(
+            _FigureBlock(
+                start=block.start(),
+                end=block.end(),
+                label=main_label or None,
+                caption=main_caption,
+                subfigures=sub_spans,
+            )
+        )
+    return parsed
+
+
+def _annotation_at(
+    blocks: list[_FigureBlock], pos: int
+) -> tuple[Optional[str], Optional[str]]:
+    """Return (label, caption) for an \\includegraphics at character offset 'pos'."""
+    for block in blocks:
+        if block.start <= pos < block.end:
+            sub_label: Optional[str] = None
+            sub_caption: Optional[str] = None
+            for sub in block.subfigures:
+                if sub.start <= pos < sub.end:
+                    sub_label = sub.label
+                    sub_caption = sub.caption
+                    break
+            label = sub_label or block.label
+            if block.caption and sub_caption and sub_caption != block.caption:
+                combined = f"[{sub_caption}] {block.caption}"
+            else:
+                combined = block.caption or sub_caption
+            return label, _shorten(combined)
+    return None, None
 
 
 def _read_group(text: str, brace_index: int) -> str:
@@ -676,6 +999,13 @@ def read_package(
 
     figures = resolve_figures(text, workdir) if include_figures else []
 
+    tikz_count = len(_TIKZ_RE.findall(text))
+    if tikz_count:
+        warnings.append(
+            f"document contains {tikz_count} tikzpicture diagram(s) drawn in LaTeX "
+            "(not external image files; inspect the paper PDF to view them)"
+        )
+
     return TexDocument(
         entry=str(entry_path.relative_to(workdir)).replace("\\", "/"),
         text=text,
@@ -701,17 +1031,11 @@ def _contributors(entry: Path, root: Path) -> list[str]:
             text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             return
-        for match in _INPUT_RE.finditer(text):
+        for match in _INPUT_RE.finditer(strip_comments(text)):
             target = match.group(1).strip()
-            for base in (path.parent, root):
-                candidate = (
-                    base / target
-                    if target.endswith(".tex")
-                    else (base / target).with_suffix(".tex")
-                )
-                if candidate.is_file():
-                    visit(candidate, depth + 1)
-                    break
+            candidate = _resolve_input_path(target, path, root)
+            if candidate is not None:
+                visit(candidate, depth + 1)
 
     visit(entry)
     return order
@@ -756,6 +1080,117 @@ class RenderUnavailable(RuntimeError):
     """No PDF rasteriser is installed, so a vector figure cannot be shown."""
 
 
+def _import_pymupdf():
+    try:
+        import pymupdf  # type: ignore
+
+        return pymupdf
+    except ImportError:
+        try:
+            import fitz as pymupdf  # type: ignore
+
+            return pymupdf
+        except ImportError as exc:
+            raise RenderUnavailable(
+                "PyMuPDF is required to render figures; "
+                "install it with: pip install pymupdf"
+            ) from exc
+
+
+def _composite_on_white(pymupdf, pixmap):
+    """Flatten a pixmap with an alpha channel onto an opaque white background.
+
+    Dropping alpha directly via ``Pixmap(pixmap, 0)`` turns transparent
+    ``(0, 0, 0, 0)`` diagram backgrounds solid black, making black text and
+    arrows unreadable in JPEG/PNM exports. Rendering 1:1 onto a white page
+    keeps exact native pixel dimensions while compositing RGB+A and Gray+A
+    cleanly in C.
+    """
+    if pixmap.colorspace is None or pixmap.colorspace.n > 3:
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pixmap)
+
+    width, height = pixmap.width, pixmap.height
+    xres, yres = pixmap.xres, pixmap.yres
+    if max(width, height) <= 14400:
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=width, height=height)
+            page.insert_image(page.rect, pixmap=pixmap)
+            out = page.get_pixmap(dpi=72, alpha=False)
+            if xres and yres:
+                out.set_dpi(xres, yres)
+            return out
+        finally:
+            doc.close()
+
+    # Fallback for ultra-large images exceeding the 14400 pt PDF page cap.
+    rgb_a = (
+        pymupdf.Pixmap(pymupdf.csRGB, pixmap)
+        if pixmap.colorspace.n != 3
+        else pixmap
+    )
+    src = rgb_a.samples
+    dst = bytearray(width * height * 3)
+    di = 0
+    for si in range(0, len(src), 4):
+        a = src[si + 3]
+        inv = 255 - a
+        dst[di] = (src[si] * a + 255 * inv + 127) // 255
+        dst[di + 1] = (src[si + 1] * a + 255 * inv + 127) // 255
+        dst[di + 2] = (src[si + 2] * a + 255 * inv + 127) // 255
+        di += 3
+    out = pymupdf.Pixmap(pymupdf.csRGB, width, height, bytes(dst), False)
+    if xres and yres:
+        out.set_dpi(xres, yres)
+    return out
+
+
+def export_raster(source: Path, destination: Path) -> dict:
+    """Copy a raster figure losslessly, or convert it if destination requests a
+    different image format (e.g. .jpg -> .png)."""
+    source = Path(source)
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    src_ext = source.suffix.lower()
+    dst_ext = destination.suffix.lower()
+    if not dst_ext or dst_ext == src_ext or (
+        src_ext in (".jpg", ".jpeg") and dst_ext in (".jpg", ".jpeg")
+    ):
+        destination.write_bytes(source.read_bytes())
+        return {
+            "path": str(destination),
+            "kind": "raster",
+            "copied": True,
+            "bytes": destination.stat().st_size,
+        }
+
+    pymupdf = _import_pymupdf()
+    try:
+        pixmap = pymupdf.Pixmap(str(source))
+    except Exception as exc:
+        raise ValueError(f"cannot open raster image {source.name}: {exc}") from exc
+    # Normalize CMYK/DeviceN pixmaps to RGB and composite alpha onto white for
+    # formats that do not support transparency (e.g. JPEG), while keeping the
+    # image's exact native pixel dimensions.
+    if pixmap.colorspace is None or pixmap.colorspace.n > 3:
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pixmap)
+    if dst_ext in (".jpg", ".jpeg", ".pnm", ".pgm", ".ppm", ".pbm", ".ps") and pixmap.alpha:
+        pixmap = _composite_on_white(pymupdf, pixmap)
+    try:
+        pixmap.save(str(destination))
+    except Exception as exc:
+        raise ValueError(f"cannot save raster image {destination.name}: {exc}") from exc
+    return {
+        "path": str(destination),
+        "kind": "raster",
+        "converted_from": src_ext,
+        "width": pixmap.width,
+        "height": pixmap.height,
+        "bytes": destination.stat().st_size,
+    }
+
+
 def render_figure(
     path: Path,
     destination: Path,
@@ -775,21 +1210,31 @@ def render_figure(
     missing rasteriser must degrade to a clear instruction rather than a crash.
 
     Raises:
-        RenderUnavailable: when PyMuPDF is not installed.
+        RenderUnavailable: when PyMuPDF is not installed or cannot open EPS.
         OSError: when the file cannot be written.
     """
-    try:
-        import pymupdf  # type: ignore
-    except ImportError:
-        try:
-            import fitz as pymupdf  # type: ignore
-        except ImportError as exc:
-            raise RenderUnavailable(
-                "PyMuPDF is required to render figures; "
-                "install it with: pip install pymupdf"
-            ) from exc
+    pymupdf = _import_pymupdf()
+    path = Path(path)
 
-    document = pymupdf.open(path)
+    # arXiv's epstopdf often ships '<stem>-eps-converted-to.pdf' beside '<stem>.eps'.
+    companion_pdf: Optional[Path] = None
+    open_path = path
+    if path.suffix.lower() == ".eps":
+        candidate = path.with_name(f"{path.stem}-eps-converted-to.pdf")
+        if candidate.is_file():
+            companion_pdf = candidate
+            open_path = candidate
+
+    try:
+        document = pymupdf.open(open_path)
+    except Exception as exc:
+        if path.suffix.lower() == ".eps":
+            raise RenderUnavailable(
+                f"PyMuPDF cannot rasterise EPS directly ({path.name}); "
+                "inspect the compiled PDF instead"
+            ) from exc
+        raise ValueError(f"cannot open figure {path.name}: {exc}") from exc
+
     try:
         if page < 1 or page > len(document):
             raise ValueError(f"page {page} out of range (1..{len(document)})")
@@ -808,7 +1253,7 @@ def render_figure(
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         pixmap.save(str(destination))
-        return {
+        info = {
             "path": str(destination),
             "pages": len(document),
             "page": page,
@@ -817,6 +1262,9 @@ def render_figure(
             "dpi": effective,
             "bytes": destination.stat().st_size,
         }
+        if companion_pdf is not None:
+            info["companion_pdf"] = companion_pdf.name
+        return info
     finally:
         document.close()
 
@@ -836,6 +1284,7 @@ __all__ = [
     "detect_format",
     "find_entry",
     "RenderUnavailable",
+    "export_raster",
     "read_package",
     "render_figure",
     "resolve_figures",

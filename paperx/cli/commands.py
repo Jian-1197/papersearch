@@ -354,49 +354,77 @@ def cmd_tex(args: Any) -> Outcome:
 
 
 def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: int, args) -> Outcome:
-    """Rasterise the N-th figure of a package (1-based) to a PNG."""
+    """Rasterise or export the N-th figure from --files (1-based)."""
     from .. import texsource
 
-    resolved = [figure for figure in document.figures if figure.resolved]
-    if not resolved:
+    figures = document.figures
+    if not figures:
         return Outcome(
-            payload={**base, "error": "no figures resolved in this package", "text": ""},
+            payload={**base, "error": "no figures found in this package", "text": ""},
             kind="tex-render",
             exit_code=EXIT_NOT_FOUND,
         )
-    if index < 1 or index > len(resolved):
+    if index < 1 or index > len(figures):
         return Outcome(
             payload={
                 **base,
-                "error": f"figure {index} out of range (1..{len(resolved)})",
-                "figures": [figure.to_dict() for figure in resolved],
+                "error": f"figure {index} out of range (1..{len(figures)})",
+                "figures": [figure.to_dict() for figure in figures],
             },
             kind="tex-render",
             exit_code=EXIT_NOT_FOUND,
         )
 
-    figure = resolved[index - 1]
-    source = workdir / figure.path
-    destination = Path(getattr(args, "output", None) or (Path.cwd() / f"figure-{index}.png"))
+    figure = figures[index - 1]
+    if not figure.resolved or not figure.path:
+        return Outcome(
+            payload={
+                **base,
+                "figure": figure.to_dict(),
+                "error": f"figure {index} ({figure.ref}) is unresolved in this package",
+                "hint": f"run 'paperx tex {identifier} --files' to see which figures resolved, "
+                        f"or inspect the compiled PDF (paperx fetch {identifier} --pdf --json)",
+                "text": "",
+            },
+            kind="tex-render",
+            exit_code=EXIT_NOT_FOUND,
+        )
 
-    # A raster figure needs no rendering; copying it is both faster and lossless.
+    source = workdir / figure.path
+    explicit_output = getattr(args, "output", None)
+    if explicit_output:
+        destination = Path(explicit_output)
+    elif figure.kind == "raster":
+        ext = source.suffix.lower() or ".png"
+        destination = Path.cwd() / f"figure-{index}{ext}"
+    else:
+        destination = Path.cwd() / f"figure-{index}.png"
+
+    # A raster figure is copied losslessly when extensions match, or converted
+    # cleanly if the caller explicitly asked for a different format (e.g. .png).
     if figure.kind == "raster":
         try:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(source.read_bytes())
-        except OSError as exc:
+            info = texsource.export_raster(source, destination)
+        except texsource.RenderUnavailable as exc:
+            return Outcome(
+                payload={
+                    **base,
+                    "figure": figure.to_dict(),
+                    "error": str(exc),
+                    "hint": f"omit --output or keep {source.suffix} to copy losslessly without PyMuPDF",
+                    "text": "",
+                },
+                kind="tex-render",
+                exit_code=EXIT_NOT_FOUND,
+            )
+        except (ValueError, OSError) as exc:
             return Outcome(
                 payload={**base, "figure": figure.to_dict(), "error": str(exc), "text": ""},
                 kind="tex-render",
                 exit_code=EXIT_NOT_FOUND,
             )
         return Outcome(
-            payload={
-                **base,
-                "figure": figure.to_dict(),
-                "rendered": {"path": str(destination), "kind": "raster", "copied": True},
-                "text": "",
-            },
+            payload={**base, "figure": figure.to_dict(), "rendered": info, "text": ""},
             kind="tex-render",
         )
 
@@ -413,8 +441,7 @@ def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: i
                 **base,
                 "figure": figure.to_dict(),
                 "error": str(exc),
-                "hint": "the figure file is a vector PDF; without a rasteriser its "
-                        "content cannot be inspected",
+                "hint": f"paperx fetch {identifier} --pdf --json",
                 "text": "",
             },
             kind="tex-render",

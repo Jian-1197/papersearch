@@ -66,28 +66,29 @@ arXiv / DOI / OpenReview / PMID / PMCID / OpenAlex 统一解析为 `PaperId`：
 
 只做两件不丢信息的处理：
 
-1. **拼接子文件**：递归展开 `\input` / `\include` / `\subfile` / `\InputIfFileExists`（带深度与总字符数上限，防止循环引用）。实测真实 arXiv 源码包中，多篇论文的入口 `main.tex` 仅包含约 3% 的正文（例如 1,719 字符 vs 拼接后 65,189 字符），核心表格往往位于被 `\input` 的子文件中。
-2. **剥离未发布注释**：移除 `%` 注释（保留 `verbatim`/`lstlisting`/`minted` 环境与 `\%`）、`\begin{comment}...\end{comment}` 以及 `\iffalse...\fi`，避免把作者弃用的旧版实验表格重新当作正文输出。
+1. **拼接子文件**：递归展开 `\input` / `\include` / `\subfile` / `\InputIfFileExists`（按 TeX 规则先查字面路径再追加 `.tex`，避免 `.bbl` 或含点文件名被篡改扩展名，同时强制校验解析路径不逃逸解压根目录；带深度与总字符数上限，防止循环引用）。实测真实 arXiv 源码包中，多篇论文的入口 `main.tex` 仅包含约 3% 的正文（例如 1,719 字符 vs 拼接后 65,189 字符），核心表格往往位于被 `\input` 的子文件中。
+2. **剥离未发布注释**：先排除注释行内的 `% \begin{verbatim}` 伪开启并保护真实 `verbatim`/`verbatim*`/`lstlisting`/`minted` 环境，移除 `%` 行注释（保留 `\%`），再移除 `\begin{comment}...\end{comment}` 以及支持嵌套 `\if...\fi` 配对与 `\iffalse...\else...\fi` 活动分支保留（排除数学 `\iff`、`ifthen`/`etoolbox` 非 `\fi` 条件宏、`\newif`/`\def`/`\newcommand` 宏定义与 `\\if` 换行转义）的 `\iffalse...\fi`，避免注释行中的 `% \iffalse` 或 `% \begin{verbatim}` 误吞正文或泄漏假图片。
 
 入口 `.tex` 文件不靠文件名猜测，而是基于内容启发式挑选：若正文与附录同时包含 `\documentclass`，优先选择正文更长、`\section` 更多的文件，并在 `warnings` 中显式记录被忽略的候选文件。
 
-图片解析按 LaTeX 规则展开 `\graphicspath`、扩展名与大小写，并区分 `raster`（png/jpg，可直接查看）、`vector`（pdf/eps，需 `--render` 光栅化）和缺失引用（`resolved: false`）。
+图片解析按 LaTeX 规则展开 `\graphicspath`、扩展名与大小写，按字符偏移区间将每处 `\includegraphics` 精确归属到外层浮动体（支持 `figure`/`figure*`/`wrapfigure`/`sidewaysfigure`/`SCfigure`/`table`/`table*`）及 `subfigure` 子图，保留主图标题与子图标签，避免环境外插图导致后续编号与标题全局错位；同时区分 `raster`（png/jpg，默认按源扩展名无损导出，显式指定异格式 `--output` 时保持原生像素分辨率转码，并在透明 PNG 转 JPEG 等无透明通道格式前自动白底合成以避免黑底黑字）、`vector`（pdf/svg 由 PyMuPDF 渲染，eps 优先使用伴随 `*-eps-converted-to.pdf`，缺失时返回明确 PDF 回退提示）和缺失引用（`resolved: false`），并对源码中的 `\begin{tikzpicture}` 在 `warnings` 中显式提醒。
 
 ### 第二入口：`html`（`paperx/htmlsource.py`）
 
 arXiv 的 LaTeXML 渲染补足了纯 LaTeX 源码难以低成本表达的三类信息：
 
-1. **真实表格网格**：LaTeXML 产出标准 `<td>`/`<th>` 及其 `rowspan`/`colspan`。将其展开为矩形网格后，按数据集分组的结果表不会因首行之后的空单元格导致数值归错组。
-2. **源码缺失内容**：实测存在论文源码包只上传了 1 张 `tabular`，但 HTML 渲染页包含完整 6 张表的情况。
-3. **现成图片 URL**：HTML 中的相对图片路径可直接解析为 `arxiv.org` 绝对 URL，无需解包源码。
+1. **真实表格网格**：同时解析标准 `<table>` 与 `\resizebox`/`\adjustbox` 产生的 CSS 表格（`<span class="ltx_tabular">` + `ltx_tr`/`ltx_td`/`ltx_rowspan_N`/`ltx_colspan_N`），完整恢复单 figure 多表、嵌套子表以及 `\captionof{table}` 嵌在 `ltx_figure` 内的表格；统一展开 `rowspan`/`colspan` 并迭代折叠多级表头（兼容 `<thead>`、`<tbody>` 复合 span 与 `booktabs` 无顶框续行，并防范 `ltx_guessed_headers` 误吞首行数值数据），单元格内嵌套子表与 `<br>` 以 `<br>` 保留分行，正文单元格保留最优值加粗（`**...**`）与次优值下划线（`<u>...</u>`），保留表外独立表注，超 400 行的巨表执行真实截断并附带回退提示。
+2. **源码缺失内容**：实测存在论文源码包只上传了 1 张 `tabular`，但 HTML 渲染页包含完整 6 张表的情况；同时保留 Algorithm 伪代码等非图表 `<figure>` 浮动体。
+3. **现成图片 URL**：HTML 中的相对图片路径直接解析为 `arxiv.org` 绝对 URL，保留多子图全部 `urls`（`html --files` 不截断 URL），并优先选取外层主 `<figcaption>` 避免被子图 `(a)` 短标题覆盖。
 
 同时它明确暴露自身边界而不静默跳过：
 
-- **图片型表格**（实测约 17% 的表以图片发布）：标为 `extractable: false` / `size=image`，正文输出明确占位提示与 caption。
-- **MathML 双重文本**：仅提取 `<annotation encoding="application/x-tex">`，避免 `get_text()` 将同一公式输出两遍。
-- **LaTeXML 渲染错误**：保留 `ltx_ERROR` 并在正文与 `warnings` 中显式标记。
+- **真正以图片发布的表格**：无表格结构时标为 `extractable: false` / `size=image`，正文输出明确占位提示与图片 URL（若有）。
+- **内联 `<svg>` 与缺失图片**：TikZ/pgfplots 生成的内联 `<svg>` 标为 `kind="inline-svg"`，缺图标为 `kind="missing"`，正文与 `--files` 显式提示而非静默留白。
+- **MathML 双重文本**：仅提取 `<annotation encoding="application/x-tex">`，避免 `get_text()` 将同一公式输出两遍，并如实统计 `math` 数量。
+- **LaTeXML 渲染错误**：保留 `ltx_ERROR` 并在正文（`[[latex-error: ...]]`）、`latex_errors` 计数与 `warnings` 中显式标记。
 
-因为 HTML 存在一定比例的图片型表格，而 LaTeX 源码通常保留完整 `tabular`，所以 `tex` 为默认主入口，`html` 为表格与补全入口，非 arXiv 或无源码论文则通过 `fetch --pdf --json` 读取原始 PDF。
+因为 HTML 存在少量图片型表格、内联 SVG 或 LaTeXML 渲染告警，而 LaTeX 源码通常保留完整 `tabular` 与矢量原图，所以 `tex` 为默认主入口，`html` 为表格与补全入口，非 arXiv 或无源码论文则通过 `fetch --pdf --json` 读取原始 PDF。
 
 ---
 

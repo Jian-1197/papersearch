@@ -131,8 +131,8 @@ options:
   --offset OFFSET       start character for text mode
   --max-chars MAX_CHARS
                         maximum characters to emit
-  --render N            render the N-th resolved figure to a PNG (vector PDFs
-                        need this)
+  --render N            render or export the N-th figure from --files
+                        (1-based)
   --output FILE         where to write the rendered figure
   --page PAGE           page inside a multi-page figure file
   --dpi DPI             raster resolution for --render
@@ -322,13 +322,12 @@ latex——这时 `format` 会如实报 `pdf`。
 }
 ```
 
-- `included`：真正拼进来的 .tex（`\input` 展开后），多文件包会有多项
-- `figures[].kind`：`vector`（矢量 PDF/EPS，**必须 `--render` 才能看**）、
+- `included`：真正拼进来的文件（`\input` 展开后，按字面路径优先再补 `.tex`），多文件包会有多项
+- `figures[].kind`：`vector`（矢量 PDF/SVG/EPS，**必须 `--render` 才能看**；EPS 若无伴随 `*-eps-converted-to.pdf` 需回退 PDF）、
   `raster`（png/jpg 可直接看）、`null` + `resolved:false`（源包里就没有）
-- `--files` 只回清单不解析正文；`--extract DIR` 回 `extracted_to` + `files`
-- `--render N` 回 `figure` + `rendered`（`path`/`width`/`height`/`dpi`/
-  `bytes`/`page`/`pages`）。矢量图必须走这条路才看得到内容；raster 图会被直接
-  复制（`rendered.copied: true`）。缺 PyMuPDF 时回 `error` + `hint`，退 2。
+- `warnings`：含多入口冲突、未解析 `\input` 以及 `\begin{tikzpicture}` 纯代码绘图提醒
+- `--files` 只回清单不解析正文（figures 带 1-based `#` 列，与 `--render N` 严格一致）；`--extract DIR` 回 `extracted_to` + `files`
+- `--render N` 按 `--files` 的 1-based 编号定位第 N 张图（若该项未解析则退 2 并提示），回 `figure` + `rendered`（矢量图含 `path`/`width`/`height`/`dpi`/`bytes`/`page`/`pages`；raster 图默认沿用源扩展名无损复制 `rendered.copied: true`，若显式传不同后缀的 `--output` 如 `.png` 则自动转码并记录 `rendered.converted_from`）。缺 PyMuPDF 或遇无法直渲的 EPS 时回 `error` + `hint`，退 2。
 
 ### html --json
 
@@ -340,22 +339,24 @@ latex——这时 `format` 会如实报 `pdf`。
   "chars": 25806,
   "tables": [
     {"id": "S3.T2", "caption": "Table 2: Mean dice scores ...",
-     "extractable": true, "rows": 10, "columns": 14,
-     "markdown": "|  | BrainTumour | ... |"}
+     "extractable": true, "rows": 9, "columns": 14,
+     "markdown": "| label | BrainTumour / 1 | ... |"}
   ],
   "figures": [{"id": "S2.F1", "kind": "vector",
                "url": "https://arxiv.org/html/1809.10486v1/pyramid_figure_bw.svg",
+               "urls": ["https://arxiv.org/html/1809.10486v1/pyramid_figure_bw.svg"],
                "caption": "..."}],
-  "math": 0, "latex_errors": 0, "warnings": [],
+  "math": 25, "latex_errors": 2,
+  "warnings": ["LaTeXML reported 2 rendering error(s) (marked [[latex-error: ...]])"],
   "chunk": {...}, "text": "..."
 }
 ```
 
-- `tables[].extractable: false` = 该表以**图片**发布，无单元格可提取，
-  只有 caption。`--files` 里显示为 `size=image`。
-- `markdown` 里的表格已展开 `rowspan`/`colspan`（分组标签会重复到每一行）
-- `figures[].url` 是**绝对 URL**，可直接下载；`kind` 同 tex（vector/raster）
-- `--table N` 只回 `table` 一个对象；`--raw` 回原始 HTML 的 `chunk`+`text`
+- `tables`：同时支持标准 `<table>` 与 `\resizebox`/`\adjustbox` 产生的 CSS 表格（`.ltx_tabular`）、单 figure 多表/子表及 `ltx_figure` 内嵌表；`extractable: false` 表示确实无表格结构的图片型表（若有图片链接则在 `urls` 字段与正文中保留，`--files` 显示 `size=image`）
+- `markdown` 里的表格已展开 `rowspan`/`colspan`、折叠多行表头（`父分组 / 子列名`）、单元格内嵌表与 `<br>` 保留为 `<br>`、正文最优值加粗（`**...**`）/次优值下划线（`<u>...</u>`）与表外脚注保留；超过 400 行的表格截断至 400 行并在表尾与 `warnings` 注明；Algorithm 伪代码块保留为 `text` 代码块
+- `figures[].url` 为首图绝对 URL，`figures[].urls` 为该 figure 全部子图的完整绝对 URL 列表（`--files` 不截断 URL）；`kind` 可为 `vector`、`raster`、`inline-svg`（附带 `inline_svg` 计数，需看 PDF 或 `--raw`）、`missing` 或 `null`
+- `math` 与 `latex_errors` 如实统计公式数与 `ltx_ERROR` 数（存在渲染报错时同步写入 `warnings`）
+- `--table N` 在顶层额外返回命中的 `table` 对象（文本模式仅渲染该表）；`--raw` 回原始 HTML 的 `chunk`+`text`
 
 ## 退出码
 

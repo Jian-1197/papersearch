@@ -74,13 +74,14 @@ paperx store gc -y                                  # 不加 -y 为干跑
 | 需求 | 推荐命令 | 说明 |
 |---|---|---|
 | 正文、公式、引用 | `paperx tex <arxiv-id>` | 自动拼接 `\input`，表格/公式/`\cite` 无损 |
-| **表格行列数值** | `paperx html <arxiv-id> --table N` | 已展开 `rowspan`/`colspan`；拿不准序号先 `--files` |
-| 查看矢量插图 | `paperx tex <arxiv-id> --files` → `--render N` | `kind=vector` 的 PDF/EPS 必须渲染成 PNG 再看 |
-| 图片链接 / 补全缺表 | `paperx html <arxiv-id> --files` | 给绝对 URL；部分论文 HTML 表格比源码更全 |
+| **表格行列数值** | `paperx html <arxiv-id> --table N` | 已展开 `rowspan`/`colspan`、折叠多行表头、保留 `<br>`、最优值加粗/次优值下划线与表注；拿不准序号先 `--files` |
+| 查看矢量插图 | `paperx tex <arxiv-id> --files` → `--render N` | `#` 序号与 `--render N` 一一对应；`kind=vector` 必须渲染再看（纯 TikZ 或无伴随 PDF 的 EPS 改看 PDF） |
+| 图片链接 / 补全缺表 | `paperx html <arxiv-id> --files` | 给完整不截断的多子图绝对 URL；`kind=inline-svg` / `missing` 需回退 PDF |
 | 非 arXiv / 无源码 | `paperx fetch <id> --pdf --json` | 从返回的 `artifacts.pdf.path` 直接读 PDF |
 
-- `html --files` 标为 `size=image`（正文显示 `[table published as an image; no extractable cells]`）表示图片型表格，需回到 `tex` 或 PDF 查看。
-- `html` 正文里的 `[[latex-error: ...]]` 表示 LaTeXML 渲染失败，以 `tex` 原文为准。
+- `html --files` 标为 `size=image`（正文显示 `[table published as an image; no extractable cells]`）表示图片型表格（如有链接会附在正文与 JSON `urls` 中），需回到 `tex` 或 PDF 查看。
+- `html` 正文里的 `[[latex-error: ...]]` 与 `warnings` 提示表示 LaTeXML 渲染失败，以 `tex` 原文为准。
+- 超过 400 行的 HTML 表格会截断并附带提示，需完整行时改用 `html --raw` 或 `tex`。
 
 ## 批量检索（`search-batch`）
 

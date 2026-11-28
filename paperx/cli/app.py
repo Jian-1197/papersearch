@@ -168,7 +168,7 @@ def _add_tex(subparsers, parent) -> None:
     parser.add_argument("--max-chars", type=int, default=12000, dest="max_chars",
                         help="maximum characters to emit")
     parser.add_argument("--render", type=int, metavar="N",
-                        help="render the N-th resolved figure to a PNG (vector PDFs need this)")
+                        help="render or export the N-th figure from --files (1-based)")
     parser.add_argument("--output", metavar="FILE", help="where to write the rendered figure")
     parser.add_argument("--page", type=int, default=1, help="page inside a multi-page figure file")
     parser.add_argument("--dpi", type=int, default=150, help="raster resolution for --render")
@@ -545,18 +545,20 @@ def _render_tex_files(payload: dict, output: Output) -> None:
         output.heading(f"figures ({len(figures)}: {summary})")
         rows = [
             [
+                str(idx),
                 figure.get("label") or "-",
                 figure.get("path") or figure.get("ref"),
                 figure.get("kind") or "MISSING",
             ]
-            for figure in figures
+            for idx, figure in enumerate(figures, start=1)
         ]
-        output.table(rows, headers=["label", "file", "kind"])
+        output.table(rows, headers=["#", "label", "file", "kind"])
         if by_kind.get("vector"):
+            ident = payload.get("identifier") or "<id>"
             output.write()
             output.write(
                 "  vector figures hold drawing instructions, not text: render them "
-                "to see them (paperx tex <id> --render N)"
+                f"to see them (paperx tex {ident} --render N)"
             )
     for warning in payload.get("warnings", []):
         output.warn(warning)
@@ -580,6 +582,11 @@ def _render_tex_render(payload: dict, output: Output) -> None:
         output.write(f"  caption: {figure['caption']}")
     if rendered.get("copied"):
         output.write(f"  copied: {rendered.get('path')}")
+    elif rendered.get("converted_from"):
+        output.write(
+            f"  converted ({rendered['converted_from']}): {rendered.get('path')}  "
+            f"{rendered.get('width')}x{rendered.get('height')}px"
+        )
     else:
         output.write(
             f"  rendered: {rendered.get('path')}  "
@@ -600,11 +607,13 @@ def _render_html(payload: dict, output: Output) -> None:
     figures = payload.get("figures", [])
     extractable = [t for t in tables if t.get("extractable")]
     imageonly = [t for t in tables if not t.get("extractable")]
+    latex_errors = payload.get("latex_errors", 0)
     output.write(
         f"  {payload.get('chars', 0)} chars | "
         f"tables: {len(extractable)} extractable"
         + (f", {len(imageonly)} as image" if imageonly else "")
         + f" | figures: {len(figures)} | math: {payload.get('math', 0)}"
+        + (f" | latex errors: {latex_errors}" if latex_errors else "")
     )
     for warning in payload.get("warnings", []):
         output.warn(warning)
@@ -626,7 +635,7 @@ def _render_html_table(payload: dict, output: Output) -> None:
             output.write(f"  {line}")
         return
     table = payload.get("table", {})
-    output.write(f"{payload.get('identifier', '')}  table {table.get('id', '?')}")
+    output.write(f"{payload.get('identifier', '')}  table {table.get('id') or '?'}")
     if table.get("caption"):
         output.write(f"  {table['caption']}")
     output.write(f"  {table.get('rows', 0)} rows x {table.get('columns', 0)} columns")
@@ -635,6 +644,11 @@ def _render_html_table(payload: dict, output: Output) -> None:
         output.write(table.get("markdown", ""))
     else:
         output.write("*[table published as an image; no extractable cells]*")
+        for url in table.get("urls", []):
+            output.write(f"![]({url})")
+        if table.get("markdown"):
+            output.write()
+            output.write(table["markdown"])
 
 
 def _render_html_files(payload: dict, output: Output) -> None:
@@ -659,11 +673,23 @@ def _render_html_files(payload: dict, output: Output) -> None:
     figures = payload.get("figures", [])
     output.heading(f"figures ({len(figures)})")
     if figures:
-        rows = [
-            [f.get("id") or "-", f.get("kind") or "-", (f.get("url") or "")[:70]]
-            for f in figures
-        ]
-        output.table(rows, headers=["id", "kind", "url"])
+        rows = []
+        for f in figures:
+            fid = f.get("id") or "-"
+            kind = f.get("kind") or "-"
+            urls = f.get("urls") or ([f["url"]] if f.get("url") else [])
+            if urls:
+                rows.append([fid, kind, urls[0]])
+                for extra_url in urls[1:]:
+                    rows.append(["", "", extra_url])
+            elif kind == "inline-svg":
+                count = f.get("inline_svg") or 1
+                rows.append([fid, kind, f"({count} inline <svg> diagram(s); see PDF or --raw)"])
+            elif kind == "missing":
+                rows.append([fid, kind, "(missing image in HTML rendering)"])
+            else:
+                rows.append([fid, kind, ""])
+        output.table(rows, headers=["id", "kind", "url"], truncate_last=False)
     for warning in payload.get("warnings", []):
         output.warn(warning)
 
