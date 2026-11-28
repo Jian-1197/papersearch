@@ -142,6 +142,7 @@ PAPER_FIELDS = (
     "title",
     "authors",
     "year",
+    "venue",
     "doi",
     "paper_id",
     "source",

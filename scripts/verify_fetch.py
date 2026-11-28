@@ -840,7 +840,10 @@ def test_missing_email_is_explained() -> None:
     from paperx.fetch.pdf import fetch_pdf
 
     previous_home = os.environ.get("PAPERX_HOME")
-    previous_env = os.environ.pop("UNPAYWALL_EMAIL", None)
+    saved_env = {
+        var: os.environ.pop(var, None)
+        for var in ("PAPERX_UNPAYWALL_EMAIL", "UNPAYWALL_EMAIL", "PAPERX_EMAIL", "EMAIL")
+    }
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["PAPERX_HOME"] = tmp  # empty config: no email anywhere
         try:
@@ -898,8 +901,9 @@ def test_missing_email_is_explained() -> None:
                 os.environ.pop("PAPERX_HOME", None)
             else:
                 os.environ["PAPERX_HOME"] = previous_home
-            if previous_env is not None:
-                os.environ["UNPAYWALL_EMAIL"] = previous_env
+            for var, val in saved_env.items():
+                if val is not None:
+                    os.environ[var] = val
 
 
 # ---------------------------------------------------------------- layering

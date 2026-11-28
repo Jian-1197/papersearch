@@ -63,3 +63,87 @@ class TestSourcePolicy:
         """
         for dropped in ("dblp", "hal", "ssrn", "doaj", "base", "citeseerx", "openaire", "google_scholar"):
             assert dropped not in DEFAULT_SOURCES
+
+
+class TestEmailFallback:
+    def _clear_email_envs(self, monkeypatch):
+        for var in (
+            "PAPERX_EMAIL",
+            "EMAIL",
+            "PAPERX_UNPAYWALL_EMAIL",
+            "UNPAYWALL_EMAIL",
+            "PAPERX_CROSSREF_EMAIL",
+            "CROSSREF_EMAIL",
+            "PAPERX_OPENALEX_EMAIL",
+            "OPENALEX_EMAIL",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_standalone_email_env_reused_by_providers(self, tmp_path: Path, monkeypatch):
+        from paperx.core.env import get_env
+
+        self._clear_email_envs(monkeypatch)
+        monkeypatch.setenv(ENV_HOME, str(tmp_path))
+
+        monkeypatch.setenv("EMAIL", "bare@example.org")
+        assert get_env("EMAIL") == "bare@example.org"
+        assert get_env("UNPAYWALL_EMAIL") == "bare@example.org"
+        assert get_env("CROSSREF_EMAIL") == "bare@example.org"
+        assert get_env("OPENALEX_EMAIL") == "bare@example.org"
+
+        monkeypatch.setenv("PAPERX_EMAIL", "scoped@example.org")
+        assert get_env("EMAIL") == "scoped@example.org"
+        assert get_env("UNPAYWALL_EMAIL") == "scoped@example.org"
+        assert get_env("CROSSREF_EMAIL") == "scoped@example.org"
+        assert get_env("OPENALEX_EMAIL") == "scoped@example.org"
+
+        # Provider-specific env overrides shared EMAIL without affecting others.
+        monkeypatch.setenv("OPENALEX_EMAIL", "oa@example.org")
+        monkeypatch.setenv("CROSSREF_EMAIL", "cr@example.org")
+        assert get_env("OPENALEX_EMAIL") == "oa@example.org"
+        assert get_env("CROSSREF_EMAIL") == "cr@example.org"
+        assert get_env("UNPAYWALL_EMAIL") == "scoped@example.org"
+
+    def test_providers_do_not_cross_fallback_to_other_specific_emails(self, tmp_path: Path, monkeypatch):
+        from paperx.core.env import get_env
+        from paperx.sources.crossref import CrossRefSearcher
+
+        self._clear_email_envs(monkeypatch)
+        monkeypatch.setenv(ENV_HOME, str(tmp_path))
+        monkeypatch.setenv("UNPAYWALL_EMAIL", "only-unpaywall@example.org")
+
+        assert get_env("UNPAYWALL_EMAIL") == "only-unpaywall@example.org"
+        assert get_env("CROSSREF_EMAIL") == ""
+        assert get_env("OPENALEX_EMAIL") == ""
+        assert CrossRefSearcher().email == CrossRefSearcher.DEFAULT_MAILTO
+
+    def test_config_email_shared_and_overridable_per_provider(self, tmp_path: Path, monkeypatch):
+        from paperx.core.env import get_env
+        from paperx.core.userconfig import set_value
+
+        self._clear_email_envs(monkeypatch)
+        monkeypatch.setenv(ENV_HOME, str(tmp_path))
+
+        set_value("email", "default@example.org")
+        assert get_env("EMAIL") == "default@example.org"
+        assert get_env("UNPAYWALL_EMAIL") == "default@example.org"
+        assert get_env("CROSSREF_EMAIL") == "default@example.org"
+        assert get_env("OPENALEX_EMAIL") == "default@example.org"
+
+        set_value("unpaywall_email", "unpaywall@example.org")
+        assert get_env("UNPAYWALL_EMAIL") == "unpaywall@example.org"
+        assert get_env("CROSSREF_EMAIL") == "default@example.org"
+        assert get_env("OPENALEX_EMAIL") == "default@example.org"
+
+        set_value("crossref_email", "crossref@example.org")
+        set_value("openalex_email", "openalex@example.org")
+        assert get_env("CROSSREF_EMAIL") == "crossref@example.org"
+        assert get_env("OPENALEX_EMAIL") == "openalex@example.org"
+        assert get_env("UNPAYWALL_EMAIL") == "unpaywall@example.org"
+
+        # PAPERX_EMAIL env overrides config file.
+        monkeypatch.setenv("PAPERX_EMAIL", "env@example.org")
+        assert get_env("EMAIL") == "env@example.org"
+        assert get_env("UNPAYWALL_EMAIL") == "env@example.org"
+        assert get_env("CROSSREF_EMAIL") == "env@example.org"
+        assert get_env("OPENALEX_EMAIL") == "env@example.org"

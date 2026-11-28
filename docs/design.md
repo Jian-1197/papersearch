@@ -11,6 +11,7 @@ paperx/
 ├── core/          模型、标识符归一化、按 host 限流、429 分类、CAS 存储、用户配置
 ├── sources/       8 源并发搜索 + OpenAlex 引文图
 ├── fetch/         原子下载、OA 回退链、魔数与标题校验
+├── cite.py        引用解析（arXiv→正式发表版升级）、META 缓存与规范 BibTeX/RIS 生成
 ├── texsource.py   arXiv LaTeX 源码无损拼接与图片渲染
 ├── htmlsource.py  arXiv LaTeXML HTML 投影与表格提取
 └── cli/           argparse 参数树、search-batch、watch 与渲染
@@ -36,16 +37,24 @@ paperx/
 
 ### 统一标识符（`core/ids.py`）
 
-arXiv / DOI / PMID / PMCID / OpenAlex 统一解析为 `PaperId`：
+arXiv / DOI / OpenReview / PMID / PMCID / OpenAlex 统一解析为 `PaperId`：
 
 - arXiv 版本号单独拆出存储，使 `2406.13155` 与 `2406.13155v3` 映射到同一篇论文记录。
+- 识别 arXiv 的 DataCite 预印本 DOI（`10.48550/arXiv.*`），将其与正式出版商 DOI 区分开。
 - 老式带斜杠的 arXiv ID（如 `hep-th/9901001`）在落盘键中扁平化为 `hep-th__9901001`。
-- URL 解析前先剥离 query/fragment，正文粘贴场景下剥离尾部标点（如 `)`、`.`）。
+- URL 解析前先剥离 query/fragment（OpenReview 的 `id=` 参数除外），正文粘贴场景下剥离尾部标点（如 `)`、`.`）。
 
-### 跨源去重（`core/model.py`）
+### 跨源去重与合并（`core/model.py`）
 
-- 优先按归一化 DOI / arXiv ID 匹配；回退文本去重键使用 **「标题 + 第一作者」** 而非「标题 + 全部作者」，避免不同数据源截断作者列表导致无法去重。
-- 8 个默认源按优先级排序（`arxiv, openreview, acm, europepmc, openalex, crossref, core, zenodo`），去重采用 **first-wins**，优先保留 arXiv 原生记录及其 `pdf_url`。
+- 跨源合流使用**多键等价（`identity_keys()`）**：同时索引正式 DOI、arXiv stem（含 DataCite arXiv DOI）以及「归一化标题 + 第一作者姓氏（兼容 `Family, Given` 与去重音）」，解决 arXiv 无 DOI 而 ACM/Crossref 有 DOI 时无法合流的问题；若两条记录携带**不同正式出版商 DOI**，拒绝仅凭标题合并（避免混淆会议版与期刊扩展版）。
+- 8 个默认源按优先级排序（`arxiv, openreview, acm, europepmc, openalex, crossref, core, zenodo`），合并采用 **Merge-Enrich**：主身份与 `pdf_url` 遵循 first-wins（优先保住 arXiv 原生 ID 与直链），同时吸收低优先级源提供的正式 `doi`、`venue`、卷期页码、`citations`、`references` 等书目字段，并在 `extra.sources` 记录合流来源。
+
+### 引用解析与规范 BibTeX（`cite.py`）
+
+- 默认优先解析**正式发表版（期刊/顶会）**，传 `--preprint` 可显式保留 arXiv 预印本。
+- arXiv 升级链：`arXiv 自身 publisher DOI` → `OpenAlex (10.48550/arXiv.<id>)` → `OpenAlex 标题匹配` → `Crossref 标题匹配` → `OpenReview 已录用论文`（标题回退强制校验标题相似度 + 作者姓氏 + 年份下界，避免误升）；拿到正式 DOI 后进一步通过 Crossref 补全卷/期/页码与出版社；若升级链路遭遇 429/网络异常则不将未确认的预印本写入 `checked_published` 缓存，避免缓存污染。
+- OpenReview ID/URL 引用在 OpenReview `/notes` 要求匿名交互验证时自动回退至 OpenAlex 的 landing URL 索引（`search -s openreview` 走 `/notes/search`，保持匿名可用）。
+- 完整元数据按内容寻址写入 `Store(META)`，不再从残缺的 PDF/LaTeX 下载索引构造缺作者条目；BibTeX 区分 `@inproceedings`/`@article`/`@misc`（arXiv 标准 `eprint`/`archivePrefix`/`primaryClass`），对缩写/混排大小写词自动加花括号保护并生成批内无冲突 citekey。
 
 ---
 

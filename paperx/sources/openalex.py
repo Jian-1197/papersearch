@@ -28,9 +28,10 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from typing import Any, Optional
+from urllib.parse import quote
 
 from .. import __version__
-from ..core.ids import extract_doi
+from ..core.ids import extract_doi, is_arxiv_doi, parse_arxiv, parse_arxiv_doi
 from ..core.model import Paper
 from .base import BaseSource, get_env
 
@@ -70,7 +71,9 @@ class OpenAlexSearcher(BaseSource):
     ) -> None:
         # Headers must exist before the session is built, so resolve them first.
         self.api_key = (api_key if api_key is not None else get_env("OPENALEX_API_KEY", "")).strip()
-        self.email = (email if email is not None else get_env("OPENALEX_EMAIL", "")).strip()
+        self.email = (
+            email if email is not None else get_env("OPENALEX_EMAIL", "")
+        ).strip()
         if self.email:
             self.USER_AGENT = f"paperx/{__version__} (mailto:{self.email})"
         super().__init__(registry=registry, session=session)
@@ -155,12 +158,141 @@ class OpenAlexSearcher(BaseSource):
                 published_date = datetime.strptime(pub_date_str, "%Y-%m-%d")
             except (TypeError, ValueError):
                 published_date = None
+        if published_date is None:
+            pub_year = item.get("publication_year")
+            if isinstance(pub_year, int) and not isinstance(pub_year, bool) and 1 <= pub_year <= 9999:
+                published_date = datetime(pub_year, 1, 1)
 
         concepts = [
             concept.get("display_name")
             for concept in (item.get("concepts") or [])
             if isinstance(concept, dict) and concept.get("display_name")
         ]
+
+        # Extract venue, biblio and multi-version location metadata that
+        # OpenAlex already returns on every work object.
+        primary_source = (
+            (primary_location.get("source") or {}) if isinstance(primary_location, dict) else {}
+        )
+        primary_source_name = str(primary_source.get("display_name") or "").strip()
+        primary_source_type = str(primary_source.get("type") or "").strip().lower()
+        primary_version = str((primary_location or {}).get("version") or "").strip()
+        publisher = str(primary_source.get("host_organization_name") or "").strip()
+
+        work_type = str(item.get("type") or "").strip().lower()
+        type_crossref = str(item.get("type_crossref") or "").strip().lower()
+
+        biblio = item.get("biblio") or {}
+        volume = str(biblio.get("volume") or "").strip()
+        issue = str(biblio.get("issue") or "").strip()
+        first_page = str(biblio.get("first_page") or "").strip()
+        last_page = str(biblio.get("last_page") or "").strip()
+        if first_page and last_page and first_page != last_page:
+            pages = f"{first_page}--{last_page}"
+        else:
+            pages = first_page or last_page
+
+        arxiv_stem = ""
+        if doi:
+            from_doi = parse_arxiv_doi(doi)
+            if from_doi is not None:
+                arxiv_stem = from_doi.value
+
+        published_venue = ""
+        published_doi = doi if (doi and not is_arxiv_doi(doi)) else ""
+        published_source_type = ""
+
+        if primary_source_name and primary_source_type in {"journal", "conference", "book series"}:
+            published_venue = primary_source_name
+            published_source_type = primary_source_type
+
+        for loc in item.get("locations") or []:
+            if not isinstance(loc, dict):
+                continue
+            loc_source = loc.get("source") or {}
+            loc_name = str(loc_source.get("display_name") or "").strip()
+            loc_type = str(loc_source.get("type") or "").strip().lower()
+            loc_version = str(loc.get("version") or "").strip()
+            loc_doi = str(loc.get("doi") or "").replace("https://doi.org/", "").strip()
+            loc_landing = str(loc.get("landing_page_url") or "")
+            loc_pdf = str(loc.get("pdf_url") or "")
+
+            if not arxiv_stem:
+                for candidate in (loc_doi, loc_landing, loc_pdf):
+                    if not candidate:
+                        continue
+                    via = parse_arxiv_doi(candidate) or parse_arxiv(candidate)
+                    if via is not None:
+                        arxiv_stem = via.value
+                        break
+
+            if not published_doi and loc_doi and not is_arxiv_doi(loc_doi):
+                published_doi = loc_doi
+            if (
+                not published_venue
+                and loc_name
+                and (
+                    loc_type in {"journal", "conference", "book series"}
+                    or (loc_version == "publishedVersion" and loc_type != "repository")
+                )
+            ):
+                published_venue = loc_name
+                published_source_type = loc_type
+                if not publisher:
+                    publisher = str(loc_source.get("host_organization_name") or "").strip()
+
+        effective_source_type = published_source_type or primary_source_type
+        if type_crossref == "proceedings-article" or effective_source_type == "conference":
+            pub_type = "inproceedings"
+        elif work_type == "preprint" or (effective_source_type == "repository" and not published_venue):
+            pub_type = "preprint"
+        elif type_crossref == "journal-article" or work_type == "article" or effective_source_type == "journal":
+            pub_type = "article"
+        elif type_crossref == "book-chapter" or work_type == "book-chapter":
+            pub_type = "incollection"
+        elif work_type in {"book", "monograph", "edited-book"}:
+            pub_type = "book"
+        else:
+            pub_type = work_type or ""
+
+        venue = published_venue or (
+            primary_source_name if primary_source_type != "repository" else ""
+        )
+        # Prefer the published DOI when the work's top-level DOI is a DataCite arXiv DOI.
+        if published_doi and (not doi or is_arxiv_doi(doi)):
+            doi = published_doi
+
+        extra: dict[str, Any] = {
+            "is_oa": bool(open_access.get("is_oa")),
+            "pdf_is_direct": pdf_is_direct,
+            "openalex_id": paper_id,
+        }
+        if pub_type:
+            extra["pub_type"] = pub_type
+        if work_type:
+            extra["work_type"] = work_type
+        if type_crossref:
+            extra["type_crossref"] = type_crossref
+        if effective_source_type:
+            extra["venue_type"] = effective_source_type
+        if primary_version:
+            extra["version"] = primary_version
+        if primary_source_name:
+            extra["primary_source"] = primary_source_name
+        if volume:
+            extra["volume"] = volume
+        if issue:
+            extra["issue"] = issue
+        if pages:
+            extra["pages"] = pages
+        if publisher:
+            extra["publisher"] = publisher
+        if arxiv_stem:
+            extra["arxiv_id"] = arxiv_stem
+        if published_doi:
+            extra["published_doi"] = published_doi
+        if published_venue:
+            extra["published_venue"] = published_venue
 
         return Paper(
             paper_id=paper_id,
@@ -169,6 +301,7 @@ class OpenAlexSearcher(BaseSource):
             abstract=abstract,
             url=url,
             pdf_url=pdf_url,
+            venue=venue,
             published_date=published_date,
             source=self.name,
             categories=concepts[:5],
@@ -182,8 +315,30 @@ class OpenAlexSearcher(BaseSource):
             # OpenAlex's own openness verdict stays separate from pdf_url: a
             # work can be open access while its only indexed link is a landing
             # page, and the fetch layer must not treat that as a PDF.
-            extra={"is_oa": bool(open_access.get("is_oa")), "pdf_is_direct": pdf_is_direct},
+            extra=extra,
         )
+
+    def get_paper_by_id(self, identifier: str) -> Optional[Paper]:
+        """Look up a single OpenAlex work by W-id or DOI (including arXiv DataCite DOI)."""
+        raw = (identifier or "").strip()
+        if not raw:
+            return None
+        if raw.lower().startswith(("https://doi.org/", "http://doi.org/")):
+            raw = "doi:" + raw.split("doi.org/", 1)[1]
+        elif raw.startswith("10."):
+            raw = "doi:" + raw
+        elif raw.lower().startswith(("https://openalex.org/", "http://openalex.org/")):
+            raw = _work_id(raw)
+
+        params: dict[str, Any] = {}
+        if self.email:
+            params["mailto"] = self.email
+        url = f"{self.BASE_URL}/{quote(raw, safe=':/')}"
+        response = self._get_retrying(url, params=params or None)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return self._parse_work(response.json())
 
     # -- citation graph ---------------------------------------------------
 
@@ -220,18 +375,30 @@ class OpenAlexSearcher(BaseSource):
         """
         wanted = max(1, int(limit))
         params: dict[str, Any] = {
-            "search": query,
             "per_page": min(wanted, self.MAX_PER_PAGE),
         }
+        if (query or "").strip():
+            params["search"] = query
         # The mailto query parameter is the form OpenAlex's docs recommend for
         # the polite pool. The User-Agent already carries it (see __init__),
         # but the parameter form is what their examples use and it also
         # reaches the endpoint when a proxy strips custom headers.
         if self.email:
             params["mailto"] = self.email
+        filters: list[str] = []
         filter_value = (kwargs.get("filter") or "").strip()
         if filter_value:
-            params["filter"] = filter_value
+            filters.append(filter_value)
+        year = kwargs.get("year")
+        if year is not None and not isinstance(year, bool):
+            try:
+                year_int = int(year)
+            except (TypeError, ValueError):
+                year_int = None
+            if year_int and 1 <= year_int <= 9999:
+                filters.append(f"publication_year:{year_int}")
+        if filters:
+            params["filter"] = ",".join(filters)
 
         response = self._get_retrying(params=params)
         response.raise_for_status()

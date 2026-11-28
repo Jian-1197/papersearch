@@ -103,6 +103,10 @@ def test_parser() -> None:
     eq("tex --entry parsed", args.entry, "ms.tex")
     eq("tex --render parsed", args.render, 2)
 
+    args = parser.parse_args(["cite", "1706.03762", "--preprint", "-f"])
+    eq("cite --preprint parsed", args.preprint, True)
+    eq("cite --force parsed", args.force, True)
+
     args = parser.parse_args(["--json", "sources"])
     eq("global json flag", args.json_output, True)
 
@@ -262,7 +266,7 @@ def test_fields() -> None:
         <= set(record)
         | {
             "paper_id", "source", "published_date", "citations", "pdf_url", "url",
-            "abstract", "categories", "keywords",
+            "venue", "abstract", "categories", "keywords",
         },
     )
     check("derived fields are a subset of exposed fields", set(DERIVED_FIELDS) <= set(PAPER_FIELDS))

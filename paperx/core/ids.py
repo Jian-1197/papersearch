@@ -22,6 +22,7 @@ DOI = "doi"
 PMID = "pmid"
 PMCID = "pmcid"
 OPENALEX = "openalex"
+OPENREVIEW = "openreview"
 UNKNOWN = "unknown"
 
 # --------------------------------------------------------------------------
@@ -71,6 +72,25 @@ _PMC_URL_RE = re.compile(
 _OPENALEX_RE = re.compile(r"^(?:openalex:\s*)?(W\d{4,12})$", re.IGNORECASE)
 _OPENALEX_URL_RE = re.compile(
     r"^(?:https?://)?(?:api\.)?openalex\.org/(?:works/)?(W\d{4,12})/?$",
+    re.IGNORECASE,
+)
+
+# --------------------------------------------------------------------------
+# OpenReview
+# --------------------------------------------------------------------------
+
+_OPENREVIEW_PREFIX_RE = re.compile(
+    r"^openreview:\s*([A-Za-z0-9_-]{4,128})$", re.IGNORECASE
+)
+_OPENREVIEW_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?openreview\.net/(?:forum|pdf)\?(?:[^#]*&)?id=([A-Za-z0-9_-]{4,128})(?:[&#].*)?$",
+    re.IGNORECASE,
+)
+
+# DataCite assigns every arXiv record a DOI of this form. It identifies the
+# preprint rather than a published conference/journal version.
+_ARXIV_DATACITE_DOI_RE = re.compile(
+    r"^10\.48550/arxiv\.(.+)$",
     re.IGNORECASE,
 )
 
@@ -220,6 +240,42 @@ def parse_openalex(raw: str) -> Optional[PaperId]:
     return PaperId(kind=OPENALEX, value=match.group(1).upper(), raw=raw.strip())
 
 
+def parse_openreview(raw: str) -> Optional[PaperId]:
+    """Parse 'openreview:<id>' or an openreview.net forum/pdf URL."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    url = _OPENREVIEW_URL_RE.match(text)
+    if url:
+        return PaperId(kind=OPENREVIEW, value=url.group(1), raw=raw.strip())
+    match = _OPENREVIEW_PREFIX_RE.match(text)
+    if not match:
+        return None
+    return PaperId(kind=OPENREVIEW, value=match.group(1), raw=raw.strip())
+
+
+def parse_arxiv_doi(doi: str) -> Optional[PaperId]:
+    """Return the arXiv PaperId when 'doi' is an arXiv DataCite DOI (10.48550/arXiv.*)."""
+    if not isinstance(doi, str):
+        return None
+    text = doi.strip()
+    if not text:
+        return None
+    parsed_doi = parse_doi(text)
+    bare = parsed_doi.value if parsed_doi is not None else text
+    match = _ARXIV_DATACITE_DOI_RE.match(bare)
+    if not match:
+        return None
+    return parse_arxiv(match.group(1))
+
+
+def is_arxiv_doi(doi: str) -> bool:
+    """True when 'doi' is arXiv's own DataCite preprint DOI rather than a publisher DOI."""
+    return parse_arxiv_doi(doi) is not None
+
+
 def parse_id(raw: str) -> PaperId:
     """Parse any supported identifier.
 
@@ -233,7 +289,7 @@ def parse_id(raw: str) -> PaperId:
     if not isinstance(raw, str):
         raise TypeError("identifier must be a string")
 
-    for parser in (parse_doi, parse_arxiv, parse_pmcid, parse_openalex, parse_pmid):
+    for parser in (parse_doi, parse_arxiv, parse_openreview, parse_pmcid, parse_openalex, parse_pmid):
         parsed = parser(raw)
         if parsed is not None:
             return parsed

@@ -86,6 +86,22 @@ class EuropePMCSearcher(BaseSource):
                 break
         return papers
 
+    def get_paper_by_id(self, identifier: str) -> Optional[Paper]:
+        """Look up a single paper by PMID or PMCID."""
+        raw = (identifier or "").strip()
+        if not raw:
+            return None
+        upper = raw.upper()
+        if upper.startswith("PMC"):
+            query = f"PMCID:{upper}"
+        else:
+            pmid = upper.removeprefix("PMID:").strip()
+            if not pmid.isdigit():
+                return None
+            query = f"EXT_ID:{pmid}"
+        papers = self.search(query, limit=1)
+        return papers[0] if papers else None
+
     def _parse_item(self, item: dict[str, Any]) -> Optional[Paper]:
         """Map one Europe PMC result to a Paper."""
         paper_id = item.get("id", "")
@@ -168,6 +184,22 @@ class EuropePMCSearcher(BaseSource):
             keywords = [keyword_list]
 
         journal_title = item.get("journalTitle", "")
+        extra: dict[str, Any] = {
+            "journal": journal_title,
+            "pub_type": "article",
+            "issn": item.get("journalISSN", ""),
+            "is_open_access": item.get("isOpenAccess", "N") == "Y",
+            "open_access_licence": item.get("openAccessLicence", ""),
+            "pmid": item.get("pmid", ""),
+            "pmcid": item.get("pmcid", ""),
+        }
+        if item.get("journalVolume"):
+            extra["volume"] = str(item["journalVolume"]).strip()
+        if item.get("issue"):
+            extra["issue"] = str(item["issue"]).strip()
+        if item.get("pageInfo"):
+            extra["pages"] = str(item["pageInfo"]).strip()
+
         return Paper(
             paper_id=paper_id,
             title=title,
@@ -175,18 +207,12 @@ class EuropePMCSearcher(BaseSource):
             abstract=abstract,
             url=landing_url,
             pdf_url=pdf_url,
+            venue=journal_title,
             published_date=pub_date,
             source=self.name,
             categories=[journal_title] if journal_title else [],
             keywords=keywords[:10],
             doi=doi,
             citations=item.get("citedByCount", 0),
-            extra={
-                "journal": journal_title,
-                "issn": item.get("journalISSN", ""),
-                "is_open_access": item.get("isOpenAccess", "N") == "Y",
-                "open_access_licence": item.get("openAccessLicence", ""),
-                "pmid": item.get("pmid", ""),
-                "pmcid": item.get("pmcid", ""),
-            },
+            extra=extra,
         )

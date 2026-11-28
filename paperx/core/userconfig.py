@@ -32,23 +32,33 @@ CONFIG_FILENAME = "config.json"
 
 #: Keys paperx understands, with a human description used by 'paperx config'.
 KNOWN_KEYS: dict[str, str] = {
-    "email": "contact address for Unpaywall and Crossref polite pools",
-    "unpaywall_email": "alias for 'email'",
+    "email": "default contact email (reused by Unpaywall, Crossref and OpenAlex)",
+    "unpaywall_email": "Unpaywall contact email (overrides 'email')",
+    "crossref_email": "Crossref/ACM contact email (overrides 'email')",
+    "openalex_email": "OpenAlex contact email (overrides 'email')",
     "core_api_key": "CORE API key (raises the anonymous rate limit)",
-    "openalex_email": "contact address sent to OpenAlex",
     "openalex_api_key": "OpenAlex key (raises the rate limit)",
     "zenodo_access_token": "Zenodo token for restricted records",
 }
 
-#: Config keys map onto the environment variable names the layers already read.
+#: Config keys map onto the environment variable names the layers read.
 _KEY_TO_ENV: dict[str, str] = {
-    "email": "UNPAYWALL_EMAIL",
+    "email": "EMAIL",
     "unpaywall_email": "UNPAYWALL_EMAIL",
-    "core_api_key": "CORE_API_KEY",
+    "crossref_email": "CROSSREF_EMAIL",
     "openalex_email": "OPENALEX_EMAIL",
+    "core_api_key": "CORE_API_KEY",
     "openalex_api_key": "OPENALEX_API_KEY",
     "zenodo_access_token": "ZENODO_ACCESS_TOKEN",
 }
+
+#: Provider-specific email variables that inherit the shared 'email' default
+#: when they are not set explicitly.
+EMAIL_FALLBACK_ENVS: frozenset[str] = frozenset({
+    "UNPAYWALL_EMAIL",
+    "CROSSREF_EMAIL",
+    "OPENALEX_EMAIL",
+})
 
 
 def config_path(settings: Optional[Settings] = None) -> Path:
@@ -118,14 +128,19 @@ def unset_value(key: str, settings: Optional[Settings] = None) -> bool:
 def lookup(name: str, settings: Optional[Settings] = None) -> str:
     """Return the configured value for an *environment variable* name.
 
-    The file stores friendlier keys ('email'), so the mapping is inverted here:
-    a caller asking for 'UNPAYWALL_EMAIL' gets whatever 'email' or
-    'unpaywall_email' holds.
+    Checks the exact matching key first (e.g. 'unpaywall_email' for
+    'UNPAYWALL_EMAIL'), then falls back to the shared 'email' key for
+    provider-specific email variables when unset.
     """
     values = load(settings)
+    env_upper = name.strip().upper()
     for key, env_name in _KEY_TO_ENV.items():
-        if env_name == name and values.get(key):
+        if env_name == env_upper and values.get(key):
             return str(values[key]).strip()
     # Also accept a direct match on the lower-cased name.
     direct = values.get(name.strip().lower())
-    return str(direct).strip() if direct else ""
+    if direct:
+        return str(direct).strip()
+    if env_upper in EMAIL_FALLBACK_ENVS and values.get("email"):
+        return str(values["email"]).strip()
+    return ""

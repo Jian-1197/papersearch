@@ -31,13 +31,13 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Optional
 from xml.etree import ElementTree
 
 import feedparser
 import requests
 
-from ..core.ids import extract_doi
+from ..core.ids import extract_doi, parse_arxiv
 from ..core.model import Paper
 from .base import BaseSource
 
@@ -79,13 +79,27 @@ class ArxivSearcher(BaseSource):
             query: Free text, or arXiv's structured syntax.
             limit: Maximum records to return.
             **kwargs: 'sort_by' ('relevance' | 'lastUpdatedDate' |
-                'submittedDate') and 'sort_order' ('ascending' | 'descending').
+                'submittedDate'), 'sort_order' ('ascending' | 'descending'),
+                and 'year' (restricts submittedDate to that calendar year).
 
         Raises:
             requests.RequestException: when no usable response was obtained.
         """
+        search_query = self._build_search_query(query)
+        year = kwargs.get("year")
+        if year is not None and not isinstance(year, bool):
+            try:
+                year_int = int(year)
+            except (TypeError, ValueError):
+                year_int = None
+            if year_int and 1990 <= year_int <= 9999:
+                search_query = (
+                    f"({search_query}) AND "
+                    f"submittedDate:[{year_int}01010000 TO {year_int}12312359]"
+                )
+
         params = {
-            "search_query": self._build_search_query(query),
+            "search_query": search_query,
             "max_results": max(1, min(int(limit), self.MAX_RESULTS_PER_REQUEST)),
             "sortBy": kwargs.get("sort_by", "relevance"),
             "sortOrder": kwargs.get("sort_order", "descending"),
@@ -103,6 +117,30 @@ class ArxivSearcher(BaseSource):
             if len(papers) >= limit:
                 break
         return papers
+
+    def get_paper_by_id(self, arxiv_id: str) -> Optional[Paper]:
+        """Look up one arXiv paper by exact identifier via 'id_list='.
+
+        Using 'search_query=all:<id>' matches other papers that mention the id
+        in their abstract or comments; 'id_list' resolves the exact record.
+        """
+        parsed = parse_arxiv(arxiv_id)
+        if parsed is None:
+            return None
+        response = self._request_with_retries({"id_list": parsed.versioned})
+        feed = feedparser.parse(response.content)
+        for entry in feed.entries:
+            entry_id = str(entry.get("id") or "")
+            if "/abs/" not in entry_id:
+                continue
+            if not (entry.get("title") or "").strip():
+                continue
+            try:
+                return self._paper_from_entry(entry)
+            except Exception as exc:
+                logger.warning("Error parsing arXiv entry for %s: %s", arxiv_id, exc)
+                return None
+        return None
 
     # -- request path -----------------------------------------------------
 
@@ -235,25 +273,53 @@ class ArxivSearcher(BaseSource):
             "",
         )
 
-        doi = entry.get("doi", "") or extract_doi(entry.get("summary", "")) or extract_doi(entry.get("id", ""))
+        # feedparser maps <arxiv:doi> to 'arxiv_doi', not 'doi'.
+        doi = (
+            extract_doi(str(entry.get("arxiv_doi") or ""))
+            or extract_doi(str(entry.get("doi") or ""))
+        )
         for link in entry.get("links", []):
             if link.get("title") == "doi":
                 doi = doi or extract_doi(link.get("href", ""))
+        doi = doi or extract_doi(entry.get("summary", "")) or extract_doi(entry.get("id", ""))
+
+        raw_id = entry["id"].split("/abs/", 1)[-1]
+        parsed_id = parse_arxiv(raw_id)
+        categories = [tag.get("term", "") for tag in entry.get("tags", []) if tag.get("term")]
+        primary_cat_obj = entry.get("arxiv_primary_category")
+        primary_category = (
+            primary_cat_obj.get("term", "") if isinstance(primary_cat_obj, dict) else ""
+        ) or (categories[0] if categories else "")
+        journal_ref = " ".join(str(entry.get("arxiv_journal_ref") or "").split())
+        comment = " ".join(str(entry.get("arxiv_comment") or "").split())
+
+        extra: dict[str, Any] = {
+            "arxiv_id": parsed_id.value if parsed_id is not None else raw_id,
+            "pub_type": "preprint",
+        }
+        if primary_category:
+            extra["primary_category"] = primary_category
+        if journal_ref:
+            extra["journal_ref"] = journal_ref
+        if comment:
+            extra["comment"] = comment
 
         return Paper(
             # Legacy identifiers carry the category (hep-th/9901001); keeping
             # the slash here is correct -- flattening happens at write time via
             # PaperId.filesystem_stem.
-            paper_id=entry["id"].split("/abs/", 1)[-1],
-            title=entry.get("title", ""),
+            paper_id=raw_id,
+            title=" ".join(str(entry.get("title", "")).split()),
             authors=authors,
             abstract=entry.get("summary", ""),
             url=entry.get("id", ""),
             pdf_url=pdf_url,
+            venue=journal_ref,
             published_date=published,
             updated_date=updated,
             source="arxiv",
-            categories=[tag.get("term", "") for tag in entry.get("tags", []) if tag.get("term")],
+            categories=categories,
             keywords=[],
             doi=doi,
+            extra=extra,
         )

@@ -14,11 +14,12 @@ but hardened in three ways that the search layer needs:
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Iterable, Optional, Union
 
-from .ids import DOI, PaperId, parse_id
+from .ids import DOI, PaperId, is_arxiv_doi, parse_arxiv, parse_arxiv_doi, parse_id
 
 DateValue = Optional[Union[date, datetime, str]]
 
@@ -28,6 +29,87 @@ _AUTHOR_SPLIT_RE = re.compile(r"\s*(?:;|\band\b|&)\s*")
 #: '&'). Splitting on a bare uppercase-initial comma turned every such name
 #: into two half-names and doubled the author list.
 _AUTHOR_COMMA_RE = re.compile(r"\s*,\s*")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "phd", "md"})
+_PREPRINT_VENUE_RE = re.compile(
+    r"^(?:arxiv(?:\s*\([^)]*\))?|corr|biorxiv|medrxiv|ssrn|preprint|submitted\s+to\b.*)$",
+    re.IGNORECASE,
+)
+_REJECTED_STATUSES = frozenset({"rejected", "withdrawn", "desk_rejected"})
+_BIBLIO_EXTRA_KEYS = (
+    "pub_type",
+    "container_title",
+    "booktitle",
+    "journal",
+    "event",
+    "volume",
+    "issue",
+    "pages",
+    "page",
+    "article_number",
+    "publisher",
+    "issn",
+    "isbn",
+    "bibtex",
+    "venue_id",
+    "venue_status",
+    "published_doi",
+    "published_venue",
+    "openalex_id",
+    "arxiv_id",
+    "journal_ref",
+    "comment",
+)
+
+
+def _ascii_fold(text: str) -> str:
+    """Fold Unicode accents into plain ASCII lowercase."""
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    return decomposed.encode("ascii", "ignore").decode("ascii").lower()
+
+
+def normalize_title_key(title: str) -> str:
+    """Normalise a title for cross-source matching.
+
+    Strips punctuation, LaTeX braces, case and accents so minor formatting
+    differences ('Foo: A Bar.' vs 'Foo - A Bar') collapse to one key.
+    """
+    folded = _ascii_fold(title)
+    return _NON_ALNUM_RE.sub(" ", folded).strip()
+
+
+def author_surname(author: str) -> str:
+    """Extract a normalised surname from 'Given Family' or 'Family, Given'."""
+    raw = (author or "").strip()
+    if not raw:
+        return ""
+    if "," in raw:
+        candidate = raw.split(",", 1)[0].strip()
+    else:
+        tokens = [tok for tok in raw.split() if tok]
+        # Strip DBLP homonym disambiguation numbers ('Wei Zhang 0001') and
+        # generational suffixes ('John Smith Jr.').
+        while len(tokens) > 1 and (
+            (tokens[-1].isdigit() and len(tokens[-1]) == 4)
+            or _NON_ALNUM_RE.sub("", _ascii_fold(tokens[-1])) in _NAME_SUFFIXES
+        ):
+            tokens.pop()
+        candidate = tokens[-1] if tokens else ""
+    return _NON_ALNUM_RE.sub("", _ascii_fold(candidate))
+
+
+def first_author_surname(authors: Iterable[str]) -> str:
+    """Normalised surname of the first author, or '' when absent."""
+    for author in authors:
+        surname = author_surname(author)
+        if surname:
+            return surname
+    return ""
+
+
+def _is_preprint_venue(venue: str) -> bool:
+    text = (venue or "").strip()
+    return not text or bool(_PREPRINT_VENUE_RE.match(text))
 
 
 def _coerce_authors(value: Union[str, Iterable[str], None]) -> list[str]:
@@ -89,6 +171,7 @@ class Paper:
     keywords: list[str] = field(default_factory=list)
     citations: int = 0
     references: list[str] = field(default_factory=list)
+    venue: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -98,6 +181,7 @@ class Paper:
         self.abstract = (self.abstract or "").strip()
         self.pdf_url = (self.pdf_url or "").strip()
         self.url = (self.url or "").strip()
+        self.venue = (self.venue or "").strip()
         self.authors = _coerce_authors(self.authors)  # type: ignore[arg-type]
         self.categories = _coerce_str_list(self.categories)  # type: ignore[arg-type]
         self.keywords = _coerce_str_list(self.keywords)  # type: ignore[arg-type]
@@ -105,6 +189,14 @@ class Paper:
         self.citations = _coerce_citations(self.citations)
         if self.extra is None:
             self.extra = {}
+        if not self.venue and self.extra:
+            status = str(self.extra.get("venue_status") or "").strip().lower()
+            if status not in _REJECTED_STATUSES:
+                for key in ("published_venue", "venue", "container_title", "booktitle", "journal"):
+                    val = self.extra.get(key)
+                    if isinstance(val, str) and val.strip():
+                        self.venue = val.strip()
+                        break
 
     # -- identity ---------------------------------------------------------
 
@@ -125,11 +217,59 @@ class Paper:
             return f"title:{title}|first:{first}"
         return f"id:{self.source}:{self.paper_id.lower()}"
 
+    def identity_keys(self) -> tuple[str, ...]:
+        """All equivalence keys that identify this paper across sources.
+
+        Unlike 'key()' (which returns one canonical string for watch state and
+        legacy callers), a paper can carry multiple cross-provider join keys at
+        once -- for example an arXiv copy without a publisher DOI and an ACM
+        copy with one still share the same normalised title + first-author
+        surname, and an OpenAlex record with a DataCite arXiv DOI shares the
+        arXiv stem with the native arXiv record.
+        """
+        keys: list[str] = []
+        doi = self.doi.strip().lower()
+        if doi:
+            keys.append(f"doi:{doi}")
+            from_doi = parse_arxiv_doi(doi)
+            if from_doi is not None:
+                keys.append(f"arxiv:{from_doi.value.lower()}")
+
+        pub_doi = str((self.extra or {}).get("published_doi") or "").strip().lower()
+        if pub_doi and f"doi:{pub_doi}" not in keys:
+            keys.append(f"doi:{pub_doi}")
+
+        arxiv = self.arxiv_id()
+        if arxiv is not None:
+            arxiv_key = f"arxiv:{arxiv.value.lower()}"
+            if arxiv_key not in keys:
+                keys.append(arxiv_key)
+
+        norm_title = normalize_title_key(self.title)
+        if norm_title:
+            surname = first_author_surname(self.authors)
+            title_key = f"ntitle:{norm_title}|surname:{surname}"
+            if title_key not in keys:
+                keys.append(title_key)
+
+        if not keys:
+            keys.append(f"id:{self.source}:{self.paper_id.lower()}")
+        return tuple(keys)
+
     def arxiv_id(self) -> Optional[PaperId]:
         """Return the arXiv identifier when this record is an arXiv paper."""
         parsed = parse_id(self.paper_id) if self.paper_id else None
         if parsed is not None and parsed.kind == "arxiv":
             return parsed
+        extra_arxiv = (self.extra or {}).get("arxiv_id")
+        if isinstance(extra_arxiv, str) and extra_arxiv.strip():
+            via_extra = parse_arxiv(extra_arxiv)
+            if via_extra is not None:
+                return via_extra
+        if self.doi:
+            via_doi = parse_arxiv_doi(self.doi)
+            if via_doi is not None:
+                return via_doi
         for candidate in (self.url, self.pdf_url):
             if candidate:
                 via_url = parse_id(candidate)
@@ -152,6 +292,7 @@ class Paper:
             "updated_date": _iso(self.updated_date),
             "pdf_url": self.pdf_url,
             "url": self.url,
+            "venue": self.venue,
             "categories": list(self.categories),
             "keywords": list(self.keywords),
             "citations": self.citations,
@@ -180,21 +321,190 @@ def _iso(value: DateValue) -> str:
     return str(value)
 
 
-def dedupe(papers: Iterable[Paper]) -> list[Paper]:
-    """Drop duplicates by 'Paper.key()', keeping first occurrence.
+def _clone_paper(paper: Paper) -> Paper:
+    return Paper(
+        title=paper.title,
+        source=paper.source,
+        paper_id=paper.paper_id,
+        authors=list(paper.authors),
+        abstract=paper.abstract,
+        doi=paper.doi,
+        published_date=paper.published_date,
+        updated_date=paper.updated_date,
+        pdf_url=paper.pdf_url,
+        url=paper.url,
+        venue=paper.venue,
+        categories=list(paper.categories),
+        keywords=list(paper.keywords),
+        citations=paper.citations,
+        references=list(paper.references),
+        extra=dict(paper.extra),
+    )
 
-    First-wins is deliberate: callers pass sources in priority order, and
-    arXiv/CORE records carry better pdf_url values than aggregator copies.
+
+def _is_published_record(paper: Paper) -> bool:
+    """True when 'paper' appears to come from a formal venue rather than a preprint."""
+    extra = paper.extra or {}
+    pub_type = str(extra.get("pub_type") or "").strip().lower()
+    if pub_type == "preprint" or paper.source == "arxiv":
+        return False
+    if pub_type in {"inproceedings", "article", "incollection", "book"}:
+        return True
+    status = str(extra.get("venue_status") or "").strip().lower()
+    if status == "accepted":
+        return True
+    if paper.venue and not _is_preprint_venue(paper.venue):
+        return True
+    if paper.doi and not is_arxiv_doi(paper.doi) and paper.source not in {"arxiv", "zenodo"}:
+        return True
+    return False
+
+
+def _publisher_doi(paper: Paper) -> str:
+    """Return a lower-cased non-arXiv DOI if the record carries one, else ''."""
+    doi = (paper.doi or "").strip().lower()
+    if doi and not is_arxiv_doi(doi):
+        return doi
+    return ""
+
+
+def _conflicts_on_publisher_doi(a: Paper, b: Paper) -> bool:
+    """True when two records carry distinct non-arXiv publisher DOIs.
+
+    Two papers with the same title and author but different publisher DOIs are
+    often distinct editions (e.g. a conference paper and its extended journal
+    version) and should not collapse on a title-only match.
     """
-    seen: set[str] = set()
-    out: list[Paper] = []
-    for paper in papers:
-        key = paper.key()
-        if key in seen:
+    doi_a = _publisher_doi(a)
+    doi_b = _publisher_doi(b)
+    return bool(doi_a and doi_b and doi_a != doi_b)
+
+
+def _merge_into(primary: Paper, incoming: Paper) -> None:
+    """Enrich 'primary' in place with non-empty or more authoritative metadata.
+
+    First-wins is preserved for primary identity, title and pdf_url so arXiv
+    copies keep their native id and direct PDF link, while downstream sources
+    contribute published DOI, venue, bibliographic details, citations and
+    references that arXiv records lack.
+    """
+    primary_is_pub = _is_published_record(primary)
+    incoming_is_pub = _is_published_record(incoming)
+
+    # Preserve any arXiv stem on extra before a published DOI is attached.
+    for candidate in (primary, incoming):
+        arx = candidate.arxiv_id()
+        if arx is not None and not primary.extra.get("arxiv_id"):
+            primary.extra["arxiv_id"] = arx.value
+
+    if incoming.doi:
+        if not primary.doi or (is_arxiv_doi(primary.doi) and not is_arxiv_doi(incoming.doi)):
+            primary.doi = incoming.doi
+
+    if incoming.venue:
+        if not primary.venue or (_is_preprint_venue(primary.venue) and not _is_preprint_venue(incoming.venue)):
+            primary.venue = incoming.venue
+
+    if not primary.authors and incoming.authors:
+        primary.authors = list(incoming.authors)
+    if not primary.abstract and incoming.abstract:
+        primary.abstract = incoming.abstract
+    if primary.published_date is None and incoming.published_date is not None:
+        primary.published_date = incoming.published_date
+    if primary.updated_date is None and incoming.updated_date is not None:
+        primary.updated_date = incoming.updated_date
+    if not primary.pdf_url and incoming.pdf_url:
+        primary.pdf_url = incoming.pdf_url
+    if not primary.url and incoming.url:
+        primary.url = incoming.url
+    if incoming.citations > primary.citations:
+        primary.citations = incoming.citations
+    if not primary.references and incoming.references:
+        primary.references = list(incoming.references)
+    if not primary.categories and incoming.categories:
+        primary.categories = list(incoming.categories)
+    if not primary.keywords and incoming.keywords:
+        primary.keywords = list(incoming.keywords)
+
+    # Merge bibliographic extras: always fill missing keys, and allow a
+    # published record to upgrade preprint-only bibliographic metadata.
+    for key, value in (incoming.extra or {}).items():
+        if key == "sources" or value in (None, "", [], {}):
             continue
-        seen.add(key)
-        out.append(paper)
-    return out
+        existing = primary.extra.get(key)
+        if existing in (None, "", [], {}):
+            primary.extra[key] = value
+        elif not primary_is_pub and incoming_is_pub and key in _BIBLIO_EXTRA_KEYS:
+            primary.extra[key] = value
+
+    # Record provenance only when multiple sources actually merged.
+    sources = list(primary.extra.get("sources") or ([primary.source] if primary.source else []))
+    for src in list((incoming.extra or {}).get("sources") or ([incoming.source] if incoming.source else [])):
+        if src and src not in sources:
+            sources.append(src)
+    if len(sources) > 1:
+        primary.extra["sources"] = sources
+
+
+def dedupe(papers: Iterable[Paper]) -> list[Paper]:
+    """Merge duplicates across sources while keeping priority order.
+
+    First-wins still governs 'source', 'paper_id', 'title' and 'pdf_url' so
+    arXiv records retain their reading identity, while duplicates from later
+    sources enrich missing DOI, venue, bibliographic details, citations and
+    references instead of being silently dropped.
+    """
+    key_to_index: dict[str, int] = {}
+    slots: list[Optional[Paper]] = []
+
+    for raw in papers:
+        keys = raw.identity_keys()
+        matched_indices: list[int] = []
+        for k in keys:
+            idx = key_to_index.get(k)
+            if idx is None or idx in matched_indices:
+                continue
+            existing = slots[idx]
+            if existing is None:
+                continue
+            if k.startswith("ntitle:") and _conflicts_on_publisher_doi(existing, raw):
+                continue
+            matched_indices.append(idx)
+        matched_indices.sort()
+        if not matched_indices:
+            idx = len(slots)
+            cloned = _clone_paper(raw)
+            slots.append(cloned)
+            for k in keys:
+                key_to_index.setdefault(k, idx)
+            continue
+
+        target_idx = matched_indices[0]
+        target = slots[target_idx]
+        assert target is not None
+
+        # If this record bridges two earlier clusters (e.g. one had only an
+        # arXiv id and another had only a DOI), fold the later cluster into the
+        # higher-priority one.
+        for extra_idx in matched_indices[1:]:
+            other = slots[extra_idx]
+            if other is None or _conflicts_on_publisher_doi(target, other):
+                continue
+            _merge_into(target, other)
+            slots[extra_idx] = None
+            for k, v in list(key_to_index.items()):
+                if v == extra_idx:
+                    key_to_index[k] = target_idx
+
+        _merge_into(target, raw)
+        for k in set(keys) | set(target.identity_keys()):
+            if k.startswith("ntitle:") and k in key_to_index:
+                existing_owner = slots[key_to_index[k]]
+                if existing_owner is not None and _conflicts_on_publisher_doi(existing_owner, target):
+                    continue
+            key_to_index[k] = target_idx
+
+    return [paper for paper in slots if paper is not None]
 
 
 def to_doi(paper: Paper) -> str:

@@ -8,10 +8,13 @@ from paperx.core.ids import (
     ARXIV,
     DOI,
     OPENALEX,
+    OPENREVIEW,
     PMCID,
     PMID,
     UNKNOWN,
     extract_doi,
+    is_arxiv_doi,
+    parse_arxiv_doi,
     parse_id,
 )
 
@@ -118,6 +121,36 @@ class TestOpenAlex:
         parsed = parse_id(raw)
         assert parsed.kind == OPENALEX
         assert parsed.value == "W2741809807"
+
+
+class TestOpenReview:
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "openreview:abcDEF123",
+            "OPENREVIEW:abcDEF123",
+            "https://openreview.net/forum?id=abcDEF123",
+            "https://openreview.net/pdf?id=abcDEF123",
+            "https://openreview.net/forum?foo=1&id=abcDEF123#top",
+        ],
+    )
+    def test_variants(self, raw):
+        parsed = parse_id(raw)
+        assert parsed.kind == OPENREVIEW
+        assert parsed.value == "abcDEF123"
+
+
+class TestArxivDataCiteDoi:
+    def test_recognises_arxiv_datacite_doi(self):
+        parsed = parse_arxiv_doi("10.48550/arXiv.1706.03762")
+        assert parsed is not None
+        assert parsed.kind == ARXIV
+        assert parsed.value == "1706.03762"
+        assert is_arxiv_doi("https://doi.org/10.48550/arXiv.2406.13155")
+
+    def test_rejects_publisher_doi(self):
+        assert parse_arxiv_doi("10.1145/3708319") is None
+        assert not is_arxiv_doi("10.1038/nature12373")
 
 
 class TestUnknown:

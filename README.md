@@ -8,11 +8,11 @@
 
 ## 核心特性
 
-- **8 源并发搜索 + 去重**：内置 `arxiv`、`openreview`、`acm`、`europepmc`、`openalex`、`crossref`、`core`、`zenodo`。
+- **8 源并发搜索 + 去重富化**：内置 `arxiv`、`openreview`、`acm`、`europepmc`、`openalex`、`crossref`、`core`、`zenodo`，跨源按多键等价合流并富化正式 DOI、venue、卷期页码与引用数。
 - **可断点续跑的批量检索**：`paperx search-batch` 支持 JSON/JSONL 批量查询与逐条原子落盘。
 - **OA 回退下载与校验**：内容寻址（`sha256`）缓存 PDF / LaTeX / HTML，内置 OpenAIRE / CORE / Europe PMC / Unpaywall 回退、魔数校验与标题相似度校验。
 - **arXiv 无损深读**：`tex` 自动拼接 `\input` 并保留完整表格/公式/引用，支持 PyMuPDF 渲染矢量图为 PNG；`html` 将 LaTeXML 投影为 Markdown 并展开跨行跨列表格。
-- **引用、引文图与主题追踪**：支持 BibTeX/RIS 导出（`cite`）、OpenAlex 一跳引用/被引查询（`graph`）以及本地主题订阅（`watch`）。
+- **规范引用、引文图与主题追踪**：支持规范 BibTeX/RIS 导出（`cite`，arXiv 默认自动升级至正式期刊/会议版本，可 `--preprint` 保留预印本）、OpenAlex 一跳引用/被引查询（`graph`）以及本地主题订阅（`watch`）。
 - **统一限流与 429 分治**：search 与 fetch 共用按 host 分桶的限流 gate，自动区分瞬时限速与额度耗尽。
 
 ## 安装
@@ -30,13 +30,27 @@ uv tool install -e ".[search,pdf]"
 pip install -e ".[search,pdf]"
 ```
 
-首次使用建议配置联系邮箱（用于 Unpaywall OA 查询与 Crossref polite pool）：
+首次使用建议配置联系邮箱（一条配置同时生效于 Unpaywall OA 查询与 Crossref / OpenAlex polite pool）：
 
 ```bash
 paperx config set email you@example.org
 ```
 
-> 可选凭据（`core_api_key`、`openalex_api_key`、`openalex_email`、`zenodo_access_token`）均可通过 `paperx config set <key> <value>` 或对应环境变量配置。
+### 可配置参数
+
+通过 `paperx config set <key> <value>` 持久化到 `~/.paperx/config.json`（查看全部配置可用 `paperx config list`），也可通过环境变量临时覆盖（优先级：`PAPERX_<VAR>` > `<VAR>` > 配置文件）：
+
+| 配置键 | 对应环境变量 | 说明 |
+|---|---|---|
+| `email` | `PAPERX_EMAIL` / `EMAIL` | **推荐首配**：全局默认联系邮箱，其他邮箱项未设置时自动复用（Unpaywall / Crossref / OpenAlex） |
+| `unpaywall_email` | `UNPAYWALL_EMAIL` | 可选；单独覆盖 Unpaywall 联系邮箱，未设时复用 `email` |
+| `crossref_email` | `CROSSREF_EMAIL` | 可选；单独覆盖 Crossref / ACM 联系邮箱，未设时复用 `email` |
+| `openalex_email` | `OPENALEX_EMAIL` | 可选；单独覆盖 OpenAlex 联系邮箱，未设时复用 `email` |
+| `openalex_api_key` | `OPENALEX_API_KEY` | 可选；提升 OpenAlex 请求额度上限 |
+| `core_api_key` | `CORE_API_KEY` | 可选；提升 CORE 速率上限（匿名档每分钟仅数次请求） |
+| `zenodo_access_token` | `ZENODO_ACCESS_TOKEN` | 可选；提升 Zenodo 速率上限并访问受限记录 |
+
+> 另可通过环境变量 `PAPERX_HOME` 指定数据与配置根目录（默认 `~/.paperx`），设置 `PAPERX_NO_COLOR=1` 或 `NO_COLOR=1` 关闭终端配色。
 
 ## Agent 技能包与使用指南
 
@@ -54,6 +68,7 @@ paperx/
 ├── core/          # Paper 模型、标识符归一化、按 host 限流器、429 分类、CAS 存储与配置
 ├── sources/       # 8 个搜索源连接器 + OpenAlex 引文图（不写盘）
 ├── fetch/         # 原子下载、OA 回退解析、魔数与标题相似度校验
+├── cite.py        # 引用解析（arXiv→正式发表版升级）、META 缓存与规范 BibTeX/RIS 生成
 ├── texsource.py   # arXiv LaTeX 无损拼接与 PyMuPDF 图片渲染（不联网）
 ├── htmlsource.py  # arXiv LaTeXML HTML 投影与矩形表格提取（不联网）
 └── cli/           # argparse 命令树、search-batch、watch 与表格/JSON 渲染

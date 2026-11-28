@@ -26,7 +26,7 @@ paperx config list      # 确认 email 是否已配置
 
 # 搜索
 paperx search "attention is all you need" -s arxiv,crossref -n 5
-paperx search "graph neural networks" --year 2024 --fields title,doi,year
+paperx search "graph neural networks" --year 2024 --fields title,venue,doi,year
 paperx search "gnn" --json
 paperx search "gnn" --fail-on-source-error          # 有源失败时退出 3
 
@@ -53,7 +53,9 @@ paperx html 1706.03762 --files                      # 表格与图片清单
 paperx html 1706.03762 --raw                        # 原始 HTML
 
 # 引用与引文图
-paperx cite 1706.03762 10.1038/nature12373          # BibTeX（可选 --format ris）
+paperx cite 1512.03385 10.1038/nature12373          # 默认自动升级 arXiv 到正式发表版（可选 --format ris）
+paperx cite 1512.03385 --preprint                   # 强制保留 arXiv 预印本（@misc + eprint）
+paperx cite 1512.03385 -f --json                    # 忽略本地 META 缓存强制重查并输出解析详情
 paperx graph 1706.03762 --references                # 它引用了谁（默认）
 paperx graph 1706.03762 --cited-by -n 10            # 谁引用了它
 paperx graph 10.1038/nature12373 --cited-by --filter "from_publication_date:2024-01-01"
@@ -96,7 +98,7 @@ paperx store gc -y                                  # 不加 -y 为干跑
 
 ## 标识符与退出码
 
-- **支持标识符**：arXiv（`1706.03762`、`1706.03762v3`、`hep-th/9901001`、`arxiv.org` URL）、DOI（`10.1038/...`、`doi:...`、`doi.org` URL）、PMID（裸数字）、PMCID（`PMC...`）、OpenAlex（`W...`）。
+- **支持标识符**：arXiv（`1706.03762`、`1706.03762v3`、`hep-th/9901001`、`arxiv.org` URL）、DOI（`10.1038/...`、`doi:...`、`doi.org` URL）、OpenReview（`openreview:<id>`、`openreview.net/forum?id=...`）、PMID（裸数字）、PMCID（`PMC...`）、OpenAlex（`W...`）。
 - **仅 arXiv 支持 `tex` / `html`**；`graph` 仅接受 DOI / arXiv ID / OpenAlex W-ID（不接受标题）。
 - **退出码**：`0` 成功（含零结果）｜`1` 用法/输入错误｜`2` 未找到或格式不可用｜`3` 部分源失败（`search --fail-on-source-error` 或 `search-batch`）｜`130` 中断。
 - `--json` 写在子命令前后均可；用 `--fields` 直接筛列，无需 `jq`。

@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..core.ids import ARXIV, DOI, OPENALEX, UNKNOWN, parse_id
-from ..core.model import Paper
 from ..core.store import HTML, LATEX, PDF, Store
 from ..fetch import (
     PREFERRED_ORDER,
@@ -640,73 +639,25 @@ def texsource_chunk(text: str, *, start: int = 0, max_chars: int = 12000):
 
 def cmd_cite(args: Any) -> Outcome:
     """Emit a citation entry for one or more identifiers."""
-    store = Store.from_settings()
-    entries = []
-    for raw in args.identifiers:
-        identifier = parse_id(raw)
-        paper = _paper_for(identifier, store)
-        if paper is None:
-            entries.append({"identifier": raw, "error": "no metadata available"})
-            continue
-        entries.append(
-            {
-                "identifier": str(identifier),
-                "doi": paper.doi,
-                "bibtex": _bibtex(paper, identifier) if args.format == "bibtex" else "",
-                "ris": _ris(paper) if args.format == "ris" else "",
-            }
-        )
+    from ..cite import cite_many
 
+    store = Store.from_settings()
+    prefer_published = not bool(getattr(args, "preprint", False))
+    use_cache = not bool(getattr(args, "force", False))
+    results = cite_many(
+        args.identifiers,
+        fmt=args.format,
+        store=store,
+        prefer_published=prefer_published,
+        use_cache=use_cache,
+    )
+    entries = [result.to_dict() for result in results]
     missing = [entry for entry in entries if "error" in entry]
     return Outcome(
         payload={"format": args.format, "entries": entries},
         kind="cite",
         exit_code=EXIT_NOT_FOUND if missing and len(missing) == len(entries) else EXIT_OK,
     )
-
-
-def _paper_for(identifier, store: Store):
-    """Best-effort metadata: the store index first, then the source APIs.
-
-    Every cached kind is consulted, not just the PDF: a fetch of '--tex' stores
-    its title in the latex index entry, and a citation should not care which
-    artifact happened to be downloaded.
-    """
-    for kind in PREFERRED_ORDER:
-        metadata = store.lookup_metadata(identifier, kind)
-        title = metadata.get("title")
-        if title:
-            return Paper(
-                title=str(title),
-                source=str(metadata.get("source", "")),
-                doi=identifier.value if identifier.kind == DOI else "",
-                paper_id=identifier.value,
-                url=str(metadata.get("url", "")),
-            )
-
-    # Nothing cached: ask the keyless sources rather than inventing an entry.
-    # A network/upstream failure is logged rather than flattened into
-    # "no metadata available" -- the user should be able to tell a paywalled
-    # unknown DOI from a Crossref outage.
-    try:
-        if identifier.kind == ARXIV:
-            from ..sources import build
-
-            papers = build("arxiv").search(identifier.versioned, limit=1)
-            if papers:
-                return papers[0]
-        elif identifier.kind == DOI:
-            from ..sources import build
-
-            return build("crossref").get_paper_by_doi(identifier.value)
-    except Exception as exc:
-        import logging
-
-        logging.getLogger(__name__).warning(
-            "metadata lookup failed for %s: %s", identifier, exc
-        )
-        return None
-    return None
 
 
 # -- graph -----------------------------------------------------------------
@@ -1037,58 +988,3 @@ def _human_bytes(size: int) -> str:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} GB"
-
-
-def _bibtex(paper: Paper, identifier) -> str:
-    """A BibTeX entry built only from fields we actually have.
-
-    The citation key is derived from first author plus year, which is what
-    most people's .bib files converge on anyway.
-    """
-    first = paper.authors[0].split()[-1] if paper.authors else "anon"
-    year = ""
-    if paper.published_date is not None:
-        year = str(getattr(paper.published_date, "year", "") or "")
-    key = re.sub(r"[^A-Za-z]", "", first).lower() + (year or "nd")
-
-    fields = [("title", paper.title)]
-    if paper.authors:
-        fields.append(("author", " and ".join(paper.authors)))
-    if year:
-        fields.append(("year", year))
-    if paper.doi:
-        fields.append(("doi", paper.doi))
-    if paper.url:
-        fields.append(("url", paper.url))
-    journal = (paper.extra or {}).get("container_title") or (paper.extra or {}).get("journal")
-    if journal:
-        fields.append(("journal", str(journal)))
-
-    lines = [f"@article{{{key},"]
-    for name, value in fields:
-        escaped = str(value).replace("{", "").replace("}", "")
-        lines.append(f"  {name} = {{{escaped}}},")
-    lines.append("}")
-    return "\n".join(lines)
-
-
-def _ris(paper: Paper) -> str:
-    """A RIS entry."""
-    lines = ["TY  - JOUR"]
-    if paper.title:
-        lines.append(f"TI  - {paper.title}")
-    for author in paper.authors:
-        lines.append(f"AU  - {author}")
-    if paper.published_date is not None:
-        year = getattr(paper.published_date, "year", "")
-        if year:
-            lines.append(f"PY  - {year}")
-    if paper.doi:
-        lines.append(f"DO  - {paper.doi}")
-    if paper.url:
-        lines.append(f"UR  - {paper.url}")
-    abstract = " ".join((paper.abstract or "").split())
-    if abstract:
-        lines.append(f"AB  - {abstract}")
-    lines.append("ER  - ")
-    return "\n".join(lines)

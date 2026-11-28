@@ -163,17 +163,22 @@ options:
 ## paperx cite --help
 
 ```
-usage: paperx cite [-h] [--json] [--format {bibtex,ris}]
+usage: paperx cite [-h] [--json] [--format {bibtex,ris}] [--preprint] [-f]
                    identifiers [identifiers ...]
 
 positional arguments:
-  identifiers           one or more identifiers
+  identifiers           one or more identifiers (arXiv id, DOI, OpenAlex W-id,
+                        OpenReview id/URL, PMID or PMCID)
 
 options:
   -h, --help            show this help message and exit
   --json                emit machine-readable JSON instead of tables
   --format {bibtex,ris}
                         citation format
+  --preprint            keep arXiv preprint metadata instead of upgrading to
+                        the published version
+  -f, --force           ignore cached citation metadata and query sources
+                        again
 ```
 
 ## paperx graph --help
@@ -253,7 +258,7 @@ options:
 
 ## --fields 可用字段（search）
 
-`title` `authors` `year` `doi` `paper_id` `source` `published_date`
+`title` `authors` `year` `venue` `doi` `paper_id` `source` `published_date`
 `citations` `pdf_url` `url` `abstract` `categories` `keywords`
 
 `year` 是从 `published_date` 派生的（不用自己切字符串）。
@@ -285,7 +290,7 @@ options:
 - `errors`：源名 → 错误消息；默认**单源失败不置非零退出码**（加
   `--fail-on-source-error` 时才退 3）
 - 不带 `--fields` 的 `papers[i]` 字段：title, source, paper_id, authors(list),
-  abstract, doi, published_date, updated_date, pdf_url, url, categories(list),
+  abstract, doi, published_date, updated_date, pdf_url, url, venue, categories(list),
   keywords(list), citations(int), references(list), extra(object)
 
 `paperx --json fetch <id>` 的 `artifacts` 是

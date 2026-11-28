@@ -6,7 +6,14 @@ from datetime import date
 
 import pytest
 
-from paperx.core.model import Paper, dedupe, to_doi
+from paperx.core.model import (
+    Paper,
+    author_surname,
+    dedupe,
+    first_author_surname,
+    normalize_title_key,
+    to_doi,
+)
 
 
 class TestIdentity:
@@ -133,3 +140,102 @@ class TestDedupe:
     def test_to_doi_mines_url(self):
         a = Paper(title="T", source="s", url="https://doi.org/10.1038/nature12373")
         assert to_doi(a) == "10.1038/nature12373"
+
+    def test_merge_enrich_arxiv_and_published_without_shared_doi(self):
+        """arXiv lacks DOI while ACM has one; dedupe collapses and enriches."""
+        arx = Paper(
+            title="Attention Is All You Need",
+            source="arxiv",
+            paper_id="1706.03762v7",
+            authors=["Ashish Vaswani", "Noam Shazeer"],
+            pdf_url="https://arxiv.org/pdf/1706.03762v7.pdf",
+            extra={"arxiv_id": "1706.03762", "pub_type": "preprint"},
+        )
+        acm = Paper(
+            title="Attention is all you need.",
+            source="acm",
+            paper_id="10.5555/3295222.3295349",
+            authors=["Vaswani, Ashish", "Shazeer, Noam"],
+            doi="10.5555/3295222.3295349",
+            venue="NeurIPS 2017",
+            citations=95000,
+            references=["W1", "W2"],
+            extra={"pub_type": "inproceedings", "pages": "6000-6010"},
+        )
+        merged = dedupe([arx, acm])
+        assert len(merged) == 1
+        winner = merged[0]
+        assert winner.source == "arxiv"
+        assert winner.pdf_url == "https://arxiv.org/pdf/1706.03762v7.pdf"
+        assert winner.doi == "10.5555/3295222.3295349"
+        assert winner.venue == "NeurIPS 2017"
+        assert winner.citations == 95000
+        assert winner.references == ["W1", "W2"]
+        assert winner.extra["pub_type"] == "inproceedings"
+        assert winner.extra["pages"] == "6000-6010"
+        assert winner.extra["arxiv_id"] == "1706.03762"
+        assert winner.extra["sources"] == ["arxiv", "acm"]
+        # Caller's original Paper must not be mutated.
+        assert arx.doi == ""
+        assert arx.venue == ""
+
+    def test_merge_replaces_arxiv_datacite_doi_with_publisher_doi(self):
+        oa_preprint = Paper(
+            title="Some Paper",
+            source="openalex",
+            paper_id="W1",
+            authors=["Ada Lovelace"],
+            doi="10.48550/arXiv.2406.13155",
+            extra={"pub_type": "preprint"},
+        )
+        cr = Paper(
+            title="Some Paper",
+            source="crossref",
+            paper_id="10.1145/12345",
+            authors=["Ada Lovelace"],
+            doi="10.1145/12345",
+            venue="SIGMOD 2024",
+            extra={"pub_type": "inproceedings"},
+        )
+        merged = dedupe([oa_preprint, cr])
+        assert len(merged) == 1
+        assert merged[0].doi == "10.1145/12345"
+        assert merged[0].venue == "SIGMOD 2024"
+        assert merged[0].extra["arxiv_id"] == "2406.13155"
+
+    def test_distinct_publisher_dois_do_not_collapse_on_title(self):
+        conf = Paper(
+            title="Fast Index Structures",
+            source="acm",
+            authors=["Wei Zhang"],
+            doi="10.1145/111111",
+            venue="SIGMOD 2023",
+        )
+        journal = Paper(
+            title="Fast Index Structures",
+            source="crossref",
+            authors=["Wei Zhang"],
+            doi="10.1109/222222",
+            venue="IEEE TKDE",
+        )
+        merged = dedupe([conf, journal])
+        assert len(merged) == 2
+
+    def test_name_and_title_normalisation_helpers(self):
+        assert normalize_title_key("LoRA: Low-Rank Adaptation.") == "lora low rank adaptation"
+        assert author_surname("Zhang, Wei") == "zhang"
+        assert author_surname("Wei Zhang") == "zhang"
+        assert author_surname("Wei Zhang 0001") == "zhang"
+        assert author_surname("John Smith Jr.") == "smith"
+        assert author_surname("José García") == "garcia"
+        assert first_author_surname(["", "Ada Lovelace"]) == "lovelace"
+
+    def test_venue_auto_populated_but_skips_rejected_openreview(self):
+        ok = Paper(title="T", source="crossref", extra={"container_title": "CVPR 2024"})
+        assert ok.venue == "CVPR 2024"
+        rej = Paper(
+            title="T",
+            source="openreview",
+            extra={"venue": "ICLR 2024 Withdrawn", "venue_status": "withdrawn"},
+        )
+        assert rej.venue == ""

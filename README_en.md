@@ -8,11 +8,11 @@
 
 ## Features
 
-- **8 Concurrent Academic Sources + Deduplication**: `arxiv`, `openreview`, `acm`, `europepmc`, `openalex`, `crossref`, `core`, `zenodo`.
+- **8 Concurrent Academic Sources + Merge-Enrich Deduplication**: `arxiv`, `openreview`, `acm`, `europepmc`, `openalex`, `crossref`, `core`, `zenodo`, collapsing cross-source duplicates while enriching published DOIs, venues, bibliographic fields, and citations.
 - **Resumable Batch Search**: `paperx search-batch` runs JSON/JSONL query lists serially with atomic per-item checkpoints.
 - **OA Fallback & Verification**: Content-addressed (`sha256`) storage for PDF / LaTeX / HTML with OpenAIRE / CORE / Europe PMC / Unpaywall fallback, magic-byte validation, and title-similarity checks.
 - **Lossless arXiv Reading**: `tex` splices `\input` trees while keeping tables, equations, and citations intact (plus PyMuPDF PNG rendering for vector figures); `html` projects LaTeXML into Markdown with expanded rectangular tables.
-- **Citations, Citation Graph & Topic Watch**: BibTeX/RIS export (`cite`), 1-hop OpenAlex citation graphs (`graph`), and local topic tracking (`watch`).
+- **Standardized Citations, Citation Graph & Topic Watch**: BibTeX/RIS export (`cite`, upgrading arXiv preprints to published journal/conference versions by default with `--preprint` opt-out), 1-hop OpenAlex citation graphs (`graph`), and local topic tracking (`watch`).
 - **Unified Rate Limiting & 429 Handling**: Shared per-host gates across search and fetch, distinguishing transient throttling from quota exhaustion.
 
 ## Installation
@@ -30,13 +30,27 @@ uv tool install -e ".[search,pdf]"
 pip install -e ".[search,pdf]"
 ```
 
-Configure a contact email once for Unpaywall OA PDF lookup and Crossref's polite pool:
+Configure a contact email once (automatically shared by Unpaywall OA lookups and the Crossref / OpenAlex polite pools):
 
 ```bash
 paperx config set email you@example.org
 ```
 
-> Optional keys (`core_api_key`, `openalex_api_key`, `openalex_email`, `zenodo_access_token`) can be set via `paperx config set <key> <value>` or matching environment variables.
+### Configuration Keys
+
+Persist settings to `~/.paperx/config.json` with `paperx config set <key> <value>` (inspect with `paperx config list`), or override per invocation via environment variables (precedence: `PAPERX_<VAR>` > `<VAR>` > config file):
+
+| Key | Environment Variable | Purpose |
+|---|---|---|
+| `email` | `PAPERX_EMAIL` / `EMAIL` | **Recommended**: default contact email automatically reused by Unpaywall, Crossref, and OpenAlex when provider-specific emails are unset |
+| `unpaywall_email` | `UNPAYWALL_EMAIL` | Optional; Unpaywall-specific email overriding `email` |
+| `crossref_email` | `CROSSREF_EMAIL` | Optional; Crossref/ACM-specific email overriding `email` |
+| `openalex_email` | `OPENALEX_EMAIL` | Optional; OpenAlex-specific email overriding `email` |
+| `openalex_api_key` | `OPENALEX_API_KEY` | Optional; raises OpenAlex rate/quota limits |
+| `core_api_key` | `CORE_API_KEY` | Optional; raises CORE rate limits (anonymous tier allows only a few requests/min) |
+| `zenodo_access_token` | `ZENODO_ACCESS_TOKEN` | Optional; raises Zenodo rate limits and unlocks restricted records |
+
+> Runtime environment variables: `PAPERX_HOME` overrides the data/config directory (default `~/.paperx`); `PAPERX_NO_COLOR=1` or `NO_COLOR=1` disables ANSI colors.
 
 ## Agent Skill & Full Usage Guide
 
@@ -54,6 +68,7 @@ paperx/
 ├── core/          # Paper model, ID normalization, per-host rate limiter, 429 handling, CAS store, config
 ├── sources/       # 8 search connectors + OpenAlex citation graph (never writes to disk)
 ├── fetch/         # Atomic staging downloads, OA fallback resolvers, magic-byte & title verification
+├── cite.py        # Citation resolution (arXiv -> published upgrade), META cache, and BibTeX/RIS formatting
 ├── texsource.py   # Lossless arXiv LaTeX splicing & PyMuPDF figure rendering (never touches network)
 ├── htmlsource.py  # arXiv LaTeXML HTML projection & rectangular table extraction (never touches network)
 └── cli/           # argparse command tree, search-batch, watch, and table/JSON rendering

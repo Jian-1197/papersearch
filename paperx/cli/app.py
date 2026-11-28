@@ -202,9 +202,24 @@ def _add_html(subparsers, parent) -> None:
 
 def _add_cite(subparsers, parent) -> None:
     parser = subparsers.add_parser("cite", help="emit a citation entry", parents=[parent])
-    parser.add_argument("identifiers", nargs="+", help="one or more identifiers")
+    parser.add_argument(
+        "identifiers",
+        nargs="+",
+        help="one or more identifiers (arXiv id, DOI, OpenAlex W-id, OpenReview id/URL, PMID or PMCID)",
+    )
     parser.add_argument(
         "--format", choices=("bibtex", "ris"), default="bibtex", help="citation format"
+    )
+    parser.add_argument(
+        "--preprint",
+        action="store_true",
+        help="keep arXiv preprint metadata instead of upgrading to the published version",
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="ignore cached citation metadata and query sources again",
     )
     parser.set_defaults(handler=commands.cmd_cite)
 
@@ -688,11 +703,15 @@ def _tex_header(payload: dict, output: Output) -> None:
 
 def _render_cite(payload: dict, output: Output) -> None:
     fmt = payload.get("format", "bibtex")
+    emitted = 0
     for entry in payload.get("entries", []):
         if "error" in entry:
             output.error(f"{entry.get('identifier')}: {entry['error']}")
             continue
+        if emitted > 0:
+            output.write()
         output.write(entry.get(fmt, ""))
+        emitted += 1
 
 
 def _render_graph(payload: dict, output: Output) -> None:

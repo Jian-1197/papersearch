@@ -15,12 +15,25 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from typing import Any, Optional
+from urllib.parse import quote
 
 from .. import __version__
 from ..core.model import Paper
 from .base import BaseSource, get_env
 
 logger = logging.getLogger(__name__)
+
+_CROSSREF_PUB_TYPES: dict[str, str] = {
+    "proceedings-article": "inproceedings",
+    "journal-article": "article",
+    "posted-content": "preprint",
+    "book-chapter": "incollection",
+    "book": "book",
+    "monograph": "book",
+    "edited-book": "book",
+    "dissertation": "phdthesis",
+    "report": "techreport",
+}
 
 
 class CrossRefSearcher(BaseSource):
@@ -43,7 +56,7 @@ class CrossRefSearcher(BaseSource):
         session: Any = None,
     ) -> None:
         self.email = (
-            email if email is not None else get_env("UNPAYWALL_EMAIL", "")
+            email if email is not None else get_env("CROSSREF_EMAIL", "")
         ).strip() or self.DEFAULT_MAILTO
         self.USER_AGENT = f"paperx/{__version__} (mailto:{self.email})"
         super().__init__(registry=registry, session=session)
@@ -86,8 +99,21 @@ class CrossRefSearcher(BaseSource):
             "order": kwargs.get("order", "desc"),
             "mailto": self.email,
         }
+        filters: list[str] = []
         if kwargs.get("filter"):
-            params["filter"] = kwargs["filter"]
+            filters.append(str(kwargs["filter"]).strip())
+        year = kwargs.get("year")
+        if year is not None and not isinstance(year, bool):
+            try:
+                year_int = int(year)
+            except (TypeError, ValueError):
+                year_int = None
+            if year_int and 1 <= year_int <= 9999:
+                filters.append(
+                    f"from-pub-date:{year_int}-01-01,until-pub-date:{year_int}-12-31"
+                )
+        if filters:
+            params["filter"] = ",".join(f for f in filters if f)
 
         response = self._get_retrying("/works", params=params)
         response.raise_for_status()
@@ -112,12 +138,27 @@ class CrossRefSearcher(BaseSource):
         Returns None when Crossref does not know the DOI. Transport failures
         still raise -- "not found" and "could not ask" are different answers.
         """
-        response = self._get_retrying(f"/works/{doi}", params={"mailto": self.email})
+        response = self._get_retrying(
+            f"/works/{quote(doi.strip(), safe='/')}", params={"mailto": self.email}
+        )
         if response.status_code == 404:
             logger.info("DOI not found in Crossref: %s", doi)
             return None
         response.raise_for_status()
         return self._parse_crossref_item(response.json().get("message", {}))
+
+    def get_bibtex_by_doi(self, doi: str) -> Optional[str]:
+        """Fetch Crossref's native BibTeX representation for a DOI, if available."""
+        response = self._get_retrying(
+            f"/works/{quote(doi.strip(), safe='/')}/transform/application/x-bibtex",
+            params={"mailto": self.email},
+            headers={"Accept": "application/x-bibtex"},
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        text = (response.text or "").strip()
+        return text if text.startswith("@") else None
 
     # -- parsing ----------------------------------------------------------
 
@@ -155,6 +196,34 @@ class CrossRefSearcher(BaseSource):
         if isinstance(citations, bool) or not isinstance(citations, int):
             citations = 0
 
+        container_title = self._extract_container_title(item)
+        event = item.get("event")
+        event_name = str(event.get("name", "")).strip() if isinstance(event, dict) else ""
+        article_number = str(item.get("article-number") or "").strip()
+        relations = self._extract_relations(item)
+        pub_type = _CROSSREF_PUB_TYPES.get(item_type, "misc")
+        venue = container_title or event_name
+
+        extra: dict[str, Any] = {
+            "publisher": item.get("publisher", ""),
+            "container_title": container_title,
+            "volume": item.get("volume", ""),
+            "issue": item.get("issue", ""),
+            "page": item.get("page", ""),
+            "issn": item.get("ISSN", []),
+            "isbn": item.get("ISBN", []),
+            "crossref_type": item.get("type", ""),
+            "pub_type": pub_type,
+            "member": item.get("member", ""),
+            "prefix": item.get("prefix", ""),
+        }
+        if event_name:
+            extra["event"] = event_name
+        if article_number:
+            extra["article_number"] = article_number
+        if relations:
+            extra["relations"] = relations
+
         return Paper(
             paper_id=doi,
             title=title,
@@ -164,22 +233,12 @@ class CrossRefSearcher(BaseSource):
             published_date=published_date,
             pdf_url=self._extract_pdf_url(item),
             url=url,
+            venue=venue,
             source=self.name,
             categories=[item.get("type", "")] if item.get("type") else [],
             keywords=keywords,
             citations=citations,
-            extra={
-                "publisher": item.get("publisher", ""),
-                "container_title": self._extract_container_title(item),
-                "volume": item.get("volume", ""),
-                "issue": item.get("issue", ""),
-                "page": item.get("page", ""),
-                "issn": item.get("ISSN", []),
-                "isbn": item.get("ISBN", []),
-                "crossref_type": item.get("type", ""),
-                "member": item.get("member", ""),
-                "prefix": item.get("prefix", ""),
-            },
+            extra=extra,
         )
 
     @staticmethod
@@ -227,6 +286,25 @@ class CrossRefSearcher(BaseSource):
         if isinstance(container_titles, list) and container_titles:
             return str(container_titles[0])
         return str(container_titles) if container_titles else ""
+
+    @staticmethod
+    def _extract_relations(item: dict[str, Any]) -> dict[str, list[str]]:
+        """Extract Crossref relation links (e.g. has-preprint / is-preprint-of)."""
+        raw = item.get("relation")
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, list[str]] = {}
+        for rel_name, entries in raw.items():
+            if not isinstance(entries, list):
+                continue
+            ids = [
+                str(entry.get("id") or "").strip()
+                for entry in entries
+                if isinstance(entry, dict) and entry.get("id")
+            ]
+            if ids:
+                out[str(rel_name)] = ids
+        return out
 
     @staticmethod
     def _extract_pdf_url(item: dict[str, Any]) -> str:
