@@ -42,7 +42,7 @@ paperx fetch 1706.03762 --pdf -f                    # 忽略缓存强制重取
 # 深读 arXiv：LaTeX 源码（默认，无损保留表格/公式/引用）
 paperx tex 1706.03762                               # 拼接后的完整 LaTeX 源码
 paperx tex 1706.03762 --files                       # 包内文件与图片清单（vector/raster）
-paperx tex 1706.03762 --render 2 --output fig2.png  # 将第 2 张矢量图渲染为 PNG
+paperx tex 1706.03762 --render 4 --output fig4.png  # 将第 4 张矢量图渲染为 PNG（光栅图默认按原格式导出）
 paperx tex 1706.03762 --offset 12000                # 分页续读
 paperx tex 1706.03762 --extract ./src               # 解包到目录
 
@@ -80,7 +80,7 @@ paperx store gc -y                                  # 不加 -y 为干跑
 | 非 arXiv / 无源码 | `paperx fetch <id> --pdf --json` | 从返回的 `artifacts.pdf.path` 直接读 PDF |
 
 - `html --files` 标为 `size=image`（正文显示 `[table published as an image; no extractable cells]`）表示图片型表格（如有链接会附在正文与 JSON `urls` 中），需回到 `tex` 或 PDF 查看。
-- `html` 正文里的 `[[latex-error: ...]]` 与 `warnings` 提示表示 LaTeXML 渲染失败，以 `tex` 原文为准。
+- `html` 正文里的 `[[latex-error: ...]]` 与 `warnings` 提示表示 LaTeXML 渲染失败，以 `tex` 原文为准；引用论文核心关键数值时，也可回查 `tex` 交叉核验。
 - 超过 400 行的 HTML 表格会截断并附带提示，需完整行时改用 `html --raw` 或 `tex`。
 
 ## 批量检索（`search-batch`）

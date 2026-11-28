@@ -26,7 +26,7 @@ paperx/
 
 ### 依赖分组取舍
 
-- **`pymupdf` 作为核心依赖**：实测真实 arXiv 源码包中约 **41% 的图片引用是矢量 PDF**（含绘图指令而无可提取文字）。如果把光栅化引擎做成可选依赖，默认安装下接近一半插图无法查看，因此将 `pymupdf` 放在核心依赖中，同时保持其余模块延迟导入。
+- **核心运行时依赖默认开箱即用**：`requests`、`feedparser`、`beautifulsoup4` 以及 `pymupdf` 均放入核心 `dependencies`，使裸跑 `uv tool install .` / `pip install .` 即可完整运行所有命令（实测真实 arXiv 源码包中约 **41% 的图片引用是矢量 PDF**，无光栅化引擎则近半数插图无法查看；`[search]` 保留为空别名以兼容旧安装命令）。
 - **刻意不引入 `lxml`**：BeautifulSoup 统一使用标准库 `html.parser`，避免引入体积最大的 C 扩展依赖，降低跨平台安装与后续打包复杂度。
 - **`pypdf` 仅作为 `[pdf]` 可选依赖**：仅用于 `fetch` 阶段的 PDF 标题相似度校验，未安装时优雅降级为“无法校验”，不阻断下载。
 - **CLI 使用标准库 `argparse`**：不引入 click/typer，避免额外依赖树，且 `subparsers` 与多子命令结构天然契合。

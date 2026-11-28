@@ -23,17 +23,23 @@ classifiers = [
 
 # 'tex' is the primary way to read a paper, and it cannot show a figure
 # without a rasteriser: many figure files in arXiv source packages are vector
-# PDFs with no extractable text. PyMuPDF is kept as a core dependency so
-# figure rendering works out of the box, while everything else is lazily
-# imported so the core model layer stays lightweight.
-dependencies = ["pymupdf>=1.24"]
-
-[project.optional-dependencies]
+# PDFs with no extractable text. PyMuPDF and the core HTTP/feed/HTML libraries
+# are kept in core dependencies so a bare 'uv tool install .' / 'pip install .'
+# works out of the box for every CLI command.
 # lxml is deliberately omitted: BeautifulSoup uses Python's stdlib html.parser,
 # avoiding a heavy native dependency and keeping packaging simple.
-search = ["requests>=2.31", "feedparser>=6.0", "beautifulsoup4>=4.12"]
+dependencies = [
+  "pymupdf>=1.24",
+  "requests>=2.31",
+  "feedparser>=6.0",
+  "beautifulsoup4>=4.12",
+]
+
+[project.optional-dependencies]
+# Retained as an empty alias so existing '.[search,pdf]' install commands keep working.
+search = []
 # pypdf is used by the fetch layer for PDF title verification and degrades
-# cleanly when absent; fetch otherwise reuses 'requests' from 'search'.
+# cleanly when absent.
 pdf = ["pypdf>=4.0"]
 dev = ["pytest>=8.0"]
 

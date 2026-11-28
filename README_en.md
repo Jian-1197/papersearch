@@ -23,11 +23,11 @@ Requires Python 3.11+.
 git clone https://github.com/Jian-1197/papersearch.git
 cd papersearch
 
-# Install globally with uv (recommended)
-uv tool install -e ".[search,pdf]"
+# Install globally with uv (recommended; add [pdf] for PDF title verification on download)
+uv tool install -e ".[pdf]"    # or simply: uv tool install -e .
 
 # Or install with pip
-pip install -e ".[search,pdf]"
+pip install -e ".[pdf]"        # or simply: pip install -e .
 ```
 
 Configure a contact email once (automatically shared by Unpaywall OA lookups and the Crossref / OpenAlex polite pools):

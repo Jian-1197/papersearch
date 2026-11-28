@@ -23,11 +23,11 @@
 git clone https://github.com/Jian-1197/papersearch.git
 cd papersearch
 
-# 使用 uv 全局安装（推荐）
-uv tool install -e ".[search,pdf]"
+# 使用 uv 全局安装（推荐；带 [pdf] 可额外启用下载 PDF 标题校验）
+uv tool install -e ".[pdf]"    # 或直接 uv tool install -e .
 
 # 或使用 pip 安装
-pip install -e ".[search,pdf]"
+pip install -e ".[pdf]"        # 或直接 pip install -e .
 ```
 
 首次使用建议配置联系邮箱（一条配置同时生效于 Unpaywall OA 查询与 Crossref / OpenAlex polite pool）：

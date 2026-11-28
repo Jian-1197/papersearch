@@ -469,7 +469,10 @@ name = "paperx"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "beautifulsoup4" },
+    { name = "feedparser" },
     { name = "pymupdf" },
+    { name = "requests" },
 ]
 
 [package.optional-dependencies]
@@ -479,20 +482,15 @@ dev = [
 pdf = [
     { name = "pypdf" },
 ]
-search = [
-    { name = "beautifulsoup4" },
-    { name = "feedparser" },
-    { name = "requests" },
-]
 
 [package.metadata]
 requires-dist = [
-    { name = "beautifulsoup4", marker = "extra == 'search'", specifier = ">=4.12" },
-    { name = "feedparser", marker = "extra == 'search'", specifier = ">=6.0" },
+    { name = "beautifulsoup4", specifier = ">=4.12" },
+    { name = "feedparser", specifier = ">=6.0" },
     { name = "pymupdf", specifier = ">=1.24" },
     { name = "pypdf", marker = "extra == 'pdf'", specifier = ">=4.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
-    { name = "requests", marker = "extra == 'search'", specifier = ">=2.31" },
+    { name = "requests", specifier = ">=2.31" },
 ]
 provides-extras = ["search", "pdf", "dev"]
 
