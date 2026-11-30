@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 
 import pytest
@@ -38,6 +39,14 @@ class TestIdentity:
     def test_id_fallback(self):
         a = Paper(title="", source="zenodo", paper_id="ABC123")
         assert a.key() == "id:zenodo:abc123"
+
+    def test_key_normalises_doi_url_and_prefix(self):
+        url_doi = Paper(title="T", source="s", doi="https://doi.org/10.1000/ABC")
+        prefixed_doi = Paper(title="T", source="s", doi="doi: 10.1000/ABC.")
+        bare_doi = Paper(title="T", source="s", doi="10.1000/abc")
+        assert url_doi.key() == "doi:10.1000/abc"
+        assert prefixed_doi.key() == "doi:10.1000/abc"
+        assert bare_doi.key() == "doi:10.1000/abc"
 
 
 class TestCoercion:
@@ -239,3 +248,139 @@ class TestDedupe:
             extra={"venue": "ICLR 2024 Withdrawn", "venue_status": "withdrawn"},
         )
         assert rej.venue == ""
+
+    def test_doi_normalisation_merges_url_prefix_and_case(self):
+        a = Paper(title="Paper One", source="openreview", doi="https://doi.org/10.1000/ABC")
+        b = Paper(title="Paper Two", source="crossref", doi="doi:10.1000/abc.")
+        c = Paper(
+            title="Paper Three",
+            source="openalex",
+            doi="10.1000/abc",
+            extra={"published_doi": "https://dx.doi.org/10.1000/ABC"},
+        )
+        assert "doi:10.1000/abc" in a.identity_keys()
+        assert "doi:10.1000/abc" in b.identity_keys()
+        assert "doi:10.1000/abc" in c.identity_keys()
+        assert a.doi == "https://doi.org/10.1000/ABC"
+
+        merged = dedupe([a, b, c])
+        assert len(merged) == 1
+        assert merged[0].doi == "https://doi.org/10.1000/ABC"
+        assert merged[0].extra["sources"] == ["openreview", "crossref", "openalex"]
+        # Input records must not be mutated.
+        assert a.extra == {}
+
+    def test_cluster_bridging_folds_earlier_clusters(self):
+        arx = Paper(
+            title="A Novel Attention Mechanism",
+            source="arxiv",
+            paper_id="2406.13155",
+            authors=["Ada Lovelace"],
+        )
+        cr = Paper(
+            title="Novel Attention Mechanisms",
+            source="crossref",
+            paper_id="10.1145/999999",
+            authors=["Ada Lovelace"],
+            doi="10.1145/999999",
+            venue="ICML 2024",
+        )
+        oa = Paper(
+            title="Completely Reworded Title",
+            source="openalex",
+            paper_id="W42",
+            authors=["Ada Lovelace"],
+            doi="10.1145/999999",
+            citations=77,
+            extra={"arxiv_id": "2406.13155"},
+        )
+        merged = dedupe([arx, cr, oa])
+        assert len(merged) == 1
+        winner = merged[0]
+        assert winner.source == "arxiv"
+        assert winner.doi == "10.1145/999999"
+        assert winner.venue == "ICML 2024"
+        assert winner.citations == 77
+        assert winner.extra["sources"] == ["arxiv", "crossref", "openalex"]
+
+    def test_ambiguous_title_does_not_absorb_no_doi_copy(self):
+        conf = Paper(
+            title="Fast Index Structures",
+            source="acm",
+            authors=["Wei Zhang"],
+            doi="10.1145/111111",
+            venue="SIGMOD 2023",
+            citations=12,
+        )
+        journal = Paper(
+            title="Fast Index Structures",
+            source="crossref",
+            authors=["Wei Zhang"],
+            doi="10.1109/222222",
+            venue="IEEE TKDE",
+            citations=45,
+        )
+        copy = Paper(
+            title="Fast Index Structures",
+            source="europepmc",
+            authors=["Wei Zhang"],
+            citations=99,
+        )
+        merged = dedupe([conf, journal, copy])
+        assert len(merged) == 3
+        assert [p.source for p in merged] == ["acm", "crossref", "europepmc"]
+        assert "sources" not in merged[0].extra
+        assert "sources" not in merged[1].extra
+        assert merged[0].citations == 12
+        assert merged[1].citations == 45
+
+    def test_ambiguous_title_still_merges_matching_dois_separately(self):
+        conf = Paper(
+            title="Fast Index Structures",
+            source="acm",
+            authors=["Wei Zhang"],
+            doi="10.1145/111111",
+        )
+        journal = Paper(
+            title="Fast Index Structures",
+            source="crossref",
+            authors=["Wei Zhang"],
+            doi="10.1109/222222",
+        )
+        oa_conf = Paper(
+            title="Fast Index Structures",
+            source="openalex",
+            authors=["Wei Zhang"],
+            doi="https://doi.org/10.1145/111111",
+            citations=20,
+        )
+        s2_journal = Paper(
+            title="Fast Index Structures",
+            source="semanticscholar",
+            authors=["Wei Zhang"],
+            doi="10.1109/222222",
+            citations=80,
+        )
+        copy = Paper(
+            title="Fast Index Structures",
+            source="europepmc",
+            authors=["Wei Zhang"],
+        )
+        merged = dedupe([conf, journal, oa_conf, s2_journal, copy])
+        assert len(merged) == 3
+        by_source = {p.source: p for p in merged}
+        assert by_source["acm"].extra["sources"] == ["acm", "openalex"]
+        assert by_source["acm"].citations == 20
+        assert by_source["crossref"].extra["sources"] == ["crossref", "semanticscholar"]
+        assert by_source["crossref"].citations == 80
+        assert "sources" not in by_source["europepmc"].extra
+
+    def test_dedupe_emits_debug_logs_on_merge_and_conflict(self, caplog):
+        a = Paper(title="Same Title", source="acm", authors=["Wei Zhang"], doi="10.1145/111111")
+        b = Paper(title="Same Title", source="crossref", authors=["Wei Zhang"], doi="10.1109/222222")
+        c = Paper(title="Same Title", source="openalex", authors=["Wei Zhang"], doi="10.1145/111111")
+        with caplog.at_level(logging.DEBUG, logger="paperx.core.model"):
+            dedupe([a, b, c])
+        messages = [rec.getMessage() for rec in caplog.records]
+        assert any("publisher DOI conflict" in msg for msg in messages)
+        assert any("merged openalex" in msg for msg in messages)

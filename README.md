@@ -19,11 +19,23 @@
 
 需要 Python 3.11+。
 
+**直接安装（推荐，无需手动克隆仓库）**：
+
+```bash
+# 从 GitHub Releases 下载并安装对应版本的 wheel（见 Releases 页面）
+uv tool install "https://github.com/Jian-1197/papersearch/releases/download/<tag>/paperx-<version>-py3-none-any.whl"
+
+# 或直接从 Git 仓库安装指定 tag / 主分支（带 [pdf] 可额外启用下载 PDF 标题校验）
+uv tool install "paperx[pdf] @ git+https://github.com/Jian-1197/papersearch.git@<tag>"
+```
+
+**本地源码 / 开发模式安装**：
+
 ```bash
 git clone https://github.com/Jian-1197/papersearch.git
 cd papersearch
 
-# 使用 uv 全局安装（推荐；带 [pdf] 可额外启用下载 PDF 标题校验）
+# 使用 uv 全局安装（带 [pdf] 可额外启用下载 PDF 标题校验）
 uv tool install -e ".[pdf]"    # 或直接 uv tool install -e .
 
 # 或使用 pip 安装
@@ -59,7 +71,7 @@ paperx config set email you@example.org
 - 技能主文档：[skills/paperx/SKILL.md](skills/paperx/SKILL.md)
 - 完整 `--help` 与 JSON 参考：[skills/paperx/reference.md](skills/paperx/reference.md)
 
-将 `skills/paperx` 复制或软链接到你使用的 Agent 技能目录即可启用（如 `~/.codex/skills/paperx`、`~/.claude/skills/paperx` 等）；人类用户也可直接运行 `paperx --help` 或查阅上述两份文档。
+将 `skills/paperx` 复制或软链接到你使用的 Agent 技能目录即可启用（如 `~/.codex/skills/paperx`、`~/.claude/skills/paperx` 等）；也可以在 [GitHub Releases](https://github.com/Jian-1197/papersearch/releases) 下载对应版本的 `paperx-skill-<tag>.zip` 解压使用，人类用户也可直接运行 `paperx --help` 或查阅上述两份文档。
 
 ## 项目结构
 

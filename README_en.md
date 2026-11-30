@@ -19,11 +19,23 @@
 
 Requires Python 3.11+.
 
+**Direct installation (recommended, no manual clone required)**:
+
+```bash
+# Install a wheel directly from GitHub Releases (see the Releases page for tags)
+uv tool install "https://github.com/Jian-1197/papersearch/releases/download/<tag>/paperx-<version>-py3-none-any.whl"
+
+# Or install directly from a Git tag/branch (add [pdf] for PDF title verification on download)
+uv tool install "paperx[pdf] @ git+https://github.com/Jian-1197/papersearch.git@<tag>"
+```
+
+**Local / editable development installation**:
+
 ```bash
 git clone https://github.com/Jian-1197/papersearch.git
 cd papersearch
 
-# Install globally with uv (recommended; add [pdf] for PDF title verification on download)
+# Install globally with uv (add [pdf] for PDF title verification on download)
 uv tool install -e ".[pdf]"    # or simply: uv tool install -e .
 
 # Or install with pip
@@ -59,7 +71,7 @@ Detailed CLI workflows, command flags, JSON output schemas, exit codes, and know
 - Skill guide: [skills/paperx/SKILL.md](skills/paperx/SKILL.md)
 - Full `--help` & JSON reference: [skills/paperx/reference.md](skills/paperx/reference.md)
 
-Copy or symlink `skills/paperx` into your agent's skills directory (e.g., `~/.codex/skills/paperx`, `~/.claude/skills/paperx`), or run `paperx --help` directly.
+Copy or symlink `skills/paperx` into your agent's skills directory (e.g., `~/.codex/skills/paperx`, `~/.claude/skills/paperx`), download the ready-to-unzip `paperx-skill-<tag>.zip` archive attached to each [GitHub Release](https://github.com/Jian-1197/papersearch/releases), or run `paperx --help` directly.
 
 ## Architecture
 

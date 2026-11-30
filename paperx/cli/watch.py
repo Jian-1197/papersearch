@@ -21,6 +21,18 @@ from typing import Optional
 
 from ..core.config import Settings
 
+MAX_SEEN_KEYS = 2000
+
+
+def _trim_seen(seen: dict[str, str], max_entries: int = MAX_SEEN_KEYS) -> dict[str, str]:
+    """Keep the most recently seen keys, breaking timestamp ties by insertion order."""
+    if max_entries <= 0:
+        return {}
+    if len(seen) <= max_entries:
+        return seen
+    ordered = sorted(enumerate(seen.items()), key=lambda item: (item[1][1], item[0]))
+    return dict(entry for _, entry in ordered[-max_entries:])
+
 
 @dataclass(slots=True)
 class Watch:
@@ -30,7 +42,7 @@ class Watch:
     sources: list[str] = field(default_factory=list)
     last_checked: str = ""
     created: str = ""
-    seen: list[str] = field(default_factory=list)
+    seen: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -69,12 +81,23 @@ class WatchStore:
         for item in payload.get("watches", []):
             if not isinstance(item, dict) or not item.get("topic"):
                 continue
+            raw_seen = item.get("seen")
+            seen: dict[str, str] = {}
+            if isinstance(raw_seen, dict):
+                for k, ts in raw_seen.items():
+                    if isinstance(k, str) and k:
+                        seen[k] = str(ts or "")
+            elif isinstance(raw_seen, list):
+                fallback_ts = str(item.get("last_checked") or item.get("created") or "")
+                for k in raw_seen:
+                    if isinstance(k, str) and k:
+                        seen[k] = fallback_ts
             watch = Watch(
                 topic=item["topic"],
                 sources=list(item.get("sources") or []),
                 last_checked=item.get("last_checked", ""),
                 created=item.get("created", ""),
-                seen=list(item.get("seen") or []),
+                seen=seen,
             )
             watches[watch.topic.casefold()] = watch
         return watches
@@ -82,14 +105,14 @@ class WatchStore:
     def _save(self, watches: dict[str, Watch]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "version": 1,
+            "version": 2,
             "watches": [
                 {
                     "topic": watch.topic,
                     "sources": list(watch.sources),
                     "last_checked": watch.last_checked,
                     "created": watch.created,
-                    "seen": list(watch.seen),
+                    "seen": dict(watch.seen),
                 }
                 for watch in watches.values()
             ],
@@ -164,6 +187,7 @@ class WatchStore:
         )
 
         results: list[dict] = []
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         for watch in selected:
             outcome = search_all_sync(
                 watch.topic,
@@ -171,12 +195,17 @@ class WatchStore:
                 limit=limit,
                 timeout=timeout,
             )
-            seen = set(watch.seen)
-            fresh = [paper for paper in outcome.papers if paper.key() not in seen]
-            for paper in fresh:
-                seen.add(paper.key())
-            watch.seen = sorted(seen)[-500:]
-            watch.last_checked = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            fresh = []
+            for paper in outcome.papers:
+                id_keys = paper.identity_keys()
+                is_seen = any(k in watch.seen for k in id_keys) or (paper.key() in watch.seen)
+                if not is_seen:
+                    fresh.append(paper)
+                for k in id_keys:
+                    watch.seen.pop(k, None)
+                    watch.seen[k] = now
+            watch.seen = _trim_seen(watch.seen, MAX_SEEN_KEYS)
+            watch.last_checked = now
             results.append(
                 {
                     "topic": watch.topic,

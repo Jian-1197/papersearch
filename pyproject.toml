@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
 
 [project]
 name = "paperx"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Unified academic paper CLI: multi-source search plus deep arXiv reading."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -50,6 +50,15 @@ Issues = "https://github.com/Jian-1197/papersearch/issues"
 
 [project.scripts]
 paperx = "paperx.cli.__main__:main"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+fallback_version = "0.1.0"
+
+[tool.hatch.build.hooks.vcs]
+version-file = "paperx/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["paperx"]

@@ -13,13 +13,16 @@ but hardened in three ways that the search layer needs:
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Iterable, Optional, Union
 
-from .ids import DOI, PaperId, is_arxiv_doi, parse_arxiv, parse_arxiv_doi, parse_id
+from .ids import DOI, PaperId, is_arxiv_doi, parse_arxiv, parse_arxiv_doi, parse_doi, parse_id
+
+logger = logging.getLogger(__name__)
 
 DateValue = Optional[Union[date, datetime, str]]
 
@@ -201,14 +204,15 @@ class Paper:
     # -- identity ---------------------------------------------------------
 
     def key(self) -> str:
-        """Dedupe identity, mirroring upstream precedence but normalised.
+        """Legacy single-key summary (normalised DOI, else title+first author, else id).
 
-        DOI wins because it is the only cross-provider join key. Title plus
-        first author is the fallback; upstream used *all* authors as a raw
-        string, which made two records of the same paper disagree whenever one
-        source truncated the author list.
+        Multi-source deduplication and watch state use 'identity_keys()' so all
+        equivalence keys are evaluated consistently. For backwards compatibility,
+        the title fallback here keeps whitespace-collapsed lowercase title plus
+        raw lowercase first author rather than the full ASCII-folded 'ntitle:'
+        format.
         """
-        doi = self.doi.strip().lower()
+        doi = _normalise_doi(self.doi)
         if doi:
             return f"doi:{doi}"
         title = re.sub(r"\s+", " ", self.title).strip().lower()
@@ -228,14 +232,14 @@ class Paper:
         arXiv stem with the native arXiv record.
         """
         keys: list[str] = []
-        doi = self.doi.strip().lower()
+        doi = _normalise_doi(self.doi)
         if doi:
             keys.append(f"doi:{doi}")
             from_doi = parse_arxiv_doi(doi)
             if from_doi is not None:
                 keys.append(f"arxiv:{from_doi.value.lower()}")
 
-        pub_doi = str((self.extra or {}).get("published_doi") or "").strip().lower()
+        pub_doi = _normalise_doi(str((self.extra or {}).get("published_doi") or ""))
         if pub_doi and f"doi:{pub_doi}" not in keys:
             keys.append(f"doi:{pub_doi}")
 
@@ -360,9 +364,20 @@ def _is_published_record(paper: Paper) -> bool:
     return False
 
 
+def _normalise_doi(raw: str) -> str:
+    """Return a bare lower-cased DOI without URL/prefix/trailing punctuation."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    parsed = parse_doi(text)
+    if parsed is not None:
+        return parsed.value.lower()
+    return text.lower()
+
+
 def _publisher_doi(paper: Paper) -> str:
     """Return a lower-cased non-arXiv DOI if the record carries one, else ''."""
-    doi = (paper.doi or "").strip().lower()
+    doi = _normalise_doi(paper.doi)
     if doi and not is_arxiv_doi(doi):
         return doi
     return ""
@@ -456,11 +471,20 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
     """
     key_to_index: dict[str, int] = {}
     slots: list[Optional[Paper]] = []
+    ambiguous_titles: set[str] = set()
 
     for raw in papers:
         keys = raw.identity_keys()
         matched_indices: list[int] = []
         for k in keys:
+            if k.startswith("ntitle:") and k in ambiguous_titles:
+                logger.debug(
+                    "dedupe: skipping ambiguous title key %s for %s(%s)",
+                    k,
+                    raw.source,
+                    raw.paper_id,
+                )
+                continue
             idx = key_to_index.get(k)
             if idx is None or idx in matched_indices:
                 continue
@@ -468,6 +492,14 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
             if existing is None:
                 continue
             if k.startswith("ntitle:") and _conflicts_on_publisher_doi(existing, raw):
+                ambiguous_titles.add(k)
+                key_to_index.pop(k, None)
+                logger.debug(
+                    "dedupe: publisher DOI conflict on %s (%s vs %s); keeping separate",
+                    k,
+                    _publisher_doi(existing),
+                    _publisher_doi(raw),
+                )
                 continue
             matched_indices.append(idx)
         matched_indices.sort()
@@ -476,6 +508,8 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
             cloned = _clone_paper(raw)
             slots.append(cloned)
             for k in keys:
+                if k in ambiguous_titles:
+                    continue
                 key_to_index.setdefault(k, idx)
             continue
 
@@ -488,19 +522,55 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
         # higher-priority one.
         for extra_idx in matched_indices[1:]:
             other = slots[extra_idx]
-            if other is None or _conflicts_on_publisher_doi(target, other):
+            if other is None:
+                continue
+            if _conflicts_on_publisher_doi(target, other):
+                other_keys = set(other.identity_keys())
+                for k in target.identity_keys():
+                    if k.startswith("ntitle:") and k in other_keys:
+                        ambiguous_titles.add(k)
+                        key_to_index.pop(k, None)
+                logger.debug(
+                    "dedupe: skipping cluster fold due to publisher DOI conflict (%s vs %s)",
+                    _publisher_doi(target),
+                    _publisher_doi(other),
+                )
                 continue
             _merge_into(target, other)
+            logger.debug(
+                "dedupe: folded cluster %s(%s) into %s(%s)",
+                other.source,
+                other.paper_id,
+                target.source,
+                target.paper_id,
+            )
             slots[extra_idx] = None
             for k, v in list(key_to_index.items()):
                 if v == extra_idx:
                     key_to_index[k] = target_idx
 
         _merge_into(target, raw)
+        logger.debug(
+            "dedupe: merged %s(%s) into %s(%s)",
+            raw.source,
+            raw.paper_id,
+            target.source,
+            target.paper_id,
+        )
         for k in set(keys) | set(target.identity_keys()):
+            if k in ambiguous_titles:
+                continue
             if k.startswith("ntitle:") and k in key_to_index:
                 existing_owner = slots[key_to_index[k]]
                 if existing_owner is not None and _conflicts_on_publisher_doi(existing_owner, target):
+                    ambiguous_titles.add(k)
+                    key_to_index.pop(k, None)
+                    logger.debug(
+                        "dedupe: publisher DOI conflict on %s after merge (%s vs %s)",
+                        k,
+                        _publisher_doi(existing_owner),
+                        _publisher_doi(target),
+                    )
                     continue
             key_to_index[k] = target_idx
 
