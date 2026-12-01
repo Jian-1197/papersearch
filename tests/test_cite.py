@@ -7,13 +7,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from paperx.cite import cite_many, format_bibtex, format_ris, infer_entry_type, make_citekey
+from paperx.cite import (
+    META_SCHEMA_VERSION,
+    cite_many,
+    format_bibtex,
+    format_ris,
+    infer_entry_type,
+    make_citekey,
+)
 from paperx.cli import app
 from paperx.cli.output import EXIT_NOT_FOUND, EXIT_OK
 from paperx.core.ids import parse_id
 from paperx.core.model import Paper
 from paperx.core.ratelimit import RateLimiterRegistry
-from paperx.core.store import PDF, Store
+from paperx.core.store import META, PDF, Store
 from paperx.sources.acm import ACMSearcher
 from paperx.sources.arxiv import ArxivSearcher
 from paperx.sources.crossref import CrossRefSearcher
@@ -812,3 +819,378 @@ class TestCiteResolution:
         payload = json.loads(capsys.readouterr().out)
         assert payload["entries"][0]["upgraded"] is True
         assert payload["entries"][0]["venue"] == "NeurIPS 2017"
+
+    def test_attention_posted_content_location_does_not_leak_doi(self, tmp_path: Path):
+        store = self._make_store(tmp_path)
+        arx_paper = Paper(
+            title="Attention Is All You Need",
+            source="arxiv",
+            paper_id="1706.03762v7",
+            authors=["Ashish Vaswani", "Noam Shazeer"],
+            published_date=datetime(2017, 6, 12),
+            categories=["cs.CL"],
+            extra={"arxiv_id": "1706.03762", "pub_type": "preprint"},
+        )
+        oa_payload = {
+            "id": "https://openalex.org/W2626778328",
+            "title": "Attention Is All You Need",
+            "doi": "https://doi.org/10.48550/arxiv.1706.03762",
+            "publication_date": "2017-06-12",
+            "type": "conference-paper",
+            "type_crossref": None,
+            "authorships": [{"author": {"display_name": "Ashish Vaswani"}}],
+            "biblio": {"volume": "30", "first_page": "5998", "last_page": "6008"},
+            "primary_location": {
+                "source": {
+                    "display_name": "neural information processing systems",
+                    "type": "conference",
+                    "host_organization_name": "Neural Information Processing Systems Foundation",
+                },
+                "landing_page_url": "https://proceedings.neurips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
+                "doi": None,
+                "is_published": True,
+                "version": "publishedVersion",
+                "raw_type": "info:eu-repo/semantics/conferenceObject",
+            },
+            "locations": [
+                {
+                    "source": None,
+                    "doi": "https://doi.org/10.65215/r5bs2d54",
+                    "is_published": False,
+                    "version": "submittedVersion",
+                    "raw_type": "posted-content",
+                }
+            ],
+            "open_access": {"is_oa": True},
+        }
+        oa_work = OpenAlexSearcher(registry=_zero_registry())._parse_work(oa_payload)
+        assert oa_work is not None
+
+        class _Arx:
+            def get_paper_by_id(self, _):
+                return arx_paper
+
+        class _OA:
+            def get_paper_by_id(self, ident):
+                return oa_work if ident == "doi:10.48550/arXiv.1706.03762" else None
+
+            def search(self, *a, **kw):
+                return []
+
+        class _CR:
+            def get_paper_by_doi(self, doi):
+                raise AssertionError(f"should not query Crossref with rejected DOI {doi!r}")
+
+            def search(self, *a, **kw):
+                return []
+
+        class _OR:
+            def search(self, *a, **kw):
+                return []
+
+        factory = _StubSources({"arxiv": _Arx(), "openalex": _OA(), "crossref": _CR(), "openreview": _OR()})
+        bib_res = cite_many(["1706.03762"], fmt="bibtex", store=store, source_factory=factory)
+        ris_res = cite_many(["1706.03762"], fmt="ris", store=store, source_factory=factory)
+
+        assert bib_res[0].upgraded is True
+        assert bib_res[0].pub_type == "inproceedings"
+        assert bib_res[0].venue == "Neural Information Processing Systems"
+        assert bib_res[0].doi == ""
+        assert "10.65215" not in bib_res[0].bibtex
+        assert "doi =" not in bib_res[0].bibtex
+        assert "10.65215" not in ris_res[0].ris
+        assert "DO  -" not in ris_res[0].ris
+
+    def test_promote_openalex_work_strips_crossref_posted_content_doi(self, tmp_path: Path):
+        arx_paper = Paper(
+            title="Attention Is All You Need",
+            source="arxiv",
+            paper_id="1706.03762v7",
+            authors=["Ashish Vaswani"],
+            published_date=datetime(2017, 6, 12),
+            categories=["cs.CL"],
+            extra={"arxiv_id": "1706.03762", "pub_type": "preprint"},
+        )
+        cr_posted = Paper(
+            title="Attention Is All You Need",
+            source="crossref",
+            paper_id="10.65215/r5bs2d54",
+            authors=["Ashish Vaswani"],
+            doi="10.65215/r5bs2d54",
+            extra={"crossref_type": "posted-content", "pub_type": "preprint"},
+        )
+
+        class _Arx:
+            def get_paper_by_id(self, _):
+                return arx_paper
+
+        class _CR:
+            def get_paper_by_doi(self, doi):
+                return cr_posted if doi == "10.65215/r5bs2d54" else None
+
+            def search(self, *a, **kw):
+                return []
+
+        class _OR:
+            def search(self, *a, **kw):
+                return []
+
+        # Case 1: OpenAlex work has a real NeurIPS venue -> keep @inproceedings but strip bad DOI.
+        oa_with_venue = Paper(
+            title="Attention Is All You Need",
+            source="openalex",
+            paper_id="W2626778328",
+            authors=["Ashish Vaswani"],
+            doi="10.65215/r5bs2d54",
+            url="https://doi.org/10.65215/r5bs2d54",
+            venue="neural information processing systems",
+            published_date=datetime(2017, 6, 12),
+            extra={"pub_type": "inproceedings", "published_doi": "10.65215/r5bs2d54"},
+        )
+
+        class _OAWithVenue:
+            def get_paper_by_id(self, _):
+                return oa_with_venue
+
+            def search(self, *a, **kw):
+                return []
+
+        store1 = self._make_store(tmp_path / "with_venue")
+        res1 = cite_many(
+            ["1706.03762"],
+            store=store1,
+            source_factory=_StubSources({"arxiv": _Arx(), "openalex": _OAWithVenue(), "crossref": _CR(), "openreview": _OR()}),
+        )
+        assert res1[0].upgraded is True
+        assert res1[0].pub_type == "inproceedings"
+        assert res1[0].doi == ""
+        assert "10.65215" not in res1[0].bibtex
+
+        # Case 2: OpenAlex work has no formal venue -> disqualifying bad DOI blocks upgrade -> @misc preprint.
+        oa_no_venue = Paper(
+            title="Attention Is All You Need",
+            source="openalex",
+            paper_id="W2626778328",
+            authors=["Ashish Vaswani"],
+            doi="10.65215/r5bs2d54",
+            published_date=datetime(2017, 6, 12),
+            extra={"pub_type": "article", "published_doi": "10.65215/r5bs2d54"},
+        )
+
+        class _OANoVenue:
+            def get_paper_by_id(self, _):
+                return oa_no_venue
+
+            def search(self, *a, **kw):
+                return []
+
+        store2 = self._make_store(tmp_path / "no_venue")
+        res2 = cite_many(
+            ["1706.03762"],
+            store=store2,
+            source_factory=_StubSources({"arxiv": _Arx(), "openalex": _OANoVenue(), "crossref": _CR(), "openreview": _OR()}),
+        )
+        assert res2[0].upgraded is False
+        assert res2[0].pub_type == "misc"
+        assert res2[0].doi == ""
+        assert "eprint = {1706.03762}," in res2[0].bibtex
+        assert "10.65215" not in res2[0].bibtex
+
+    def test_entry_type_and_doi_semantic_consistency(self, tmp_path: Path):
+        # 1. Upgraded @inproceedings with OpenAlex DataCite arXiv DOI (2005.14165 pattern):
+        #    DOI is suppressed across CitationResult.doi, BibTeX (including url fallback), and RIS.
+        store = self._make_store(tmp_path)
+        arx_paper = Paper(
+            title="Language Models are Few-Shot Learners",
+            source="arxiv",
+            paper_id="2005.14165v4",
+            authors=["Tom B. Brown"],
+            published_date=datetime(2020, 5, 28),
+            categories=["cs.CL"],
+            extra={"arxiv_id": "2005.14165", "pub_type": "preprint"},
+        )
+        oa_work = Paper(
+            title="Language Models are Few-Shot Learners",
+            source="openalex",
+            paper_id="W3030163527",
+            authors=["Tom B. Brown"],
+            doi="10.48550/arxiv.2005.14165",
+            venue="neural information processing systems",
+            url="",
+            published_date=datetime(2020, 5, 28),
+            extra={"pub_type": "inproceedings", "arxiv_id": "2005.14165"},
+        )
+
+        class _Arx:
+            def get_paper_by_id(self, _):
+                return arx_paper
+
+        class _OA:
+            def get_paper_by_id(self, _):
+                return oa_work
+
+            def search(self, *a, **kw):
+                return []
+
+        class _Empty:
+            def search(self, *a, **kw):
+                return []
+
+        factory = _StubSources({"arxiv": _Arx(), "openalex": _OA(), "crossref": _Empty(), "openreview": _Empty()})
+        bib_res = cite_many(["2005.14165"], fmt="bibtex", store=store, source_factory=factory)
+        ris_res = cite_many(["2005.14165"], fmt="ris", store=store, source_factory=factory)
+
+        assert bib_res[0].pub_type == "inproceedings"
+        assert bib_res[0].doi == ""
+        assert "doi =" not in bib_res[0].bibtex
+        assert "10.48550" not in bib_res[0].bibtex
+        assert ris_res[0].doi == ""
+        assert "DO  -" not in ris_res[0].ris
+        assert "10.48550" not in ris_res[0].ris
+
+        # 2. Direct OpenAlex preprint (@misc) preserves its arXiv DataCite DOI in doi and RIS.
+        oa_preprint = Paper(
+            title="Language Models are Few-Shot Learners",
+            source="openalex",
+            paper_id="W3030163527",
+            authors=["Tom B. Brown"],
+            doi="10.48550/arxiv.2005.14165",
+            published_date=datetime(2020, 5, 28),
+            extra={"pub_type": "preprint", "arxiv_id": "2005.14165"},
+        )
+
+        class _OAPreprint:
+            def get_paper_by_id(self, _):
+                return oa_preprint
+
+        pre_ris = cite_many(
+            ["W3030163527"],
+            fmt="ris",
+            prefer_published=False,
+            store=self._make_store(tmp_path / "oa_pre"),
+            source_factory=_StubSources({"openalex": _OAPreprint()}),
+        )
+        assert pre_ris[0].pub_type == "misc"
+        assert pre_ris[0].doi == "10.48550/arxiv.2005.14165"
+        assert "TY  - UNPB" in pre_ris[0].ris
+        assert "DO  - 10.48550/arxiv.2005.14165" in pre_ris[0].ris
+
+        # 3. Formal @inproceedings with genuine published DOI keeps it everywhere (2303.17580 pattern).
+        pub_work = Paper(
+            title="Valid Proceedings Paper",
+            source="openalex",
+            paper_id="W7133202489",
+            authors=["Jane Doe"],
+            doi="10.52202/075280-1657",
+            venue="Test Conference",
+            published_date=datetime(2023, 6, 1),
+            extra={"pub_type": "inproceedings", "published_doi": "10.52202/075280-1657"},
+        )
+        assert infer_entry_type(pub_work) == "inproceedings"
+        assert "doi = {10.52202/075280-1657}," in format_bibtex(pub_work)
+        assert "DO  - 10.52202/075280-1657" in format_ris(pub_work)
+
+    def test_resolve_openalex_wid_strips_crossref_posted_content_doi(self, tmp_path: Path):
+        store = self._make_store(tmp_path)
+        oa_work = Paper(
+            title="Attention Is All You Need",
+            source="openalex",
+            paper_id="W2626778328",
+            authors=["Ashish Vaswani"],
+            doi="10.65215/r5bs2d54",
+            venue="neural information processing systems",
+            published_date=datetime(2017, 6, 12),
+            extra={"pub_type": "inproceedings"},
+        )
+        cr_posted = Paper(
+            title="Attention Is All You Need",
+            source="crossref",
+            paper_id="10.65215/r5bs2d54",
+            authors=["Ashish Vaswani"],
+            doi="10.65215/r5bs2d54",
+            extra={"crossref_type": "posted-content", "pub_type": "preprint"},
+        )
+
+        class _OA:
+            def get_paper_by_id(self, ident):
+                return oa_work if ident == "W2626778328" else None
+
+        class _CR:
+            def get_paper_by_doi(self, doi):
+                return cr_posted if doi == "10.65215/r5bs2d54" else None
+
+        res = cite_many(
+            ["W2626778328"],
+            store=store,
+            source_factory=_StubSources({"openalex": _OA(), "crossref": _CR()}),
+        )
+        assert res[0].pub_type == "inproceedings"
+        assert res[0].doi == ""
+        assert "10.65215" not in res[0].bibtex
+
+    def test_stale_v1_meta_cache_with_polluted_doi_is_ignored(self, tmp_path: Path):
+        store = self._make_store(tmp_path)
+        ident = parse_id("1706.03762")
+        stale_paper = Paper(
+            title="Attention Is All You Need",
+            source="openalex",
+            paper_id="W2626778328",
+            authors=["Ashish Vaswani"],
+            doi="10.65215/r5bs2d54",
+            venue="Neural Information Processing Systems",
+            published_date=datetime(2017, 6, 12),
+            extra={"pub_type": "inproceedings"},
+        )
+        stale_payload = {
+            "schema_version": 1,
+            "id_kind": ident.kind,
+            "id_value": ident.value,
+            "checked_published": True,
+            "upgraded": True,
+            "note": "stale v1 entry",
+            "paper": stale_paper.to_dict(),
+            "preprint": None,
+        }
+        artifact = store.put_bytes(json.dumps(stale_payload).encode("utf-8"), kind=META)
+        store.bind(ident, META, artifact, source="openalex", title=stale_paper.title, upgraded=True)
+
+        fresh_arx = Paper(
+            title="Attention Is All You Need",
+            source="arxiv",
+            paper_id="1706.03762v7",
+            authors=["Ashish Vaswani"],
+            published_date=datetime(2017, 6, 12),
+            extra={"arxiv_id": "1706.03762", "pub_type": "preprint"},
+        )
+        fresh_oa = Paper(
+            title="Attention Is All You Need",
+            source="openalex",
+            paper_id="W2626778328",
+            authors=["Ashish Vaswani"],
+            doi="10.48550/arxiv.1706.03762",
+            venue="neural information processing systems",
+            published_date=datetime(2017, 6, 12),
+            extra={"pub_type": "inproceedings", "arxiv_id": "1706.03762"},
+        )
+
+        class _Arx:
+            def get_paper_by_id(self, _):
+                return fresh_arx
+
+        class _OA:
+            def get_paper_by_id(self, _):
+                return fresh_oa
+
+        class _Empty:
+            def search(self, *a, **kw):
+                return []
+
+        assert META_SCHEMA_VERSION == 2
+        res = cite_many(
+            ["1706.03762"],
+            store=store,
+            source_factory=_StubSources({"arxiv": _Arx(), "openalex": _OA(), "crossref": _Empty(), "openreview": _Empty()}),
+        )
+        assert res[0].cached is False
+        assert res[0].doi == ""
+        assert "10.65215" not in res[0].bibtex

@@ -350,7 +350,10 @@ def _is_published_record(paper: Paper) -> bool:
     """True when 'paper' appears to come from a formal venue rather than a preprint."""
     extra = paper.extra or {}
     pub_type = str(extra.get("pub_type") or "").strip().lower()
-    if pub_type == "preprint" or paper.source == "arxiv":
+    crossref_type = str(
+        extra.get("crossref_type") or extra.get("type_crossref") or ""
+    ).strip().lower()
+    if pub_type == "preprint" or crossref_type == "posted-content" or paper.source == "arxiv":
         return False
     if pub_type in {"inproceedings", "article", "incollection", "book"}:
         return True
@@ -413,7 +416,14 @@ def _merge_into(primary: Paper, incoming: Paper) -> None:
             primary.extra["arxiv_id"] = arx.value
 
     if incoming.doi:
-        if not primary.doi or (is_arxiv_doi(primary.doi) and not is_arxiv_doi(incoming.doi)):
+        incoming_is_arxiv = is_arxiv_doi(incoming.doi)
+        can_adopt_doi = False
+        if not primary.doi:
+            if incoming_is_pub or incoming_is_arxiv or (not primary_is_pub and primary.arxiv_id() is None):
+                can_adopt_doi = True
+        elif is_arxiv_doi(primary.doi) and not incoming_is_arxiv and incoming_is_pub:
+            can_adopt_doi = True
+        if can_adopt_doi:
             primary.doi = incoming.doi
 
     if incoming.venue:

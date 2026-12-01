@@ -384,3 +384,57 @@ class TestDedupe:
         messages = [rec.getMessage() for rec in caplog.records]
         assert any("publisher DOI conflict" in msg for msg in messages)
         assert any("merged openalex" in msg for msg in messages)
+
+    def test_posted_content_doi_does_not_overwrite_arxiv_or_openalex_doi(self):
+        arx = Paper(
+            title="Attention Is All You Need",
+            source="arxiv",
+            paper_id="1706.03762v7",
+            authors=["Ashish Vaswani", "Noam Shazeer"],
+            extra={"arxiv_id": "1706.03762", "pub_type": "preprint"},
+        )
+        oa = Paper(
+            title="Attention Is All You Need",
+            source="openalex",
+            paper_id="W2626778328",
+            authors=["Ashish Vaswani", "Noam Shazeer"],
+            doi="10.48550/arxiv.1706.03762",
+            venue="neural information processing systems",
+            extra={"pub_type": "inproceedings", "arxiv_id": "1706.03762"},
+        )
+        cr_posted = Paper(
+            title="Attention Is All You Need",
+            source="crossref",
+            paper_id="10.65215/ysbyhc05",
+            authors=["Ashish Vaswani", "Noam Shazeer"],
+            doi="10.65215/ysbyhc05",
+            extra={"crossref_type": "posted-content", "pub_type": "preprint"},
+        )
+
+        merged_with_oa = dedupe([arx, oa, cr_posted])
+        assert len(merged_with_oa) == 1
+        assert merged_with_oa[0].doi == "10.48550/arxiv.1706.03762"
+
+        merged_without_oa = dedupe([arx, cr_posted])
+        assert len(merged_without_oa) == 1
+        assert merged_without_oa[0].doi == ""
+
+    def test_non_arxiv_preprint_still_fills_missing_doi_from_posted_content(self):
+        epmc = Paper(
+            title="A BioRxiv Study",
+            source="europepmc",
+            paper_id="PPR12345",
+            authors=["Jane Doe"],
+            extra={"pub_type": "preprint"},
+        )
+        cr_biorxiv = Paper(
+            title="A BioRxiv Study",
+            source="crossref",
+            paper_id="10.1101/2024.01.01.123456",
+            authors=["Jane Doe"],
+            doi="10.1101/2024.01.01.123456",
+            extra={"crossref_type": "posted-content", "pub_type": "preprint"},
+        )
+        merged = dedupe([epmc, cr_biorxiv])
+        assert len(merged) == 1
+        assert merged[0].doi == "10.1101/2024.01.01.123456"

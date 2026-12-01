@@ -45,12 +45,37 @@ CITES = "cites"
 CITED_BY = "cited_by"
 
 
+_NON_PUBLISHED_RAW_TYPES = frozenset({"posted-content", "preprint"})
+
+
 def _work_id(value: str) -> str:
     """Strip the OpenAlex URL prefix so ids compare and dedupe as bare W-ids."""
     value = value or ""
     for prefix in ("https://openalex.org/", "http://openalex.org/"):
         value = value.removeprefix(prefix)
     return value
+
+
+def _strip_doi_url(value: Any) -> str:
+    """Strip whitespace and doi.org URL prefixes from an OpenAlex DOI value."""
+    text = str(value or "").strip()
+    lowered = text.lower()
+    for prefix in ("https://doi.org/", "http://doi.org/"):
+        if lowered.startswith(prefix):
+            return text[len(prefix) :].strip()
+    return text
+
+
+def _is_published_location_doi(loc: dict[str, Any]) -> bool:
+    """True when an OpenAlex location represents a formally published version."""
+    if loc.get("is_published") is False:
+        return False
+    if str(loc.get("version") or "").strip() != "publishedVersion":
+        return False
+    raw_type = str(loc.get("raw_type") or "").strip().lower()
+    if raw_type in _NON_PUBLISHED_RAW_TYPES:
+        return False
+    return True
 
 
 class OpenAlexSearcher(BaseSource):
@@ -123,9 +148,7 @@ class OpenAlexSearcher(BaseSource):
 
         abstract = self._reconstruct_abstract(item.get("abstract_inverted_index"))
 
-        doi = item.get("doi") or ""
-        if doi:
-            doi = doi.replace("https://doi.org/", "")
+        doi = _strip_doi_url(item.get("doi"))
         if not doi and abstract:
             doi = extract_doi(abstract)
 
@@ -199,7 +222,16 @@ class OpenAlexSearcher(BaseSource):
                 arxiv_stem = from_doi.value
 
         published_venue = ""
-        published_doi = doi if (doi and not is_arxiv_doi(doi)) else ""
+        published_doi = (
+            doi
+            if (
+                doi
+                and not is_arxiv_doi(doi)
+                and work_type != "preprint"
+                and type_crossref != "posted-content"
+            )
+            else ""
+        )
         published_source_type = ""
 
         if primary_source_name and primary_source_type in {"journal", "conference", "book series"}:
@@ -213,7 +245,7 @@ class OpenAlexSearcher(BaseSource):
             loc_name = str(loc_source.get("display_name") or "").strip()
             loc_type = str(loc_source.get("type") or "").strip().lower()
             loc_version = str(loc.get("version") or "").strip()
-            loc_doi = str(loc.get("doi") or "").replace("https://doi.org/", "").strip()
+            loc_doi = _strip_doi_url(loc.get("doi"))
             loc_landing = str(loc.get("landing_page_url") or "")
             loc_pdf = str(loc.get("pdf_url") or "")
 
@@ -226,7 +258,12 @@ class OpenAlexSearcher(BaseSource):
                         arxiv_stem = via.value
                         break
 
-            if not published_doi and loc_doi and not is_arxiv_doi(loc_doi):
+            if (
+                not published_doi
+                and loc_doi
+                and not is_arxiv_doi(loc_doi)
+                and _is_published_location_doi(loc)
+            ):
                 published_doi = loc_doi
             if (
                 not published_venue

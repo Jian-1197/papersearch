@@ -48,7 +48,7 @@ from .core.store import META, Store
 
 logger = logging.getLogger(__name__)
 
-META_SCHEMA_VERSION = 1
+META_SCHEMA_VERSION = 2
 
 _STOP_WORDS = frozenset(
     {
@@ -230,7 +230,7 @@ def cite_many(
                 source=paper.source,
                 venue=_display_venue(paper, entry_type),
                 pub_type=entry_type,
-                doi=paper.doi,
+                doi=_citation_doi(paper, entry_type),
                 upgraded=resolved.upgraded,
                 resolution_note=resolved.note,
                 cached=resolved.cached,
@@ -427,6 +427,38 @@ def _upgrade_preprint(
     return None, "", had_error
 
 
+def _is_non_published_crossref(paper: Paper) -> bool:
+    """True when Crossref explicitly classifies a record as a preprint/posted-content."""
+    extra = paper.extra or {}
+    crossref_type = str(extra.get("crossref_type") or "").strip().lower()
+    pub_type = str(extra.get("pub_type") or "").strip().lower()
+    return crossref_type == "posted-content" or pub_type == "preprint"
+
+
+def _strip_disqualified_doi(paper: Paper, bad_doi: str) -> None:
+    """Remove a Crossref-disqualified DOI (e.g. posted-content) from 'paper' in place."""
+    target = (bad_doi or "").strip().lower()
+    if not target:
+        return
+    if (paper.doi or "").strip().lower() == target:
+        paper.doi = ""
+    if paper.extra and str(paper.extra.get("published_doi") or "").strip().lower() == target:
+        paper.extra.pop("published_doi", None)
+    url = (paper.url or "").strip().lower()
+    if url in {f"https://doi.org/{target}", f"http://doi.org/{target}"}:
+        paper.url = ""
+
+
+def _citation_doi(paper: Paper, entry_type: str) -> str:
+    """Return the DOI appropriate for 'entry_type' (suppress arXiv DOIs on formal entries)."""
+    doi = (paper.doi or "").strip()
+    if not doi:
+        return ""
+    if entry_type != "misc" and is_arxiv_doi(doi):
+        return ""
+    return doi
+
+
 def _promote_openalex_work(
     work: Paper,
     preprint: Paper,
@@ -443,10 +475,13 @@ def _promote_openalex_work(
     if pub_doi:
         cr, err = _checked_call(lambda: factory("crossref").get_paper_by_doi(pub_doi))
         had_error = had_error or err
-        if cr is not None and _is_published_candidate(cr):
-            _fill_from_secondary(cr, work)
-            _attach_preprint_trace(cr, preprint, arxiv_stem)
-            return cr, f"upgraded from arXiv:{arxiv_stem} via {via} + Crossref ({pub_doi})", False
+        if cr is not None:
+            if _is_published_candidate(cr):
+                _fill_from_secondary(cr, work)
+                _attach_preprint_trace(cr, preprint, arxiv_stem)
+                return cr, f"upgraded from arXiv:{arxiv_stem} via {via} + Crossref ({pub_doi})", False
+            if _is_non_published_crossref(cr):
+                _strip_disqualified_doi(work, pub_doi)
 
     if _is_published_candidate(work):
         _attach_preprint_trace(work, preprint, arxiv_stem)
@@ -493,14 +528,17 @@ def _resolve_openalex(
     if prefer_published:
         if work.doi and not is_arxiv_doi(work.doi):
             cr, _err2 = _checked_call(lambda: factory("crossref").get_paper_by_doi(work.doi))
-            if cr is not None and _is_published_candidate(cr):
-                _fill_from_secondary(cr, work)
-                return _ResolvedRecord(
-                    paper=cr,
-                    upgraded=False,
-                    note=f"enriched OpenAlex:{identifier.value} via Crossref ({work.doi})",
-                    checked_published=True,
-                )
+            if cr is not None:
+                if _is_published_candidate(cr):
+                    _fill_from_secondary(cr, work)
+                    return _ResolvedRecord(
+                        paper=cr,
+                        upgraded=False,
+                        note=f"enriched OpenAlex:{identifier.value} via Crossref ({work.doi})",
+                        checked_published=True,
+                    )
+                if _is_non_published_crossref(cr) and _is_published_candidate(work):
+                    _strip_disqualified_doi(work, work.doi)
         arx = work.arxiv_id()
         if arx is not None and not _is_published_candidate(work):
             upgraded, note, had_error = _upgrade_preprint(work, arx.value, factory)
@@ -558,10 +596,13 @@ def _resolve_openreview(
             note = f"resolved openreview:{identifier.value} via OpenAlex"
             if prefer_published and paper.doi and not is_arxiv_doi(paper.doi):
                 cr, _err2 = _checked_call(lambda: factory("crossref").get_paper_by_doi(paper.doi))
-                if cr is not None and _is_published_candidate(cr):
-                    _fill_from_secondary(cr, paper)
-                    paper = cr
-                    note = f"resolved openreview:{identifier.value} via OpenAlex + Crossref ({paper.doi})"
+                if cr is not None:
+                    if _is_published_candidate(cr):
+                        _fill_from_secondary(cr, paper)
+                        paper = cr
+                        note = f"resolved openreview:{identifier.value} via OpenAlex + Crossref ({paper.doi})"
+                    elif _is_non_published_crossref(cr) and _is_published_candidate(paper):
+                        _strip_disqualified_doi(paper, paper.doi)
             return _ResolvedRecord(
                 paper=paper,
                 upgraded=False,
@@ -1249,8 +1290,9 @@ def format_bibtex(
     if publisher and entry_type in {"inproceedings", "incollection", "book"}:
         fields.append(("publisher", _format_bibtex_value(publisher)))
 
-    if paper.doi and not is_arxiv_doi(paper.doi):
-        fields.append(("doi", paper.doi.strip()))
+    doi = _citation_doi(paper, entry_type)
+    if doi and not is_arxiv_doi(doi):
+        fields.append(("doi", doi))
 
     # Standard arXiv preprint fields when emitting a preprint entry.
     arx = paper.arxiv_id()
@@ -1265,7 +1307,7 @@ def format_bibtex(
         url = f"https://arxiv.org/abs/{arx.value}"
     else:
         url = paper.url.strip() or (
-            f"https://doi.org/{paper.doi.strip()}" if paper.doi else ""
+            f"https://doi.org/{doi}" if doi else ""
         )
 
     if url:
@@ -1318,8 +1360,9 @@ def format_ris(paper: Paper) -> str:
         lines.append(f"SP  - {pages}")
     if extra.get("publisher"):
         lines.append(f"PB  - {extra['publisher']}")
-    if paper.doi:
-        lines.append(f"DO  - {paper.doi}")
+    doi = _citation_doi(paper, entry_type)
+    if doi:
+        lines.append(f"DO  - {doi}")
     if paper.url:
         lines.append(f"UR  - {paper.url}")
     abstract = " ".join((paper.abstract or "").split())
