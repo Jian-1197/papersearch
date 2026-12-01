@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
+_ES_FIELD_RE = re.compile(r"(?:^|\s)[A-Za-z_][A-Za-z0-9_.-]*:")
+_ES_BOOL_RE = re.compile(r"(?:^|\s)(AND|OR|NOT)(?:\s|$)")
+_ES_SYNTAX_RE = re.compile(r'["()\[\]]|(?:^|\s)[+-]\S')
 
 
 class ZenodoSearcher(BaseSource):
@@ -51,6 +54,22 @@ class ZenodoSearcher(BaseSource):
         else:
             logger.debug("Zenodo: no access token; using the public API.")
 
+    @classmethod
+    def _build_search_query(cls, query: str) -> str:
+        """Join plain multi-word prose with AND while preserving Elasticsearch syntax."""
+        normalized = " ".join((query or "").split())
+        if not normalized:
+            return ""
+        if (
+            _ES_FIELD_RE.search(normalized)
+            or _ES_BOOL_RE.search(normalized)
+            or _ES_SYNTAX_RE.search(normalized)
+        ):
+            return normalized
+        if " " in normalized:
+            return " AND ".join(normalized.split())
+        return normalized
+
     def search(self, query: str, *, limit: int = 10, **kwargs: Any) -> list[Paper]:
         """Search Zenodo records.
 
@@ -58,16 +77,17 @@ class ZenodoSearcher(BaseSource):
             query: Free-text or Elasticsearch query string.
             limit: 1-200 records.
             **kwargs: 'type' (default 'publication'), 'subtype', 'access_right',
-                'year'.
+                'year', 'sort' (default 'bestmatch').
 
         Raises:
             requests.RequestException: on transport or HTTP failure.
         """
         wanted = max(1, min(int(limit), self.MAX_RESULTS))
+        built_query = self._build_search_query(query)
         params: dict[str, Any] = {
-            "q": query,
+            "q": built_query,
             "size": wanted,
-            "sort": "mostrecent",
+            "sort": kwargs.get("sort", "bestmatch"),
         }
         record_type = kwargs.get("type", "publication")
         if record_type:
@@ -77,7 +97,11 @@ class ZenodoSearcher(BaseSource):
                 params[key] = kwargs[key]
         year = kwargs.get("year")
         if year:
-            params["q"] = f"{query} AND publication_date:[{year}-01-01 TO {year}-12-31]"
+            params["q"] = (
+                f"({built_query}) AND publication_date:[{year}-01-01 TO {year}-12-31]"
+                if built_query
+                else f"publication_date:[{year}-01-01 TO {year}-12-31]"
+            )
 
         response = self._get_retrying("/records", params=params, timeout=20)
         response.raise_for_status()

@@ -22,8 +22,9 @@ What was kept verbatim, because it is hard-won:
   and shape, and that each entry can actually be consumed.
 * '_is_soft_rate_limit' -- arXiv also signals throttling with a 200 whose body
   is the literal text "Rate exceeded.".
-* '_build_search_query' -- plain prose gets quoted, structured queries
-  (ti:, au:, AND/OR/ANDNOT) pass through untouched.
+* '_build_search_query' -- plain multi-word prose is AND-ed per term;
+  explicit quotes and structured queries (ti:, au:, AND/OR/ANDNOT) pass
+  through untouched.
 """
 
 from __future__ import annotations
@@ -249,16 +250,19 @@ class ArxivSearcher(BaseSource):
 
     @classmethod
     def _build_search_query(cls, query: str) -> str:
-        """Quote plain phrases while preserving arXiv's structured syntax."""
+        """AND plain multi-word terms while preserving explicit quotes and arXiv syntax."""
         normalized = " ".join((query or "").split())
+        if not normalized:
+            return ""
         if (
             '"' in normalized
             or cls._FIELD_PREFIX_RE.search(normalized)
             or cls._BOOLEAN_OP_RE.search(normalized)
         ):
             return normalized
-        if re.search(r"\s", normalized):
-            return 'all:"' + normalized + '"'
+        terms = normalized.split()
+        if len(terms) > 1:
+            return " AND ".join(f"all:{term}" for term in terms)
         return f"all:{normalized}"
 
     # -- parsing ----------------------------------------------------------

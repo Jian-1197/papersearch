@@ -101,7 +101,7 @@ paperx store gc -y                                  # 不加 -y 为干跑
 
 - **支持标识符**：arXiv（`1706.03762`、`1706.03762v3`、`hep-th/9901001`、`arxiv.org` URL）、DOI（`10.1038/...`、`doi:...`、`doi.org` URL）、OpenReview（`openreview:<id>`、`openreview.net/forum?id=...`）、PMID（裸数字）、PMCID（`PMC...`）、OpenAlex（`W...`）。
 - **仅 arXiv 支持 `tex` / `html`**；`graph` 仅接受 DOI / arXiv ID / OpenAlex W-ID（不接受标题）。
-- **退出码**：`0` 成功（含零结果）｜`1` 用法/输入错误｜`2` 未找到或格式不可用｜`3` 部分源失败（`search --fail-on-source-error` 或 `search-batch`）｜`130` 中断。
+- **退出码**：`0` 成功（含零结果）｜`1` 用法/输入错误｜`2` 未找到、未识别标识符或格式不可用｜`3` 部分源失败（`search --fail-on-source-error` 或 `search-batch`）｜`130` 中断。
 - `--json` 写在子命令前后均可；用 `--fields` 直接筛列，无需 `jq`。
 
 ## 注意事项与已知陷阱
@@ -114,6 +114,7 @@ paperx store gc -y                                  # 不加 -y 为干跑
 6. **单源失败默认不返回非零码**：失败源记录在 `errors`/`warnings`，不影响其它源；脚本需严格判定全成功时加 `--fail-on-source-error`。
 7. **`store gc` 默认干跑**：必须加 `-y` 才实际删除孤儿对象。
 8. **`html --table` 序号从 1 开始**：若论文含无编号表，序号可能与标题编号错位，先跑 `--files` 确认。
+9. **PowerShell 下请用 `$LASTEXITCODE` 判退出码**：直接运行 `pwsh -Command "paperx ..."` 时，若 `paperx` 向 `stderr` 输出了 warning，外层 `pwsh` 进程退出码可能变成 `1`，而 `$LASTEXITCODE` 才是 `paperx` 的真实退出码（如部分源失败时的 `3`）；脚本/CI 中应检查 `$LASTEXITCODE` 或先重定向 `stderr`。
 
 ## 常见报错速查
 

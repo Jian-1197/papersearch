@@ -363,7 +363,7 @@ latex——这时 `format` 会如实报 `pdf`。
 ```
 0   成功（包括"搜到了但没结果"）
 1   用法错误（参数错、未知源、未实现、批量输入文件不合法）
-2   未找到（论文/章节不存在、config get 未设键、watch 无此主题）
+2   未找到（论文/章节不存在、未识别标识符、config get 未设键、watch 无此主题）
 3   部分来源失败（--fail-on-source-error 下有源失败；search-batch 有失败条目）
 130 Ctrl-C 中断
 ```
@@ -374,7 +374,8 @@ latex——这时 `format` 会如实报 `pdf`。
   不传该 flag 时，源失败只进 warnings，退出码仍是 0。
 - `search-batch`：任一查询 `status=="error"` 或有 `source_errors` 即为 3；
   全部成功（含"零结果"）为 0。
-- `argparse` 默认用法错误退 2，CLI 已重映射为 1（2 专用于"未找到"）。
+- `argparse` 默认用法错误退 2，CLI 已重映射为 1（2 专用于"未找到"或未识别标识符）。
+- Windows PowerShell 下若命令向 `stderr` 输出了 warning，外层 `pwsh` 进程退出码可能变成 1；脚本中应读取 `$LASTEXITCODE`（或重定向 `stderr`）以获取真实的 `paperx` 退出码。
 
 ## 其他说明
 
