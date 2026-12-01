@@ -37,11 +37,11 @@ from ..sources import (
 from .output import (
     EXIT_NOT_FOUND,
     EXIT_OK,
-    EXIT_PARTIAL,
     EXIT_USAGE,
     parse_fields,
     project_many,
 )
+from .policy import exit_code_for
 
 
 @dataclass(slots=True)
@@ -143,11 +143,16 @@ def cmd_search(args: Any) -> Outcome:
     for name, reason in result.errors.items():
         payload.setdefault("warnings", []).append(f"{name}: {reason}")
 
-    partial = bool(getattr(args, "fail_on_source_error", False)) and bool(result.errors)
     return Outcome(
         payload=payload,
         kind="search",
-        exit_code=EXIT_PARTIAL if partial else EXIT_OK,
+        exit_code=exit_code_for(
+            "search",
+            found=bool(papers),
+            health=result.health,
+            has_source_errors=bool(result.errors),
+            strict=bool(getattr(args, "fail_on_source_error", False)),
+        ),
     )
 
 
@@ -169,8 +174,11 @@ def cmd_search_batch(args: Any) -> Outcome:
     except BatchInputError as exc:
         raise SystemExit(_usage(str(exc)))
 
-    exit_code = (
-        EXIT_PARTIAL if payload.get("failed") or payload.get("source_errors") else EXIT_OK
+    exit_code = exit_code_for(
+        "search-batch",
+        has_failed_entries=bool(payload.get("failed")),
+        has_source_errors=bool(payload.get("source_errors")),
+        strict=bool(getattr(args, "fail_on_source_error", False)),
     )
     return Outcome(payload=payload, kind="search-batch", exit_code=exit_code)
 
@@ -238,7 +246,7 @@ def cmd_fetch(args: Any) -> Outcome:
         },
         "notes": dict(result.notes),
     }
-    exit_code = EXIT_OK if result.artifacts else EXIT_NOT_FOUND
+    exit_code = exit_code_for("fetch", found=bool(result.artifacts))
     return Outcome(payload=payload, kind="fetch", exit_code=exit_code)
 
 
@@ -731,7 +739,9 @@ def cmd_cite(args: Any) -> Outcome:
     return Outcome(
         payload={"format": args.format, "entries": entries},
         kind="cite",
-        exit_code=EXIT_NOT_FOUND if missing and len(missing) == len(entries) else EXIT_OK,
+        exit_code=exit_code_for(
+            "cite", found=not (missing and len(missing) == len(entries))
+        ),
     )
 
 
@@ -792,12 +802,13 @@ def cmd_graph(args: Any) -> Outcome:
             exit_code=EXIT_USAGE,
         )
     except OpenAlexRelationError as exc:
-        # A 404 and "no citations" are different answers; both are exit 2 so a
-        # script treats them as "nothing here", but the message says which.
+        error_kind = getattr(exc, "kind", "") or (
+            "not_found" if "not found" in str(exc).lower() else "unknown"
+        )
         return Outcome(
             payload={"identifier": identifier, "direction": direction, "error": str(exc)},
             kind="graph",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("graph", error_kind=error_kind),
         )
 
     payload = {
@@ -830,7 +841,7 @@ def cmd_graph(args: Any) -> Outcome:
     return Outcome(
         payload=payload,
         kind="graph",
-        exit_code=EXIT_OK if result["total"] else EXIT_NOT_FOUND,
+        exit_code=exit_code_for("graph", found=bool(result["total"])),
     )
 
 
@@ -957,7 +968,7 @@ def cmd_config(args: Any) -> Outcome:
             return Outcome(
                 payload={"key": key, "removed": removed},
                 kind="config-unset",
-                exit_code=EXIT_OK if removed else EXIT_NOT_FOUND,
+                exit_code=exit_code_for("config-unset", found=removed),
             )
         if key.endswith("_quota"):
             source_name = key[: -len("_quota")]
@@ -968,7 +979,7 @@ def cmd_config(args: Any) -> Outcome:
                 return Outcome(
                     payload={"key": key, "removed": removed},
                     kind="config-unset",
-                    exit_code=EXIT_OK if removed else EXIT_NOT_FOUND,
+                    exit_code=exit_code_for("config-unset", found=removed),
                 )
         removed = unset_value(args.key)
         if removed:
@@ -976,7 +987,7 @@ def cmd_config(args: Any) -> Outcome:
         return Outcome(
             payload={"key": key, "removed": removed},
             kind="config-unset",
-            exit_code=EXIT_OK if removed else EXIT_NOT_FOUND,
+            exit_code=exit_code_for("config-unset", found=removed),
         )
 
     if args.action == "get":

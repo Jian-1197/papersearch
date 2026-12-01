@@ -346,6 +346,23 @@ class TestSourceErrorClassificationAndQuotaCache:
         assert app.main(["config", "unset", "quota"]) == EXIT_NOT_FOUND
         capsys.readouterr()
 
+    def test_openalex_relation_error_sets_structured_kind(self):
+        from paperx.sources.openalex import OpenAlexSearcher
+        from paperx.sources.openalex_relations import OpenAlexRelationError, related_works
+
+        oa_404 = OpenAlexSearcher(registry=_zero_registry(), session=FakeSession([FakeResponse(404)]))
+        with pytest.raises(OpenAlexRelationError) as exc_404:
+            related_works(oa_404, "10.1234/missing", "cites")
+        assert exc_404.value.kind == "not_found"
+
+        oa_429 = OpenAlexSearcher(
+            registry=_zero_registry(),
+            session=FakeSession([FakeResponse(429, {"X-RateLimit-Reset": "3600"})]),
+        )
+        with pytest.raises(OpenAlexRelationError) as exc_429:
+            related_works(oa_429, "10.1234/quota", "cites")
+        assert exc_429.value.kind == "quota"
+
 
 def _zero_registry() -> RateLimiterRegistry:
     from paperx.core.config import Settings

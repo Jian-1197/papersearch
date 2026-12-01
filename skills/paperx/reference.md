@@ -84,7 +84,8 @@ options:
 ```
 usage: paperx search-batch [-h] [--json] -o OUTPUT [-s SOURCES] [-n LIMIT]
                            [--sort {relevance,citations,date}]
-                           [--min-citations N] [--timeout TIMEOUT] [--fresh]
+                           [--min-citations N] [--timeout TIMEOUT]
+                           [--fail-on-source-error] [--fresh]
                            input
 
 positional arguments:
@@ -103,11 +104,15 @@ options:
                         default post-dedupe sort order (default: relevance)
   --min-citations N     default minimum post-dedupe citations
   --timeout TIMEOUT     per-source timeout
+  --fail-on-source-error
+                        exit 3 if any query has a source error (useful in
+                        scripts)
   --fresh               ignore successful cached queries
 ```
 
 - `search-batch` 条目允许字段：`id`、`query`、`sources`、`limit`、`year`（支持 `2024`、`2020-2025`、`2022-`、`-2024`）、`timeout`、`sort`、`min_citations`、`filter`（仅单源 `openalex`/`crossref`/`acm`；不支持 `merge_fuzzy`）。
-- 条目状态区分 `ok`、`partial`（有论文返回但部分源失败）与 `error`（零结果且源失败/异常）；`stats.failed` 仅统计 `error`，`stats.partial` 单独计数（`source_errors` 非空仍使命令退出码为 `3`）。断点续跑同时复用 `ok` 与 `partial` 缓存，仅重试 `error`。
+- 条目状态区分 `ok`、`partial`（有论文返回但部分源失败）与 `error`（零结果且源失败/异常），每条条目同步写入结构化 `source_status`、`completed_at` 与 `retry_after`；`stats.failed` 仅统计 `error`，`stats.partial` 单独计数（摘要行在 `stats.source_errors > 0` 时一并输出 `source error(s)`）。断点续跑永久复用 `ok`，仅在全部失败源均有 `retry_after` 且仍在冷却窗口内时复用 `partial`（窗口到期或无 `retry_after` 的超时/异常条目自动重取）。
+- `search-batch` 退出码策略与 `search` 一致：存在 `failed` 条目时必退 `3`；无 `failed` 条目但有 `partial` 源错时默认退 `0`，加 `--fail-on-source-error` 时退 `3`。
 - `cache_key` 规范化：`2024` / `"2024"` / `"2024-2024"` 统一归一化为整数 `2024`，区间字符串去除首尾空格；未传 `sort`/`min_citations`/`filter` 或保持默认 `sort="relevance"` 时保持与旧版 checkpoint 兼容。
 
 ## paperx sources --help
@@ -354,8 +359,8 @@ options:
 
 - `papers`：去重后的记录数组（无 --fields 时含全部字段）
 - `per_source`：每源原始条数（失败源为 0）
-- `errors`：源名 → 错误消息；默认**单源失败不置非零退出码**（加
-  `--fail-on-source-error` 时才退 3）
+- `errors`：源名 → 错误消息；有结果时默认**单源失败不置非零退出码**（加
+  `--fail-on-source-error` 时退 3），零结果且源失败则退 3
 - `source_status`：源名 → 结构化失败状态 `{kind, message, retry_after?, skipped?}`，`kind` 取值 `quota` / `timeout` / `network` / `http_4xx` / `http_5xx` / `unknown`
 - 不带 `--fields` 的 `papers[i]` 字段：title, source, paper_id, authors(list),
   abstract, doi, published_date, updated_date, pdf_url, url, venue, categories(list),
@@ -429,19 +434,18 @@ latex——这时 `format` 会如实报 `pdf`。
 ## 退出码
 
 ```
-0   成功（包括"搜到了但没结果"）
-1   用法错误（参数错、未知源、未实现、批量输入文件不合法）
-2   未找到（论文/章节不存在、未识别标识符、config get 未设键、watch 无此主题）
-3   部分来源失败（--fail-on-source-error 下有源失败；search-batch 有失败条目）
+0   成功（包括"正常完成但零结果"，以及有结果时的部分源失败）
+1   用法错误（参数错、空查询、未知源、未实现、批量输入文件不合法）
+2   未找到（论文/章节不存在、未识别标识符、格式不可用、graph 404 或零关系）
+3   部分源失败或查询未完成（有结果时传 --fail-on-source-error、零结果且源失败、search-batch 有 failed 条目、或 graph 遇配额/上游故障）
 130 Ctrl-C 中断
 ```
 
 退出码 3 的判定细节：
 
-- `search`：仅在传了 `--fail-on-source-error` **且** `errors` 非空时为 3。
-  不传该 flag 时，源失败只进 warnings，退出码仍是 0。
-- `search-batch`：任一查询 `status=="error"`、`"partial"` 或有 `source_errors` 即为 3；
-  全部 `ok`（含"零结果"）为 0。
+- `search`：有源失败且 `count == 0` 时必退 `3`；`count > 0` 时默认退 `0`，仅在传了 `--fail-on-source-error` 时退 `3`。无源失败且 `count == 0` 退 `0`。
+- `search-batch`：任一查询 `status=="error"`（`failed > 0`）必退 `3`；无 `error` 但存在 `source_errors` 时默认退 `0`，传 `--fail-on-source-error` 时退 `3`。全部 `ok`（含零结果）退 `0`。
+- `graph`：HTTP 404 与目标论文无引文关系退 `2`；配额耗尽（含首次 429 与缓存跳过）、超时、网络或 5xx 上游不可用退 `3`。
 - `argparse` 默认用法错误退 2，CLI 已重映射为 1（2 专用于"未找到"或未识别标识符）。
 - Windows PowerShell 下若命令向 `stderr` 输出了 warning，外层 `pwsh` 进程退出码可能变成 1；脚本中应读取 `$LASTEXITCODE`（或重定向 `stderr`）以获取真实的 `paperx` 退出码。
 

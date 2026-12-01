@@ -15,7 +15,8 @@ import pytest
 from paperx.cli import app
 from paperx.cli import commands
 from paperx.cli import search_batch
-from paperx.cli.output import EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
+from paperx.cli.output import EXIT_NOT_FOUND, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
+from paperx.core.model import Paper
 from paperx.sources import SearchResult
 
 
@@ -23,7 +24,16 @@ def _clean(query, sources=None, **kwargs):
     return SearchResult(papers=[], per_source={}, errors={}, query=query)
 
 
-def _partial(query, sources=None, **kwargs):
+def _partial_with_papers(query, sources=None, **kwargs):
+    return SearchResult(
+        papers=[Paper(title="Hit", source="arxiv")],
+        per_source={"arxiv": 1, "core": 0},
+        errors={"core": "HTTP 429"},
+        query=query,
+    )
+
+
+def _empty_with_source_error(query, sources=None, **kwargs):
     return SearchResult(
         papers=[], per_source={"arxiv": 0}, errors={"core": "HTTP 429"}, query=query
     )
@@ -37,12 +47,17 @@ def batch_paths(tmp_path: Path):
 
 
 class TestSearchExitCodes:
-    def test_partial_failure_without_flag_exits_zero(self, monkeypatch):
-        monkeypatch.setattr(commands, "search_all_sync", _partial)
+    def test_partial_failure_with_papers_without_flag_exits_zero(self, monkeypatch):
+        monkeypatch.setattr(commands, "search_all_sync", _partial_with_papers)
         assert app.main(["search", "q", "--json"]) == EXIT_OK
 
-    def test_partial_failure_with_flag_exits_partial(self, monkeypatch):
-        monkeypatch.setattr(commands, "search_all_sync", _partial)
+    def test_partial_failure_with_papers_and_flag_exits_partial(self, monkeypatch):
+        monkeypatch.setattr(commands, "search_all_sync", _partial_with_papers)
+        assert app.main(["search", "q", "--fail-on-source-error", "--json"]) == EXIT_PARTIAL
+
+    def test_zero_papers_with_source_error_exits_partial_even_without_flag(self, monkeypatch):
+        monkeypatch.setattr(commands, "search_all_sync", _empty_with_source_error)
+        assert app.main(["search", "q", "--json"]) == EXIT_PARTIAL
         assert app.main(["search", "q", "--fail-on-source-error", "--json"]) == EXIT_PARTIAL
 
     def test_clean_run_with_flag_exits_zero(self, monkeypatch):
@@ -120,9 +135,9 @@ class TestSearchBatch:
         assert saved["stats"]["error"] == 1
         assert saved["stats"]["ok"] == 1
 
-    def test_partial_with_papers_exits_partial_and_renders_source_details(self, monkeypatch, batch_paths, capsys):
-        from paperx.core.model import Paper
-
+    def test_partial_with_papers_tolerates_by_default_and_exits_partial_with_flag(
+        self, monkeypatch, batch_paths, capsys
+    ):
         query_file, output = batch_paths
 
         def fake(query, sources, **kwargs):
@@ -136,11 +151,44 @@ class TestSearchBatch:
             return SearchResult(papers=[Paper(title="Ok", source="arxiv")], per_source={"arxiv": 1}, errors={}, query=query)
 
         monkeypatch.setattr(search_batch, "search_all_sync", fake)
-        assert app.main(["search-batch", str(query_file), "-o", str(output)]) == EXIT_PARTIAL
+        assert app.main(["search-batch", str(query_file), "-o", str(output)]) == EXIT_OK
         captured = capsys.readouterr()
         assert "2 queries: 1 ok, 1 partial, 0 cached, 0 failed, 1 source error" in captured.out
         assert "q002: openalex: QuotaExhausted: resets in 3600s" in captured.err
         assert "one or more sources failed" not in captured.err
+
+        assert (
+            app.main(
+                [
+                    "search-batch",
+                    str(query_file),
+                    "-o",
+                    str(output),
+                    "--fresh",
+                    "--fail-on-source-error",
+                ]
+            )
+            == EXIT_PARTIAL
+        )
+        capsys.readouterr()
+
+    def test_search_and_batch_exit_codes_match_for_single_query(
+        self, monkeypatch, tmp_path: Path
+    ):
+        query_file = tmp_path / "single.json"
+        query_file.write_text(json.dumps(["transformer"]), encoding="utf-8")
+
+        for factory in (_clean, _partial_with_papers, _empty_with_source_error):
+            monkeypatch.setattr(commands, "search_all_sync", factory)
+            monkeypatch.setattr(search_batch, "search_all_sync", factory)
+            for strict in (False, True):
+                out_path = tmp_path / f"out_{factory.__name__}_{strict}.json"
+                search_argv = ["search", "transformer", "--json"]
+                batch_argv = ["search-batch", str(query_file), "-o", str(out_path), "--json"]
+                if strict:
+                    search_argv.append("--fail-on-source-error")
+                    batch_argv.append("--fail-on-source-error")
+                assert app.main(search_argv) == app.main(batch_argv)
 
     def test_successful_run_then_resume(self, monkeypatch, batch_paths):
         query_file, output = batch_paths
@@ -177,3 +225,22 @@ class TestSearchBatch:
         monkeypatch.setattr(search_batch, "search_all_sync", _clean)
         # Table rendering must not raise (the renderer is separate from the payload).
         assert app.main(["search-batch", str(query_file), "-o", str(output)]) == EXIT_OK
+
+
+class TestGraphExitCodes:
+    def test_graph_distinguishes_not_found_from_quota_and_upstream_errors(self, monkeypatch):
+        from paperx import sources as sources_pkg
+        from paperx.sources.openalex_relations import OpenAlexRelationError
+
+        def run_with_error(err: OpenAlexRelationError) -> int:
+            class _Stub:
+                def get_references(self, *args, **kwargs):
+                    raise err
+
+            monkeypatch.setattr(sources_pkg, "build", lambda name, **kw: _Stub())
+            return app.main(["graph", "1706.03762", "--references", "--json"])
+
+        assert run_with_error(OpenAlexRelationError("OpenAlex work was not found (HTTP 404)", kind="not_found")) == EXIT_NOT_FOUND
+        assert run_with_error(OpenAlexRelationError("OpenAlex skipped: quota resets in 2h56m", kind="quota")) == EXIT_PARTIAL
+        assert run_with_error(OpenAlexRelationError("OpenAlex quota exhausted; server says it resets in 3600s", kind="quota")) == EXIT_PARTIAL
+        assert run_with_error(OpenAlexRelationError("OpenAlex lookup exceeded its time budget", kind="timeout")) == EXIT_PARTIAL

@@ -38,6 +38,7 @@ paperx search "graph learning" -s crossref --filter "type:journal-article,has-ab
 
 # 批量检索（几十条查询用这个，不要循环调 search）
 paperx search-batch queries.json -o results.json
+paperx search-batch queries.json -o results.json --fail-on-source-error
 paperx search-batch queries.json -o results.json --fresh
 
 # 下载到本地缓存（默认同时尝试 latex + html + pdf）
@@ -103,13 +104,13 @@ paperx store gc -y                                  # 不加 -y 为干跑
 ```
 
 - 允许字段：`id`、`query`、`sources`、`limit`、`year`（单年或区间 `2020-2025` / `2022-` / `-2024`）、`timeout`、`sort`、`min_citations`、`filter`（未知字段会报错；省略 `id` 自动编号；CLI 亦支持 `--sort` / `--min-citations` 设全局默认；不支持 `--merge-fuzzy`）。
-- 每条完成后原子落盘，状态区分 `ok`、`partial`（有结果但部分源失败）与 `error`（零结果且源失败）；重跑时 `ok` 与 `partial` 均复用缓存，`error` 自动重试；加 `--fresh` 强制全量重跑。
+- 每条完成后原子落盘，状态区分 `ok`、`partial`（有结果但部分源失败）与 `error`（零结果且源失败），并记录结构化 `source_status`、`completed_at` 与 `retry_after`；重跑时 `ok` 永久复用缓存，`partial` 仅在全部失败源均有 `retry_after`（如配额冷却）且仍在冷却窗口内时复用，超时等无 `retry_after` 的 `partial` 与 `error` 自动重试；加 `--fresh` 强制全量重跑。
 
 ## 标识符与退出码
 
 - **支持标识符**：arXiv（`1706.03762`、`1706.03762v3`、`hep-th/9901001`、`arxiv.org` URL）、DOI（`10.1038/...`、`doi:...`、`doi.org` URL）、OpenReview（`openreview:<id>`、`openreview.net/forum?id=...`）、PMID（裸数字）、PMCID（`PMC...`）、OpenAlex（`W...`）。
 - **仅 arXiv 支持 `tex` / `html`**；`graph` 仅接受 DOI / arXiv ID / OpenAlex W-ID（不接受标题）。
-- **退出码**：`0` 成功（含零结果）｜`1` 用法/输入错误｜`2` 未找到、未识别标识符或格式不可用｜`3` 部分源失败（`search --fail-on-source-error` 或 `search-batch`）｜`130` 中断。
+- **退出码**：`0` 成功（含正常完成但零结果，以及有结果时的单源部分失败）｜`1` 用法/输入错误（含空查询）｜`2` 未找到、未识别标识符或格式不可用｜`3` 部分源失败或查询未完成（有结果时传 `--fail-on-source-error`、零结果且源失败、`search-batch` 有 `failed` 条目、或 `graph` 遇配额/上游故障）｜`130` 中断。
 - `--json` 写在子命令前后均可；用 `--fields` 直接筛列，无需 `jq`。
 
 ## 注意事项与已知陷阱
@@ -119,7 +120,7 @@ paperx store gc -y                                  # 不加 -y 为干跑
 3. **`graph --filter` 方向与 CLI flag 相反**：`--references`（它引了谁）/ `--cited-by`（谁引了它）以目标论文为主语；`--filter` 直接透传 OpenAlex 原生语法（如 `cites:W123` 表示引用了 W123 的论文）。
 4. **`tex` 只拉取 LaTeX 一种 artifact**：不会顺带缓存 HTML/PDF；需要全量缓存请显式用 `paperx fetch`。
 5. **arXiv 老论文 `/e-print/` 可能实际是 PDF**：若 `tex` 提示 `is a PDF, not a LaTeX source package`，改用 `html` 或 `fetch --pdf --json`（`fetch --json` 的 `format` 字段由字节魔数判定）。
-6. **单源失败默认不返回非零码**：失败源记录在 `errors` / `source_status` / `warnings`，表格区分为 `QUOTA` / `TIMEOUT` / `NET` / `HTTP4XX` / `HTTP5XX` / `ERR` 并在底部汇总；不影响其它源。脚本需严格判定全成功时加 `--fail-on-source-error`。明确返回配额重置窗口（如 OpenAlex）的源会缓存冷却时间到 `~/.paperx/quota.json`，冷却期内直接跳过并发出提示；配置新 key 或执行 `paperx config unset quota`（或 `<source>_quota`）可清除。
+6. **单源失败且仍有结果时默认返回 `0`，零结果且源失败返回 `3`**：失败源记录在 `errors` / `source_status` / `warnings`，表格区分为 `QUOTA` / `TIMEOUT` / `NET` / `HTTP4XX` / `HTTP5XX` / `ERR` 并在底部汇总；不影响其它源。脚本需在部分成功时也视为失败可加 `--fail-on-source-error`（`search` 与 `search-batch` 均支持）。明确返回配额重置窗口（如 OpenAlex）的源会缓存冷却时间到 `~/.paperx/quota.json`，冷却期内直接跳过并发出提示；配置新 key 或执行 `paperx config unset quota`（或 `<source>_quota`）可清除。
 7. **`store gc` 默认干跑**：必须加 `-y` 才实际删除孤儿对象。
 8. **`html --table` 序号从 1 开始**：若论文含无编号表，序号可能与标题编号错位，先跑 `--files` 确认。
 9. **PowerShell 下请用 `$LASTEXITCODE` 判退出码**：直接运行 `pwsh -Command "paperx ..."` 时，若 `paperx` 向 `stderr` 输出了 warning，外层 `pwsh` 进程退出码可能变成 `1`，而 `$LASTEXITCODE` 才是 `paperx` 的真实退出码（如部分源失败时的 `3`）；脚本/CI 中应检查 `$LASTEXITCODE` 或先重定向 `stderr`。

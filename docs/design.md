@@ -110,7 +110,7 @@ arXiv 的 LaTeXML 渲染补足了纯 LaTeX 源码难以低成本表达的三类�
 - **区分瞬时限速与额度耗尽**：收到 429 时检查 `X-RateLimit-Reset` 或超长 `Retry-After`；确认为额度耗尽时抛出 `QuotaExhausted` 立即失败并说明恢复时间，同时按凭证作用域将冷却窗口原子写入 `~/.paperx/quota.json`（冷却期内直接跳过并发出 `skipped:` 提示，可用 `paperx config unset quota` 或更新 key 清除）；瞬时限速才执行指数退避重试。
 - **20% 向下抖动（jitter）**：避免多线程同时触发 429 后在同一时刻集体重试造成惊群。
 - **CORE 429 退避与配额提示**：遇 429/5xx 时按退避策略最多重试 3 次（含 20% 抖动并受总预算控制）；失败时结合是否配置 `CORE_API_KEY` 给出配额提示，遇 401/403 则自动剥离失效 key 降级匿名重试一次。
-- **守护线程超时与源状态分级**：`search_all` 使用私有 daemon 线程池执行同步连接器，单源超时不会拖住进程退出；源级失败归入 `errors` 与结构化 `source_status`（`quota` / `timeout` / `network` / `http_4xx` / `http_5xx` / `unknown`），表格显示分级标签与底部汇总，单源失败默认退出码 `0`（传 `--fail-on-source-error` 时退 `3`）。
+- **守护线程超时与源状态分级**：`search_all` 使用私有 daemon 线程池执行同步连接器，单源超时不会拖住进程退出；所有源结果统一收敛为 `SourceHealth`（`core/health.py`），并向下兼容派生 `errors` 与结构化 `source_status`（`quota` / `timeout` / `network` / `http_4xx` / `http_5xx` / `unknown`），表格显示分级标签与底部汇总；由 `cli/policy.py` 统一判定退出码：有结果时单源失败默认退 `0`（传 `--fail-on-source-error` 时退 `3`），零结果且源失败直接退 `3`。
 
 ---
 
@@ -137,5 +137,5 @@ arXiv 的 LaTeXML 渲染补足了纯 LaTeX 源码难以低成本表达的三类�
   - `0`：成功（含“正常完成但零结果”）。
   - `1`：用法或参数错误（主动捕获 `argparse` 默认的 `2` 并重映射为 `1`）。
   - `2`：资源未找到或当前标识符不支持该格式。
-  - `3`：部分数据源失败（`search --fail-on-source-error` 或 `search-batch`）。
+  - `3`：部分数据源失败或查询未能完成（`search` / `search-batch` 在有源失败且零结果时、或传 `--fail-on-source-error` 时；`search-batch` 有 `failed` 条目时；以及 `graph` 遇到 OpenAlex 配额/超时/上游故障时）。
   - `130`：`Ctrl+C` 中断。

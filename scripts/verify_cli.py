@@ -738,7 +738,7 @@ def test_layering() -> None:
     import paperx.cli as package
 
     base = Path(package.__file__).parent
-    for name in ("app", "commands", "output", "watch", "__main__", "__init__"):
+    for name in ("app", "commands", "output", "policy", "watch", "__main__", "__init__"):
         path = base / f"{name}.py"
         if not path.is_file():
             continue

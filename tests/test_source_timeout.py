@@ -11,7 +11,7 @@ import pytest
 import requests
 
 from paperx.cli import app, commands
-from paperx.cli.output import EXIT_OK
+from paperx.cli.output import EXIT_OK, EXIT_PARTIAL
 from paperx.core.config import Settings
 from paperx.core.model import author_surname
 from paperx.core.ratelimit import RateLimiterRegistry
@@ -128,7 +128,7 @@ def test_search_table_renders_classified_tags_while_json_keeps_int_per_source(mo
 
     monkeypatch.setattr(commands, "search_all_sync", fake_search)
 
-    assert app.main(["search", "gnn", "-s", "arxiv,europepmc,openalex"]) == EXIT_OK
+    assert app.main(["search", "gnn", "-s", "arxiv,europepmc,openalex"]) == EXIT_PARTIAL
     captured = capsys.readouterr()
     assert "arxiv:2, europepmc:TIMEOUT, openalex:QUOTA  (2 failed)" in captured.out
     assert (
@@ -137,7 +137,7 @@ def test_search_table_renders_classified_tags_while_json_keeps_int_per_source(mo
     )
     assert "warning: europepmc: timeout" in captured.err
 
-    assert app.main(["--json", "search", "gnn", "-s", "arxiv,europepmc,openalex"]) == EXIT_OK
+    assert app.main(["--json", "search", "gnn", "-s", "arxiv,europepmc,openalex"]) == EXIT_PARTIAL
     json_out = json.loads(capsys.readouterr().out)
     assert json_out["per_source"] == {"arxiv": 2, "europepmc": 0, "openalex": 0}
     assert "europepmc" in json_out["errors"]

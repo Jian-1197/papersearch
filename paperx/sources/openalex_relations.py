@@ -39,11 +39,15 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests
 
-from ..core.http import QuotaExhausted, classify_rate_limit
+from ..core.http import QuotaExhausted, classify_rate_limit, classify_source_error
 
 
 class OpenAlexRelationError(RuntimeError):
     """An upstream failure, distinct from a successful empty relationship set."""
+
+    def __init__(self, message: str, *, kind: str = "unknown") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 def normalize_identifier(identifier: str) -> str:
@@ -107,14 +111,20 @@ class _Budget:
     def remaining(self) -> float:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise OpenAlexRelationError("OpenAlex lookup exceeded its time budget")
+            raise OpenAlexRelationError(
+                "OpenAlex lookup exceeded its time budget",
+                kind="timeout",
+            )
         return remaining
 
     def request_json(self, searcher, url, params=None):
         while True:
             remaining = self.remaining()
             if self.requests_made >= self.max_requests:
-                raise OpenAlexRelationError("OpenAlex lookup exhausted its request budget")
+                raise OpenAlexRelationError(
+                    "OpenAlex lookup exhausted its request budget",
+                    kind="budget",
+                )
             self.requests_made += 1
             try:
                 # 'allow_redirects=False' on purpose: OpenAlex answers a DOI
@@ -128,10 +138,12 @@ class _Budget:
                     allow_redirects=False,
                 )
             except QuotaExhausted as exc:
-                raise OpenAlexRelationError(f"OpenAlex {exc}") from exc
+                raise OpenAlexRelationError(f"OpenAlex {exc}", kind="quota") from exc
             except requests.RequestException as exc:
+                kind = str(classify_source_error(exc).get("kind") or "network")
                 raise OpenAlexRelationError(
-                    "OpenAlex lookup failed: network/timeout error"
+                    "OpenAlex lookup failed: network/timeout error",
+                    kind=kind,
                 ) from exc
             try:
                 self.remaining()
@@ -146,24 +158,36 @@ class _Budget:
                         or parts.fragment
                     ):
                         raise OpenAlexRelationError(
-                            "OpenAlex returned an unsafe or unsupported redirect"
+                            "OpenAlex returned an unsafe or unsupported redirect",
+                            kind="network",
                         )
                     url = target
                     continue
                 if response.status_code == 404:
-                    raise OpenAlexRelationError("OpenAlex work was not found (HTTP 404)")
+                    raise OpenAlexRelationError(
+                        "OpenAlex work was not found (HTTP 404)",
+                        kind="not_found",
+                    )
                 if response.status_code == 429:
                     quota = classify_rate_limit(response)
                     if quota is not None:
                         record = getattr(searcher, "_record_quota", None)
                         if callable(record):
                             record(quota)
-                        raise OpenAlexRelationError(f"OpenAlex {quota}")
+                        raise OpenAlexRelationError(f"OpenAlex {quota}", kind="quota")
                 if response.status_code != 200:
                     # Never echo response bodies or URLs: they can carry a key.
+                    http_kind = (
+                        "http_4xx"
+                        if 400 <= response.status_code < 500
+                        else "http_5xx"
+                        if 500 <= response.status_code < 600
+                        else "unknown"
+                    )
                     raise OpenAlexRelationError(
                         f"OpenAlex lookup failed (HTTP {response.status_code}); "
-                        "check API access, key, or rate/request budget"
+                        "check API access, key, or rate/request budget",
+                        kind=http_kind,
                     )
                 try:
                     data = response.json()

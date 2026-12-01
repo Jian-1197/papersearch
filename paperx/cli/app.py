@@ -196,6 +196,11 @@ def _add_search_batch(subparsers, parent) -> None:
         "--timeout", type=_positive_float, default=35.0, help="per-source timeout"
     )
     parser.add_argument(
+        "--fail-on-source-error",
+        action="store_true",
+        help="exit 3 if any query has a source error (useful in scripts)",
+    )
+    parser.add_argument(
         "--fresh", action="store_true", help="ignore successful cached queries"
     )
     parser.set_defaults(handler=commands.cmd_search_batch)
