@@ -96,7 +96,19 @@ def test_parser() -> None:
     args = parser.parse_args(["search", "q", "-s", "arxiv,crossref", "-n", "5", "--year", "2024"])
     eq("search sources parsed", args.sources, "arxiv,crossref")
     eq("search limit parsed", args.limit, 5)
-    eq("search year parsed", args.year, 2024)
+    eq("search year parsed", args.year, "2024")
+
+    args = parser.parse_args([
+        "search", "q", "-s", "openalex", "--year", "2020-2025",
+        "--sort", "citations", "--min-citations", "50", "--filter", "is_oa:true",
+    ])
+    eq("search year range parsed", args.year, "2020-2025")
+    eq("search sort parsed", args.sort, "citations")
+    eq("search min-citations parsed", args.min_citations, 50)
+    eq("search filter parsed", args.filter, "is_oa:true")
+
+    args = parser.parse_args(["search", "q", "--year", "-2024"])
+    eq("search open-low year parsed", args.year, "-2024")
 
     args = parser.parse_args(["tex", "x", "--files", "--entry", "ms.tex", "--render", "2"])
     eq("tex --files parsed", args.files, True)
@@ -138,6 +150,25 @@ def test_exit_codes() -> None:
 
         code, _out, err = run(["search", "q", "-s", "bogus"], home)
         check("unknown source lists the valid ones", "arxiv" in err, err)
+
+        code, _out, err = run(["search", "q", "--year", "2025-2020"], home)
+        eq("reversed year range exits 1", code, EXIT_USAGE)
+        check("reversed year range reports reason", "year" in err.lower(), err)
+
+        code, _out, err = run(["search", "q", "--min-citations", "-1"], home)
+        eq("negative min-citations exits 1", code, EXIT_USAGE)
+        check("negative min-citations reports reason", "min-citations" in err.lower(), err)
+
+        code, _out, err = run(["search", "q", "--filter", "is_oa:true"], home)
+        eq("filter with multi-source exits 1", code, EXIT_USAGE)
+        check("filter multi-source names supported", "openalex" in err and "crossref" in err and "acm" in err, err)
+
+        code, _out, err = run(["search", "q", "-s", "arxiv", "--filter", "is_oa:true"], home)
+        eq("filter on unsupported source exits 1", code, EXIT_USAGE)
+        check("filter unsupported source names supported", "openalex" in err, err)
+
+        code, _out, err = run(["search", "q", "-s", "openalex,crossref", "--filter", "is_oa:true"], home)
+        eq("filter on two supported sources exits 1", code, EXIT_USAGE)
 
         code, _out, _err = run(["tex", "x", "--render", "notanumber"], home)
         eq("tex bad --render exits 1", code, EXIT_USAGE)

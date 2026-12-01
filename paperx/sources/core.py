@@ -27,7 +27,7 @@ import requests
 from ..core.ids import extract_doi
 from ..core.model import Paper
 from ..core.ratelimit import backoff_delay
-from .base import BaseSource, get_env
+from .base import BaseSource, get_env, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +74,23 @@ class CORESearcher(BaseSource):
             requests.RequestException: when every attempt failed.
         """
         wanted = max(1, min(int(limit), self.MAX_LIMIT))
-        params: dict[str, Any] = {"q": query, "limit": wanted, "offset": 0}
-        for key in ("year", "language", "repository"):
+        base_query = (query or "").strip()
+        year_range = parse_year_range(kwargs.get("year"))
+        effective_query = base_query
+        if year_range is not None:
+            if year_range.is_single:
+                clause = f"yearPublished:{year_range.start:04d}"
+            else:
+                parts: list[str] = []
+                if year_range.start is not None:
+                    parts.append(f"yearPublished>={year_range.start:04d}")
+                if year_range.end is not None:
+                    parts.append(f"yearPublished<={year_range.end:04d}")
+                clause = " AND ".join(parts)
+            effective_query = f"({base_query}) AND {clause}" if base_query else clause
+
+        params: dict[str, Any] = {"q": effective_query, "limit": wanted, "offset": 0}
+        for key in ("language", "repository"):
             if kwargs.get(key):
                 params[key] = kwargs[key]
         if "has_fulltext" in kwargs:
@@ -157,7 +172,7 @@ class CORESearcher(BaseSource):
                     if rejected is not None:
                         self.session.headers["Authorization"] = rejected
 
-            response.raise_for_status()
+            self._raise_for_status(response)
             return response.json()
 
         if last_error is not None:
@@ -230,6 +245,10 @@ class CORESearcher(BaseSource):
                 year = published_date[:4]
                 if year.isdigit():
                     pub_date = datetime(int(year), 1, 1)
+        if pub_date is None:
+            year_pub = item.get("yearPublished")
+            if isinstance(year_pub, int) and not isinstance(year_pub, bool) and 1 <= year_pub <= 9999:
+                pub_date = datetime(year_pub, 1, 1)
 
         url = item.get("url", "")
         if not url and doi:

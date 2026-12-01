@@ -17,7 +17,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Iterable, Optional, Union
 
 from .ids import DOI, PaperId, is_arxiv_doi, parse_arxiv, parse_arxiv_doi, parse_doi, parse_id
@@ -593,3 +593,67 @@ def to_doi(paper: Paper) -> str:
         return paper.doi
     parsed = parse_id(paper.paper_id or paper.url)
     return parsed.value if parsed.kind == DOI else ""
+
+
+SORT_CHOICES: tuple[str, ...] = ("relevance", "citations", "date")
+
+_DATE_PREFIX_RE = re.compile(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?")
+
+
+def _date_sort_key(value: DateValue) -> tuple[int, int, int, int, int, int, int]:
+    """Normalize dates/datetimes/strings into a comparable UTC tuple.
+
+    Missing or unparseable dates sort after dated records when descending.
+    """
+    if not value:
+        return (0, 0, 0, 0, 0, 0, 0)
+    if isinstance(value, datetime):
+        dt = value.astimezone(timezone.utc) if value.tzinfo is not None else value
+        return (1, dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+    if isinstance(value, date):
+        return (1, value.year, value.month, value.day, 0, 0, 0)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return (0, 0, 0, 0, 0, 0, 0)
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            match = _DATE_PREFIX_RE.match(text)
+            if match:
+                year = int(match.group(1))
+                month = int(match.group(2)) if match.group(2) else 1
+                day = int(match.group(3)) if match.group(3) else 1
+                return (1, year, month, day, 0, 0, 0)
+            return (0, 0, 0, 0, 0, 0, 0)
+        dt = parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else parsed
+        return (1, dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+    return (0, 0, 0, 0, 0, 0, 0)
+
+
+def postprocess_papers(
+    papers: Iterable[Paper],
+    *,
+    sort: str = "relevance",
+    min_citations: Optional[int] = None,
+) -> list[Paper]:
+    """Filter and sort already-deduplicated papers without altering record identity."""
+    if sort not in SORT_CHOICES:
+        raise ValueError(
+            f"unknown sort {sort!r}; expected one of: {', '.join(SORT_CHOICES)}"
+        )
+    if min_citations is not None and (
+        isinstance(min_citations, bool)
+        or not isinstance(min_citations, int)
+        or min_citations < 0
+    ):
+        raise ValueError("min_citations must be a non-negative integer")
+
+    result = list(papers)
+    if min_citations is not None:
+        result = [paper for paper in result if paper.citations >= min_citations]
+    if sort == "citations":
+        result.sort(key=lambda paper: paper.citations, reverse=True)
+    elif sort == "date":
+        result.sort(key=lambda paper: _date_sort_key(paper.published_date), reverse=True)
+    return result

@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from ..core.model import Paper
-from .base import BaseSource, get_env
+from .base import BaseSource, get_env, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -95,16 +95,15 @@ class ZenodoSearcher(BaseSource):
         for key in ("subtype", "access_right"):
             if kwargs.get(key):
                 params[key] = kwargs[key]
-        year = kwargs.get("year")
-        if year:
-            params["q"] = (
-                f"({built_query}) AND publication_date:[{year}-01-01 TO {year}-12-31]"
-                if built_query
-                else f"publication_date:[{year}-01-01 TO {year}-12-31]"
-            )
+        year_range = parse_year_range(kwargs.get("year"))
+        if year_range is not None:
+            lo = f"{year_range.start:04d}-01-01" if year_range.start is not None else "*"
+            hi = f"{year_range.end:04d}-12-31" if year_range.end is not None else "*"
+            clause = f"publication_date:[{lo} TO {hi}]"
+            params["q"] = f"({built_query}) AND {clause}" if built_query else clause
 
         response = self._get_retrying("/records", params=params, timeout=20)
-        response.raise_for_status()
+        self._raise_for_status(response)
         data = response.json()
 
         papers: list[Paper] = []

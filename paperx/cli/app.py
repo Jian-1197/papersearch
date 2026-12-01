@@ -91,7 +91,28 @@ def _add_search(subparsers, parent) -> None:
         action="store_true",
         help="exit 3 if any requested source failed (useful in scripts)",
     )
-    parser.add_argument("--year", type=int, help="restrict to a publication year")
+    parser.add_argument(
+        "--year",
+        help="restrict by publication year or range (YYYY, YYYY-YYYY, YYYY-, -YYYY)",
+    )
+    parser.add_argument(
+        "--sort",
+        choices=("relevance", "citations", "date"),
+        default="relevance",
+        help="post-dedupe sort order (default: relevance; arxiv/openreview/zenodo lack native citations)",
+    )
+    parser.add_argument(
+        "--min-citations",
+        type=int,
+        default=None,
+        metavar="N",
+        help="keep papers with at least N post-dedupe citations (enriched across sources)",
+    )
+    parser.add_argument(
+        "--filter",
+        default=None,
+        help="native upstream filter for a single source only (openalex, crossref, acm)",
+    )
     parser.add_argument(
         "--timeout", type=float, default=60.0, help="per-source timeout in seconds"
     )
@@ -118,6 +139,19 @@ def _add_search_batch(subparsers, parent) -> None:
     )
     parser.add_argument(
         "-n", "--limit", type=int, default=10, help="default results per source"
+    )
+    parser.add_argument(
+        "--sort",
+        choices=("relevance", "citations", "date"),
+        default="relevance",
+        help="default post-dedupe sort order (default: relevance)",
+    )
+    parser.add_argument(
+        "--min-citations",
+        type=int,
+        default=None,
+        metavar="N",
+        help="default minimum post-dedupe citations",
     )
     parser.add_argument(
         "--timeout", type=float, default=60.0, help="per-source timeout"
@@ -398,8 +432,8 @@ def render(outcome: Any, output: Output) -> None:
     """
     if output.fmt == "json":
         payload = outcome.payload
-        if isinstance(payload, dict) and "_fields" in payload:
-            # Private hint for the table renderer; never part of the JSON API.
+        if isinstance(payload, dict) and any(k.startswith("_") for k in payload):
+            # Private hints for the table renderer; never part of the JSON API.
             payload = {k: v for k, v in payload.items() if not k.startswith("_")}
         output.json(payload)
         return
@@ -429,19 +463,30 @@ def _render_search(payload: dict, output: Output) -> None:
         output.table(rows, headers=[name.upper() for name in fields])
         return
 
+    show_citations = bool(payload.get("_show_citations"))
     rows = []
     for index, paper in enumerate(papers, start=1):
         year = str(paper.get("published_date") or "")[:4]
-        rows.append(
+        row = [
+            str(index),
+            paper.get("source", "")[:10],
+            year,
+        ]
+        if show_citations:
+            row.append(str(paper.get("citations") or 0))
+        row.extend(
             [
-                str(index),
-                paper.get("source", "")[:10],
-                year,
                 _short_authors(paper.get("authors") or []),
                 paper.get("title", ""),
             ]
         )
-    output.table(rows, headers=["#", "source", "year", "authors", "title"])
+        rows.append(row)
+    headers = (
+        ["#", "source", "year", "cited", "authors", "title"]
+        if show_citations
+        else ["#", "source", "year", "authors", "title"]
+    )
+    output.table(rows, headers=headers)
 
 
 def _render_search_batch(payload: dict, output: Output) -> None:

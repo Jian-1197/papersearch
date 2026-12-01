@@ -38,7 +38,8 @@ Run 'paperx <command> --help' for command-specific options.
 ```
 usage: paperx search [-h] [--json] [-s SOURCES] [-n LIMIT]
                      [--fail-on-source-error] [--year YEAR]
-                     [--timeout TIMEOUT] [--fields LIST]
+                     [--sort {relevance,citations,date}] [--min-citations N]
+                     [--filter FILTER] [--timeout TIMEOUT] [--fields LIST]
                      query
 
 positional arguments:
@@ -54,17 +55,32 @@ options:
   --fail-on-source-error
                         exit 3 if any requested source failed (useful in
                         scripts)
-  --year YEAR           restrict to a publication year
+  --year YEAR           restrict by publication year or range (YYYY, YYYY-
+                        YYYY, YYYY-, -YYYY)
+  --sort {relevance,citations,date}
+                        post-dedupe sort order (default: relevance;
+                        arxiv/openreview/zenodo lack native citations)
+  --min-citations N     keep papers with at least N post-dedupe citations
+                        (enriched across sources)
+  --filter FILTER       native upstream filter for a single source only
+                        (openalex, crossref, acm)
   --timeout TIMEOUT     per-source timeout in seconds
   --fields LIST         comma-separated paper fields to keep (e.g.
                         title,doi,year)
 ```
 
+### `search` 增强参数说明
+
+- **`--year`**：同时支持单年（`2024`）与年份区间（`2020-2025`、`2022-`、`-2024`；区间非法或 `start > end` 退出码 `1`）。自动翻译到全部 8 个源（arXiv `submittedDate`、OpenAlex `publication_year`、Crossref/ACM `from-pub-date`/`until-pub-date`、Europe PMC `PUB_YEAR`、CORE `yearPublished`、Zenodo `publication_date`、OpenReview 客户端年份过滤）。
+- **`--sort` 与 `--min-citations`**：严格在跨源去重合并（`dedupe`）**之后**执行，不改变 first-wins 主身份（`source`/`paper_id`/`pdf_url` 仍由源优先级决定）。`arxiv` / `openreview` / `zenodo` 自身不提供引用数，因此过滤与排序读取的是去重富化后的 `citations`。指定 `--sort citations` 或 `--min-citations` 时，文本表格会自动追加 `cited` 列（`--json` 不受影响）。
+- **`--filter`**：仅支持单源 `openalex`、`crossref`、`acm`（`acm` 自动与内置 `prefix:10.1145` 及 `--year` 拼接）。多源或其它单源一律报错并退出 `1`；若上游因字段/语法错返回 HTTP 400，会在 `errors`/`warnings` 中给出上游报错摘要。
+
 ## paperx search-batch --help
 
 ```
 usage: paperx search-batch [-h] [--json] -o OUTPUT [-s SOURCES] [-n LIMIT]
-                           [--timeout TIMEOUT] [--fresh]
+                           [--sort {relevance,citations,date}]
+                           [--min-citations N] [--timeout TIMEOUT] [--fresh]
                            input
 
 positional arguments:
@@ -79,9 +95,15 @@ options:
                         default comma-separated sources
   -n LIMIT, --limit LIMIT
                         default results per source
+  --sort {relevance,citations,date}
+                        default post-dedupe sort order (default: relevance)
+  --min-citations N     default minimum post-dedupe citations
   --timeout TIMEOUT     per-source timeout
   --fresh               ignore successful cached queries
 ```
+
+- `search-batch` 条目允许字段：`id`、`query`、`sources`、`limit`、`year`（支持 `2024`、`2020-2025`、`2022-`、`-2024`）、`timeout`、`sort`、`min_citations`、`filter`（仅单源 `openalex`/`crossref`/`acm`）。
+- `cache_key` 规范化：`2024` / `"2024"` / `"2024-2024"` 统一归一化为整数 `2024`，区间字符串去除首尾空格；未传 `sort`/`min_citations`/`filter` 或保持默认 `sort="relevance"` 时保持与旧版 checkpoint 兼容。
 
 ## paperx sources --help
 
@@ -262,6 +284,40 @@ options:
 `citations` `pdf_url` `url` `abstract` `categories` `keywords`
 
 `year` 是从 `published_date` 派生的（不用自己切字符串）。
+
+## --filter 扩展速查表（单源透传）
+
+仅限 `-s openalex`、`-s crossref` 或 `-s acm`（多源或其它单源报错退 `1`）。多条件用英文逗号 `,` 表示 **AND**；同字段多值 **OR** 在 **OpenAlex** 用竖线 `|`（如 `type:article|review`），而在 **Crossref / ACM** 需用逗号重复同一字段名（如 `type:journal-article,type:proceedings-article`，Crossref 不接受 `|`）。
+
+> **防混写提示**：**OpenAlex 字段名用下划线 `_`**（如 `is_oa`、`cited_by_count`、`from_publication_date`），**Crossref / ACM 字段名用连字符 `-`**（如 `has-abstract`、`has-full-text`、`from-pub-date`）。
+
+### OpenAlex（`-s openalex`）
+
+| 过滤表达式 | 含义与常见取值 |
+|---|---|
+| `is_oa:true` | 仅开放获取（Open Access）文献 |
+| `type:article\|preprint\|review` | 文献类型（`article`、`preprint`、`review`、`book-chapter` 等） |
+| `cited_by_count:>100` | 被引次数门槛（支持 `>N`、`<N`、`N-M`） |
+| `primary_location.source.issn:<ISSN>` | 按期刊/会议 ISSN 精确限定 |
+| `has_fulltext:true` | 索引有全文文本 |
+| `language:en` | 语种过滤（ISO 639-1，如 `en`、`zh`） |
+| `authorships.institutions.country_code:US\|CN` | 作者所属机构国家/地区代码 |
+| `from_publication_date:2024-01-01` | 起始发表日期（`YYYY-MM-DD`），可配 `to_publication_date:...` |
+
+### Crossref / ACM（`-s crossref` / `-s acm`）
+
+> `-s acm` 会自动前置 `prefix:10.1145`，传入的 `--filter` 与 `--year` 会按逗号安全拼接。
+
+| 过滤表达式 | 含义与常见取值 |
+|---|---|
+| `type:journal-article` | Crossref 文献类型（`journal-article`、`proceedings-article`、`posted-content` 等；多值用逗号重复键如 `type:journal-article,type:proceedings-article`） |
+| `issn:<ISSN>` | 按期刊 ISSN 限定 |
+| `prefix:10.1109` | 按 DOI 前缀限定出版商（如 `10.1109` IEEE、`10.1038` Nature） |
+| `has-abstract:true` | 仅返回含摘要记录 |
+| `has-full-text:true` | 仅返回含全文链接记录 |
+| `has-orcid:true` | 至少一位作者附带 ORCID |
+| `funder:<Funder-ID>` | 按资助机构（Crossref Funder Registry ID / DOI）过滤 |
+| `from-pub-date:2024-01-01` | 起始发表日期，可配 `until-pub-date:2024-12-31` |
 
 ## --json 输出结构样例
 

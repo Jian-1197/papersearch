@@ -20,14 +20,16 @@ Three smaller things are unified here too:
 
 from __future__ import annotations
 
+import re
 import time
-from typing import Any, Callable, Optional, Protocol, runtime_checkable
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Protocol, Sequence, runtime_checkable
 
 import requests
 
 from .. import __version__
 from ..core.env import get_env
-from ..core.http import classify_rate_limit, retry_after
+from ..core.http import classify_rate_limit, extract_error_detail, retry_after
 from ..core.model import Paper
 from ..core.ratelimit import (
     RateLimiter,
@@ -225,5 +227,134 @@ class BaseSource:
         """Parse a Retry-After header, if the server sent a sane one."""
         return retry_after(response)
 
+    def _raise_for_status(self, response: requests.Response) -> None:
+        """Raise HTTPError, surfacing readable upstream details on HTTP 400."""
+        if response.status_code < 400:
+            return
+        if response.status_code == 400:
+            detail = extract_error_detail(response)
+            if detail:
+                raise requests.HTTPError(
+                    f"{self.name} rejected request (HTTP 400): {detail}",
+                    response=response,
+                )
+        response.raise_for_status()
+
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"<{type(self).__name__} name={self.name!r}>"
+
+
+FILTER_SUPPORTED_SOURCES: tuple[str, ...] = ("openalex", "crossref", "acm")
+
+_YEAR_SINGLE_RE = re.compile(r"^(\d{4})$")
+_YEAR_CLOSED_RE = re.compile(r"^(\d{4})-(\d{4})$")
+_YEAR_OPEN_HIGH_RE = re.compile(r"^(\d{4})-$")
+_YEAR_OPEN_LOW_RE = re.compile(r"^-(\d{4})$")
+
+
+@dataclass(frozen=True, slots=True)
+class YearRange:
+    """Inclusive publication year or open/closed year interval."""
+
+    start: Optional[int] = None
+    end: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.start is None and self.end is None:
+            raise ValueError("year range must specify at least one bound")
+        for bound_name, val in (("start", self.start), ("end", self.end)):
+            if val is not None and (
+                isinstance(val, bool)
+                or not isinstance(val, int)
+                or not 1000 <= val <= 9999
+            ):
+                raise ValueError(f"year {bound_name} must be an integer between 1000 and 9999")
+        if self.start is not None and self.end is not None and self.start > self.end:
+            raise ValueError(
+                f"invalid year range {self.start}-{self.end}: start year must not exceed end year"
+            )
+
+    @property
+    def is_single(self) -> bool:
+        return self.start is not None and self.start == self.end
+
+    @property
+    def canonical(self) -> int | str:
+        """Canonical representation: int for single year, normalized string for ranges."""
+        if self.is_single:
+            assert self.start is not None
+            return int(self.start)
+        if self.start is not None and self.end is not None:
+            return f"{self.start}-{self.end}"
+        if self.start is not None:
+            return f"{self.start}-"
+        return f"-{self.end}"
+
+    def __str__(self) -> str:
+        return str(self.canonical)
+
+    def contains(self, year: Optional[int]) -> bool:
+        if year is None or isinstance(year, bool) or not isinstance(year, int):
+            return False
+        if self.start is not None and year < self.start:
+            return False
+        if self.end is not None and year > self.end:
+            return False
+        return True
+
+
+def parse_year_range(value: Any) -> Optional[YearRange]:
+    """Parse a single year or interval ('2024', '2020-2025', '2022-', '-2024')."""
+    if value is None:
+        return None
+    if isinstance(value, YearRange):
+        return value
+    if isinstance(value, bool):
+        raise ValueError(
+            "invalid year; expected YYYY, YYYY-YYYY, YYYY-, or -YYYY (1000-9999)"
+        )
+    if isinstance(value, int):
+        return YearRange(value, value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(
+                "invalid year ''; expected YYYY, YYYY-YYYY, YYYY-, or -YYYY (1000-9999)"
+            )
+        if match := _YEAR_SINGLE_RE.fullmatch(text):
+            year = int(match.group(1))
+            return YearRange(year, year)
+        if match := _YEAR_CLOSED_RE.fullmatch(text):
+            return YearRange(int(match.group(1)), int(match.group(2)))
+        if match := _YEAR_OPEN_HIGH_RE.fullmatch(text):
+            return YearRange(int(match.group(1)), None)
+        if match := _YEAR_OPEN_LOW_RE.fullmatch(text):
+            return YearRange(None, int(match.group(1)))
+        raise ValueError(
+            f"invalid year {value!r}; expected YYYY, YYYY-YYYY, YYYY-, or -YYYY (1000-9999)"
+        )
+    raise ValueError(
+        f"invalid year {value!r}; expected YYYY, YYYY-YYYY, YYYY-, or -YYYY (1000-9999)"
+    )
+
+
+def validate_source_filter(sources: Sequence[str], filter_expr: Optional[str]) -> str:
+    """Validate that --filter is used with exactly one supported source."""
+    if filter_expr is None:
+        return ""
+    if not isinstance(filter_expr, str):
+        raise ValueError("filter must be a string")
+    cleaned = filter_expr.strip().strip(",").strip()
+    if not cleaned:
+        raise ValueError("filter must not be empty")
+    supported = ", ".join(FILTER_SUPPORTED_SOURCES)
+    if len(sources) != 1:
+        got = ", ".join(sources) if sources else "none"
+        raise ValueError(
+            f"--filter can only be used with a single source (supported: {supported}); got {got}"
+        )
+    if sources[0] not in FILTER_SUPPORTED_SOURCES:
+        raise ValueError(
+            f"--filter is not supported for source {sources[0]!r}; supported sources: {supported}"
+        )
+    return cleaned

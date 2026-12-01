@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 from .. import __version__
 from ..core.model import Paper
-from .base import BaseSource, get_env
+from .base import BaseSource, get_env, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -101,22 +101,20 @@ class CrossRefSearcher(BaseSource):
         }
         filters: list[str] = []
         if kwargs.get("filter"):
-            filters.append(str(kwargs["filter"]).strip())
-        year = kwargs.get("year")
-        if year is not None and not isinstance(year, bool):
-            try:
-                year_int = int(year)
-            except (TypeError, ValueError):
-                year_int = None
-            if year_int and 1 <= year_int <= 9999:
-                filters.append(
-                    f"from-pub-date:{year_int}-01-01,until-pub-date:{year_int}-12-31"
-                )
+            cleaned_filter = str(kwargs["filter"]).strip().strip(",").strip()
+            if cleaned_filter:
+                filters.append(cleaned_filter)
+        year_range = parse_year_range(kwargs.get("year"))
+        if year_range is not None:
+            if year_range.start is not None:
+                filters.append(f"from-pub-date:{year_range.start:04d}-01-01")
+            if year_range.end is not None:
+                filters.append(f"until-pub-date:{year_range.end:04d}-12-31")
         if filters:
             params["filter"] = ",".join(f for f in filters if f)
 
         response = self._get_retrying("/works", params=params)
-        response.raise_for_status()
+        self._raise_for_status(response)
         data = response.json()
 
         papers: list[Paper] = []

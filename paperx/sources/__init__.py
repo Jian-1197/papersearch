@@ -29,11 +29,19 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ..core.config import DEFAULT_SOURCES
-from ..core.model import Paper, dedupe
+from ..core.model import Paper, dedupe, postprocess_papers
 from ..core.ratelimit import RateLimiterRegistry
 from .acm import ACMSearcher
 from .arxiv import ArxivSearcher
-from .base import BaseSource, Source, default_registry
+from .base import (
+    FILTER_SUPPORTED_SOURCES,
+    BaseSource,
+    Source,
+    YearRange,
+    default_registry,
+    parse_year_range,
+    validate_source_filter,
+)
 from .core import CORESearcher
 from .crossref import CrossRefSearcher
 from .europepmc import EuropePMCSearcher
@@ -235,6 +243,8 @@ async def search_all(
     *,
     limit: int = 10,
     timeout: Optional[float] = None,
+    sort: str = "relevance",
+    min_citations: Optional[int] = None,
     registry: Optional[RateLimiterRegistry] = None,
     session: Any = None,
     **kwargs: Any,
@@ -260,6 +270,7 @@ async def search_all(
         KeyError: if a requested source name is unknown -- a typo is a
             programmer error, not a runtime condition to swallow.
     """
+    postprocess_papers([], sort=sort, min_citations=min_citations)
     connectors = _resolve(
         sources,
         registry=registry if registry is not None else default_registry(),
@@ -305,7 +316,11 @@ async def search_all(
         collected.extend(papers)
 
     return SearchResult(
-        papers=dedupe(collected),
+        papers=postprocess_papers(
+            dedupe(collected),
+            sort=sort,
+            min_citations=min_citations,
+        ),
         per_source=per_source,
         errors=errors,
         query=query,
@@ -329,6 +344,7 @@ __all__ = [
     "CORESearcher",
     "CrossRefSearcher",
     "EuropePMCSearcher",
+    "FILTER_SUPPORTED_SOURCES",
     "OpenAlexRelationError",
     "OpenAlexSearcher",
     "OpenReviewError",
@@ -336,12 +352,15 @@ __all__ = [
     "SOURCES",
     "SearchResult",
     "Source",
+    "YearRange",
     "ZenodoSearcher",
     "available",
     "build",
     "default_registry",
     "normalize_identifier",
+    "parse_year_range",
     "related_works",
     "search_all",
     "search_all_sync",
+    "validate_source_filter",
 ]

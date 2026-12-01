@@ -24,7 +24,7 @@ from typing import Any, Optional
 
 from ..core.ids import extract_doi
 from ..core.model import Paper
-from .base import BaseSource
+from .base import BaseSource, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -53,14 +53,24 @@ class EuropePMCSearcher(BaseSource):
             requests.RequestException: on transport failure or non-2xx.
         """
         wanted = max(1, min(int(limit), self.MAX_PAGE_SIZE))
+        base_query = (query or "").strip()
+        year_range = parse_year_range(kwargs.get("year"))
+        effective_query = base_query
+        if year_range is not None:
+            if year_range.is_single:
+                expr = f"PUB_YEAR:{year_range.start:04d}"
+            else:
+                lo = f"{year_range.start:04d}" if year_range.start is not None else "*"
+                hi = f"{year_range.end:04d}" if year_range.end is not None else "*"
+                expr = f"PUB_YEAR:[{lo} TO {hi}]"
+            effective_query = f"({base_query}) AND ({expr})" if base_query else expr
+
         params: dict[str, Any] = {
-            "query": query,
+            "query": effective_query,
             "pageSize": wanted,
             "format": "json",
             "resultType": "core",
         }
-        if kwargs.get("year"):
-            params["year"] = kwargs["year"]
         for flag in ("has_fulltext", "open_access"):
             if flag in kwargs:
                 params[flag] = "y" if kwargs[flag] else "n"
@@ -70,7 +80,7 @@ class EuropePMCSearcher(BaseSource):
             params["sort"] = kwargs["sort"]
 
         response = self._get_retrying("/search", params=params)
-        response.raise_for_status()
+        self._raise_for_status(response)
         data = response.json()
 
         papers: list[Paper] = []

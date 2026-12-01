@@ -40,7 +40,7 @@ import requests
 
 from ..core.ids import extract_doi, parse_arxiv
 from ..core.model import Paper
-from .base import BaseSource
+from .base import BaseSource, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -87,17 +87,14 @@ class ArxivSearcher(BaseSource):
             requests.RequestException: when no usable response was obtained.
         """
         search_query = self._build_search_query(query)
-        year = kwargs.get("year")
-        if year is not None and not isinstance(year, bool):
-            try:
-                year_int = int(year)
-            except (TypeError, ValueError):
-                year_int = None
-            if year_int and 1990 <= year_int <= 9999:
-                search_query = (
-                    f"({search_query}) AND "
-                    f"submittedDate:[{year_int}01010000 TO {year_int}12312359]"
-                )
+        year_range = parse_year_range(kwargs.get("year"))
+        if year_range is not None:
+            if year_range.end is not None and year_range.end < 1990:
+                return []
+            start = max(1990, year_range.start) if year_range.start is not None else 1990
+            end = year_range.end if year_range.end is not None else 9999
+            clause = f"submittedDate:[{start:04d}01010000 TO {end:04d}12312359]"
+            search_query = f"({search_query}) AND {clause}" if search_query else clause
 
         params = {
             "search_query": search_query,

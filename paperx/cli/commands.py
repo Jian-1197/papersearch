@@ -15,7 +15,9 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from ..core.config import DEFAULT_SOURCES
 from ..core.ids import ARXIV, DOI, OPENALEX, UNKNOWN, parse_id
+from ..core.model import SORT_CHOICES, postprocess_papers
 from ..core.store import HTML, LATEX, PDF, Store
 from ..fetch import (
     PREFERRED_ORDER,
@@ -28,7 +30,9 @@ from ..sources import (
     SearchResult,
     available,
     build,
+    parse_year_range,
     search_all_sync,
+    validate_source_filter,
 )
 from .output import (
     EXIT_NOT_FOUND,
@@ -70,9 +74,38 @@ def cmd_search(args: Any) -> Outcome:
             _usage(f"unknown source(s): {', '.join(unknown)}; available: {', '.join(available())}")
         )
 
+    effective_sources = names or list(DEFAULT_SOURCES)
     kwargs: dict[str, Any] = {}
-    if args.year:
-        kwargs["year"] = args.year
+
+    year_raw = getattr(args, "year", None)
+    if year_raw is not None:
+        try:
+            year_range = parse_year_range(year_raw)
+        except ValueError as exc:
+            raise SystemExit(_usage(str(exc)))
+        if year_range is not None:
+            kwargs["year"] = year_range.canonical
+
+    sort = getattr(args, "sort", "relevance")
+    if sort not in SORT_CHOICES:
+        raise SystemExit(
+            _usage(f"unknown sort {sort!r}; expected one of: {', '.join(SORT_CHOICES)}")
+        )
+
+    min_citations = getattr(args, "min_citations", None)
+    if min_citations is not None and (
+        isinstance(min_citations, bool)
+        or not isinstance(min_citations, int)
+        or min_citations < 0
+    ):
+        raise SystemExit(_usage("min-citations must be a non-negative integer"))
+
+    filter_expr = getattr(args, "filter", None)
+    if filter_expr is not None:
+        try:
+            kwargs["filter"] = validate_source_filter(effective_sources, filter_expr)
+        except ValueError as exc:
+            raise SystemExit(_usage(str(exc)))
 
     result: SearchResult = search_all_sync(
         args.query,
@@ -82,10 +115,15 @@ def cmd_search(args: Any) -> Outcome:
         **kwargs,
     )
 
-    records = [paper.to_dict() for paper in result.papers]
+    papers = postprocess_papers(
+        result.papers,
+        sort=sort,
+        min_citations=min_citations,
+    )
+    records = [paper.to_dict() for paper in papers]
     payload = {
         "query": result.query,
-        "count": len(result.papers),
+        "count": len(papers),
         "papers": project_many(records, fields),
         "per_source": result.per_source,
         "errors": result.errors,
@@ -94,6 +132,8 @@ def cmd_search(args: Any) -> Outcome:
         # The renderer needs to know which columns to draw, but '_fields' is
         # stripped before output so the JSON stays clean.
         payload["_fields"] = fields
+    if sort == "citations" or min_citations is not None:
+        payload["_show_citations"] = True
 
     # A source that failed is reported, but it does not fail the command: the
     # user asked for papers and got them. Scripts that *do* want failure
@@ -120,6 +160,8 @@ def cmd_search_batch(args: Any) -> Outcome:
             sources=args.sources or None,
             limit=args.limit,
             timeout=args.timeout,
+            sort=getattr(args, "sort", "relevance"),
+            min_citations=getattr(args, "min_citations", None),
             resume=not args.fresh,
         )
     except BatchInputError as exc:

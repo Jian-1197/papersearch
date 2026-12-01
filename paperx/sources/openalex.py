@@ -33,7 +33,7 @@ from urllib.parse import quote
 from .. import __version__
 from ..core.ids import extract_doi, is_arxiv_doi, parse_arxiv, parse_arxiv_doi
 from ..core.model import Paper
-from .base import BaseSource, get_env
+from .base import BaseSource, get_env, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -423,22 +423,17 @@ class OpenAlexSearcher(BaseSource):
         if self.email:
             params["mailto"] = self.email
         filters: list[str] = []
-        filter_value = (kwargs.get("filter") or "").strip()
+        filter_value = (kwargs.get("filter") or "").strip().strip(",").strip()
         if filter_value:
             filters.append(filter_value)
-        year = kwargs.get("year")
-        if year is not None and not isinstance(year, bool):
-            try:
-                year_int = int(year)
-            except (TypeError, ValueError):
-                year_int = None
-            if year_int and 1 <= year_int <= 9999:
-                filters.append(f"publication_year:{year_int}")
+        year_range = parse_year_range(kwargs.get("year"))
+        if year_range is not None:
+            filters.append(f"publication_year:{year_range}")
         if filters:
             params["filter"] = ",".join(filters)
 
         response = self._get_retrying(params=params)
-        response.raise_for_status()
+        self._raise_for_status(response)
         data = response.json()
 
         papers: list[Paper] = []

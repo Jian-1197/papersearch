@@ -38,7 +38,7 @@ class ACMSearcher(CrossRefSearcher):
         Any caller-supplied 'filter' is preserved and ANDed with the prefix,
         so 'acm + year filter' keeps working.
         """
-        extra_filter = (kwargs.pop("filter", "") or "").strip()
+        extra_filter = (kwargs.pop("filter", "") or "").strip().strip(",").strip()
         prefix_filter = f"prefix:{ACM_DOI_PREFIX}"
         kwargs["filter"] = f"{prefix_filter},{extra_filter}" if extra_filter else prefix_filter
 

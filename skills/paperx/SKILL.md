@@ -26,9 +26,14 @@ paperx config list      # 确认 email 是否已配置
 
 # 搜索
 paperx search "attention is all you need" -s arxiv,crossref -n 5
-paperx search "graph neural networks" --year 2024 --fields title,venue,doi,year
-paperx search "gnn" --json
+paperx search "graph neural networks" --year 2020-2025 --fields title,venue,doi,year   # --year 支持 2024 / 2020-2025 / 2022- / -2024
+paperx search "transformer" --sort citations --min-citations 100 --year 2020-          # 去重后按引用/日期排序（arxiv/openreview/zenodo 自身无引用数，按富化后 citations 过滤）
+paperx search "gnn" --sort date --json
 paperx search "gnn" --fail-on-source-error          # 有源失败时退出 3
+
+# 单源原生 --filter 速查（仅限单源 openalex / crossref / acm，多源或其它源报错退 1；更多字段见 reference.md）
+paperx search "diffusion" -s openalex --filter "is_oa:true,type:article,cited_by_count:>100"    # OpenAlex 常用：is_oa:true、type:article|preprint|review、cited_by_count:>100、primary_location.source.issn:<ISSN>
+paperx search "graph learning" -s crossref --filter "type:journal-article,has-abstract:true"   # Crossref/ACM 常用：type:journal-article / type:proceedings-article（多值重复键逗号拼装）、issn:<ISSN>、prefix:10.1109、has-abstract:true
 
 # 批量检索（几十条查询用这个，不要循环调 search）
 paperx search-batch queries.json -o results.json
@@ -89,12 +94,13 @@ paperx store gc -y                                  # 不加 -y 为干跑
 
 ```json
 [
-  {"id": "q1", "query": "multi-organ segmentation", "sources": ["arxiv", "openalex"], "limit": 8, "year": 2024, "timeout": 45},
+  {"id": "q1", "query": "multi-organ segmentation", "sources": ["arxiv", "openalex"], "limit": 8, "year": "2020-2025", "sort": "citations", "min_citations": 10, "timeout": 45},
+  {"id": "q2", "query": "diffusion", "sources": "openalex", "filter": "is_oa:true,type:article"},
   "segment anything medical"
 ]
 ```
 
-- 允许字段：`id`、`query`、`sources`、`limit`、`year`、`timeout`（未知字段会报错；省略 `id` 自动编号）。
+- 允许字段：`id`、`query`、`sources`、`limit`、`year`（单年或区间 `2020-2025` / `2022-` / `-2024`）、`timeout`、`sort`、`min_citations`、`filter`（未知字段会报错；省略 `id` 自动编号；CLI 亦支持 `--sort` / `--min-citations` 设全局默认）。
 - 每条完成后原子落盘；重跑时仅复用**全局配置与该项选项完全一致且上次成功**的结果，失败项自动重试；加 `--fresh` 强制全量重跑。
 
 ## 标识符与退出码

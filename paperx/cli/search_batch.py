@@ -18,7 +18,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from ..core.config import DEFAULT_SOURCES
-from ..sources import SOURCES, SearchResult, search_all_sync
+from ..core.model import SORT_CHOICES, postprocess_papers
+from ..sources import (
+    SOURCES,
+    SearchResult,
+    parse_year_range,
+    search_all_sync,
+    validate_source_filter,
+)
 
 SCHEMA_VERSION = 1
 DEFAULT_LIMIT = 10
@@ -37,17 +44,27 @@ class _QuerySpec:
     query: str
     sources: tuple[str, ...]
     limit: int
-    year: Optional[int]
+    year: Optional[int | str]
     timeout: float
+    sort: str = "relevance"
+    min_citations: Optional[int] = None
+    filter: str = ""
 
     @property
     def options(self) -> dict[str, Any]:
-        return {
+        opts: dict[str, Any] = {
             "sources": list(self.sources),
             "limit": self.limit,
             "year": self.year,
             "timeout": self.timeout,
         }
+        if self.sort != "relevance":
+            opts["sort"] = self.sort
+        if self.min_citations is not None:
+            opts["min_citations"] = self.min_citations
+        if self.filter:
+            opts["filter"] = self.filter
+        return opts
 
     @property
     def cache_key(self) -> str:
@@ -60,13 +77,23 @@ def load_queries(
     sources: Optional[str | Iterable[str]] = None,
     limit: int = DEFAULT_LIMIT,
     timeout: float = DEFAULT_TIMEOUT,
+    sort: str = "relevance",
+    min_citations: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Read a JSON array or JSONL file and return validated query options.
 
     Object entries accept only ``id``, ``query``, ``sources``, ``limit``,
-    ``year`` and ``timeout``.  String entries use the supplied defaults.
+    ``year``, ``timeout``, ``sort``, ``min_citations`` and ``filter``.
+    String entries use the supplied defaults.
     """
-    defaults = _validate_options(sources=sources, limit=limit, year=None, timeout=timeout)
+    defaults = _validate_options(
+        sources=sources,
+        limit=limit,
+        year=None,
+        timeout=timeout,
+        sort=sort,
+        min_citations=min_citations,
+    )
     path = Path(input_path)
     try:
         text = path.read_text(encoding="utf-8-sig")
@@ -121,6 +148,8 @@ def run_batch(
     sources: Optional[str | Iterable[str]] = None,
     limit: int = DEFAULT_LIMIT,
     timeout: float = DEFAULT_TIMEOUT,
+    sort: str = "relevance",
+    min_citations: Optional[int] = None,
     resume: bool = True,
     search_fn: Optional[SearchFunction] = None,
 ) -> dict[str, Any]:
@@ -130,8 +159,22 @@ def run_batch(
     pending; earlier items have already been persisted.  Ordinary exceptions
     affect only their query and never become resumeable successes.
     """
-    defaults = _validate_options(sources=sources, limit=limit, year=None, timeout=timeout)
-    raw_specs = load_queries(input_path, sources=defaults["sources"], limit=limit, timeout=timeout)
+    defaults = _validate_options(
+        sources=sources,
+        limit=limit,
+        year=None,
+        timeout=timeout,
+        sort=sort,
+        min_citations=min_citations,
+    )
+    raw_specs = load_queries(
+        input_path,
+        sources=defaults["sources"],
+        limit=limit,
+        timeout=timeout,
+        sort=sort,
+        min_citations=min_citations,
+    )
     specs = [
         _QuerySpec(
             identifier=item["id"],
@@ -140,6 +183,9 @@ def run_batch(
             limit=item["limit"],
             year=item["year"],
             timeout=item["timeout"],
+            sort=item.get("sort", "relevance"),
+            min_citations=item.get("min_citations"),
+            filter=item.get("filter", ""),
         )
         for item in raw_specs
     ]
@@ -174,18 +220,28 @@ def run_batch(
             continue
 
         try:
+            extra_kwargs: dict[str, Any] = {}
+            if spec.year is not None:
+                extra_kwargs["year"] = spec.year
+            if spec.filter:
+                extra_kwargs["filter"] = spec.filter
             result = searcher(
                 spec.query,
                 list(spec.sources),
                 limit=spec.limit,
                 timeout=spec.timeout,
-                **({"year": spec.year} if spec.year is not None else {}),
+                **extra_kwargs,
             )
             if not isinstance(result, SearchResult):
                 raise TypeError("search_fn must return paperx.sources.SearchResult")
+            papers = postprocess_papers(
+                result.papers,
+                sort=spec.sort,
+                min_citations=spec.min_citations,
+            )
             entry.update(
                 status="error" if result.errors else "ok",
-                papers=[paper.to_dict() for paper in result.papers],
+                papers=[paper.to_dict() for paper in papers],
                 per_source=dict(result.per_source),
                 errors=dict(result.errors),
             )
@@ -214,7 +270,14 @@ def run_batch(
 
 
 def _validate_options(
-    *, sources: Optional[str | Iterable[str]], limit: Any, year: Any, timeout: Any
+    *,
+    sources: Optional[str | Iterable[str]],
+    limit: Any,
+    year: Any,
+    timeout: Any,
+    sort: Any = "relevance",
+    min_citations: Any = None,
+    filter_expr: Any = None,
 ) -> dict[str, Any]:
     if sources is None:
         names = tuple(DEFAULT_SOURCES)
@@ -238,21 +301,50 @@ def _validate_options(
 
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise BatchInputError("limit must be a positive integer")
-    if year is not None and (
-        isinstance(year, bool) or not isinstance(year, int) or not 1 <= year <= 9999
-    ):
-        raise BatchInputError("year must be an integer between 1 and 9999")
+    try:
+        parsed_year = parse_year_range(year)
+    except ValueError as exc:
+        raise BatchInputError(str(exc)) from exc
+    normalized_year: Optional[int | str] = (
+        parsed_year.canonical if parsed_year is not None else None
+    )
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         raise BatchInputError("timeout must be a positive finite number")
     normalized_timeout = float(timeout)
     if not math.isfinite(normalized_timeout) or normalized_timeout <= 0:
         raise BatchInputError("timeout must be a positive finite number")
-    return {
+
+    if not isinstance(sort, str) or sort not in SORT_CHOICES:
+        raise BatchInputError(
+            f"sort must be one of: {', '.join(SORT_CHOICES)}"
+        )
+    if min_citations is not None and (
+        isinstance(min_citations, bool)
+        or not isinstance(min_citations, int)
+        or min_citations < 0
+    ):
+        raise BatchInputError("min_citations must be a non-negative integer")
+
+    cleaned_filter = ""
+    if filter_expr is not None:
+        try:
+            cleaned_filter = validate_source_filter(names, filter_expr)
+        except ValueError as exc:
+            raise BatchInputError(str(exc)) from exc
+
+    opts: dict[str, Any] = {
         "sources": list(names),
         "limit": limit,
-        "year": year,
+        "year": normalized_year,
         "timeout": normalized_timeout,
     }
+    if sort != "relevance":
+        opts["sort"] = sort
+    if min_citations is not None:
+        opts["min_citations"] = min_citations
+    if cleaned_filter:
+        opts["filter"] = cleaned_filter
+    return opts
 
 
 def _parse_query(raw: Any, position: int, defaults: dict[str, Any]) -> _QuerySpec:
@@ -260,7 +352,17 @@ def _parse_query(raw: Any, position: int, defaults: dict[str, Any]) -> _QuerySpe
         item: dict[str, Any] = {"query": raw}
     elif isinstance(raw, dict):
         item = raw
-        allowed = {"id", "query", "sources", "limit", "year", "timeout"}
+        allowed = {
+            "id",
+            "query",
+            "sources",
+            "limit",
+            "year",
+            "timeout",
+            "sort",
+            "min_citations",
+            "filter",
+        }
         unknown = sorted(set(item) - allowed)
         if unknown:
             raise BatchInputError(
@@ -280,6 +382,9 @@ def _parse_query(raw: Any, position: int, defaults: dict[str, Any]) -> _QuerySpe
         limit=item.get("limit", defaults["limit"]),
         year=item.get("year"),
         timeout=item.get("timeout", defaults["timeout"]),
+        sort=item.get("sort", defaults.get("sort", "relevance")),
+        min_citations=item.get("min_citations", defaults.get("min_citations")),
+        filter_expr=item.get("filter"),
     )
     return _QuerySpec(
         identifier=identifier.strip(),
@@ -288,6 +393,9 @@ def _parse_query(raw: Any, position: int, defaults: dict[str, Any]) -> _QuerySpe
         limit=options["limit"],
         year=options["year"],
         timeout=options["timeout"],
+        sort=options.get("sort", "relevance"),
+        min_citations=options.get("min_citations"),
+        filter=options.get("filter", ""),
     )
 
 

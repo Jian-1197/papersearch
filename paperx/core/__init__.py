@@ -16,11 +16,13 @@ from .ids import (
     parse_id,
 )
 from .model import (
+    SORT_CHOICES,
     Paper,
     author_surname,
     dedupe,
     first_author_surname,
     normalize_title_key,
+    postprocess_papers,
     to_doi,
 )
 from .ratelimit import GateTimeout, RateLimiter, RateLimiterRegistry, backoff_delay
@@ -58,6 +60,7 @@ __all__ = [
     "PaperId",
     "RateLimiter",
     "RateLimiterRegistry",
+    "SORT_CHOICES",
     "Settings",
     "Store",
     "StoreError",
@@ -70,5 +73,6 @@ __all__ = [
     "normalize_title_key",
     "parse_arxiv_doi",
     "parse_id",
+    "postprocess_papers",
     "to_doi",
 ]

@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 import requests
 
 from ..core.model import Paper
-from .base import BaseSource
+from .base import BaseSource, YearRange, parse_year_range
 
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 _REJECTED_STATUSES = frozenset({"rejected", "withdrawn", "desk_rejected"})
@@ -267,18 +267,12 @@ class OpenReviewSearcher(BaseSource):
 
         include_rejected = bool(kwargs.get("include_rejected", False))
         accepted_only = bool(kwargs.get("accepted_only", False))
-        year_filter = kwargs.get("year")
-        target_year: Optional[int] = None
-        if year_filter is not None and not isinstance(year_filter, bool):
-            try:
-                target_year = int(year_filter)
-            except (TypeError, ValueError):
-                target_year = None
+        year_range: Optional[YearRange] = parse_year_range(kwargs.get("year"))
 
         papers: list[Paper] = []
         seen: set[str] = set()
         offset = 0
-        strict_filter = accepted_only or target_year is not None
+        strict_filter = accepted_only or year_range is not None
         # When client-side filtering is active (year / accepted_only / rejected
         # notes skipped), pull larger pages and bound the scan so a small
         # '--limit 3 --year 2024' does not trickle through 1,000 notes 3 at a
@@ -322,7 +316,7 @@ class OpenReviewSearcher(BaseSource):
                 if accepted_only and status != "accepted":
                     skipped_by_filter += 1
                     continue
-                if target_year is not None and self._paper_year(paper) != target_year:
+                if year_range is not None and not year_range.contains(self._paper_year(paper)):
                     skipped_by_filter += 1
                     continue
 

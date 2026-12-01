@@ -103,6 +103,49 @@ __all__ = [
     "LONG_RETRY_AFTER",
     "QuotaExhausted",
     "classify_rate_limit",
+    "extract_error_detail",
     "quota_reset",
     "retry_after",
 ]
+
+
+def extract_error_detail(response: Any, *, max_chars: int = 240) -> str:
+    """Extract a short, readable error summary from an HTTP error response."""
+    detail = ""
+    try:
+        data = response.json()
+    except (ValueError, TypeError, AttributeError):
+        data = None
+
+    if isinstance(data, dict):
+        msg = data.get("message")
+        if isinstance(msg, str) and msg.strip():
+            detail = msg
+        elif isinstance(msg, list):
+            parts = []
+            for item in msg:
+                if isinstance(item, dict) and item.get("message"):
+                    parts.append(str(item["message"]).strip())
+                elif item is not None:
+                    parts.append(str(item).strip())
+            detail = "; ".join(part for part in parts if part)
+        if not detail:
+            for key in ("error", "detail", "error_description"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail = val
+                    break
+
+    if not detail:
+        raw_text = getattr(response, "text", "")
+        if isinstance(raw_text, str):
+            stripped = raw_text.strip()
+            if stripped and not stripped.lower().startswith(("<!doctype", "<html")):
+                detail = stripped
+
+    if not detail:
+        return ""
+    flat = " ".join(detail.split())
+    if max_chars > 3 and len(flat) > max_chars:
+        return flat[: max_chars - 3].rstrip() + "..."
+    return flat[:max_chars] if max_chars > 0 else ""
