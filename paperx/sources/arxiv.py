@@ -75,12 +75,14 @@ class ArxivSearcher(BaseSource):
     )
     _BOOLEAN_OP_RE = re.compile(r"(?:^|\s)(AND|OR|ANDNOT)(?:\s|$)")
     _EDGE_PUNCT = ".,;:!?()[]{}'\"-\u2013\u2014"
-    #: Standard Lucene English stopwords omitted by arXiv's term index in AND/OR queries.
+    #: Standard Lucene English stopwords plus query-glue connectors that arXiv
+    #: prose queries use without carrying subject-matter meaning.
     _LUCENE_STOPWORDS = frozenset({
         "a", "an", "and", "are", "as", "at", "be", "but", "by",
         "for", "if", "in", "into", "is", "it", "no", "not",
         "of", "on", "or", "such", "that", "the", "their", "then",
         "there", "these", "they", "this", "to", "was", "will", "with",
+        "about", "between", "toward", "towards", "using", "versus", "via", "vs",
     })
 
     def search(self, query: str, *, limit: int = 10, **kwargs: Any) -> list[Paper]:

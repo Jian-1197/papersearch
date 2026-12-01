@@ -19,6 +19,7 @@ from typing import Any, Optional, Sequence
 
 from .. import __version__
 from ..core.config import DEFAULT_SOURCES
+from ..core.health import STATUS_TAGS
 from ..core.http import status_map_from_errors
 from . import commands
 from .output import EXIT_OK, EXIT_USAGE, Output
@@ -497,14 +498,6 @@ def render(outcome: Any, output: Output) -> None:
     renderer(payload, output)
 
 
-_STATUS_TAGS: dict[str, str] = {
-    "quota": "QUOTA",
-    "timeout": "TIMEOUT",
-    "network": "NET",
-    "http_4xx": "HTTP4XX",
-    "http_5xx": "HTTP5XX",
-    "unknown": "ERR",
-}
 _HTTP_STATUS_MSG_RE = re.compile(r"\bHTTP\s*(\d{3})\b", re.IGNORECASE)
 
 
@@ -560,7 +553,7 @@ def _render_search(payload: dict, output: Output) -> None:
     output.write(f"{payload.get('count', 0)} papers for {payload.get('query', '')!r}")
     if payload.get("per_source"):
         counts = ", ".join(
-            f"{name}:{_STATUS_TAGS.get(str((source_status.get(name) or {}).get('kind') or 'unknown'), 'ERR')}"
+            f"{name}:{STATUS_TAGS.get(str((source_status.get(name) or {}).get('kind') or 'unknown'), 'ERR')}"
             if name in errors
             else f"{name}:{count}"
             for name, count in payload["per_source"].items()
@@ -610,11 +603,16 @@ def _render_search(payload: dict, output: Output) -> None:
 
 def _render_search_batch(payload: dict, output: Output) -> None:
     stats = payload.get("stats", {})
-    output.write(
+    source_errors = int(stats.get("source_errors") or 0)
+    summary = (
         f"{stats.get('total', 0)} queries: {stats.get('ok', 0)} ok, "
         f"{stats.get('partial', 0)} partial, "
         f"{stats.get('cached', 0)} cached, {stats.get('error', 0)} failed"
     )
+    if source_errors:
+        noun = "source error" if source_errors == 1 else "source errors"
+        summary += f", {source_errors} {noun}"
+    output.write(summary)
     for query in payload.get("queries", []):
         errors = query.get("errors") or {}
         if query.get("status") in {"error", "partial"} or errors:

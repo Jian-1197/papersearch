@@ -76,6 +76,18 @@ def test_arxiv_multi_word_prose_builds_two_step_ladder():
     assert ArxivSearcher._build_search_queries("to be or not to be") == (
         'all:"to be or not to be"',
     )
+    assert ArxivSearcher._build_search_queries("BERT versus GPT comparison") == (
+        'all:"BERT versus GPT comparison"',
+        "all:BERT AND all:GPT AND all:comparison",
+    )
+    assert ArxivSearcher._build_search_queries("transformer vs RNN for forecasting") == (
+        'all:"transformer vs RNN for forecasting"',
+        "all:transformer AND all:RNN AND all:forecasting",
+    )
+    assert ArxivSearcher._build_search_queries("model comparison") == (
+        'all:"model comparison"',
+        "all:model AND all:comparison",
+    )
     assert ArxivSearcher._build_search_query("attention is all you need") == 'all:"attention is all you need"'
 
 

@@ -61,6 +61,8 @@ class TestSearchExitCodes:
         assert seen[0]["merge_fuzzy"] is True
 
         for bad_argv in (
+            ["search", ""],
+            ["search", "   "],
             ["search", "q", "--timeout", "0"],
             ["search", "q", "--timeout", "-5"],
             ["search", "q", "--timeout", "nan"],
@@ -136,7 +138,7 @@ class TestSearchBatch:
         monkeypatch.setattr(search_batch, "search_all_sync", fake)
         assert app.main(["search-batch", str(query_file), "-o", str(output)]) == EXIT_PARTIAL
         captured = capsys.readouterr()
-        assert "2 queries: 1 ok, 1 partial, 0 cached, 0 failed" in captured.out
+        assert "2 queries: 1 ok, 1 partial, 0 cached, 0 failed, 1 source error" in captured.out
         assert "q002: openalex: QuotaExhausted: resets in 3600s" in captured.err
         assert "one or more sources failed" not in captured.err
 

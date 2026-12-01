@@ -30,7 +30,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ..core.config import DEFAULT_SOURCES
-from ..core.http import QuotaExhausted, classify_source_error, status_map_from_errors
+from ..core.health import SourceHealth, build_health
+from ..core.http import status_map_from_errors
 from ..core.model import Paper, dedupe, postprocess_papers
 from ..core.ratelimit import RateLimiterRegistry
 from .acm import ACMSearcher
@@ -176,6 +177,31 @@ class SearchResult:
     errors: dict[str, str] = field(default_factory=dict)
     query: str = ""
     source_status: dict[str, dict[str, Any]] = field(default_factory=dict)
+    health: dict[str, SourceHealth] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.health:
+            if not self.per_source:
+                self.per_source = {name: item.count for name, item in self.health.items()}
+            if not self.errors:
+                self.errors = {
+                    name: item.message for name, item in self.health.items() if not item.is_ok
+                }
+            if not self.source_status:
+                self.source_status = {
+                    name: item.to_status_dict()
+                    for name, item in self.health.items()
+                    if not item.is_ok
+                }
+            return
+        if self.per_source or self.errors or self.source_status:
+            self.health = build_health(self.per_source, self.errors, self.source_status)
+            if not self.source_status and self.errors:
+                self.source_status = {
+                    name: item.to_status_dict()
+                    for name, item in self.health.items()
+                    if not item.is_ok
+                }
 
     @property
     def ok(self) -> bool:
@@ -305,33 +331,23 @@ async def search_all(
         return_exceptions=True,
     )
 
-    per_source: dict[str, int] = {}
-    errors: dict[str, str] = {}
-    source_status: dict[str, dict[str, Any]] = {}
+    health: dict[str, SourceHealth] = {}
     collected: list[Paper] = []
     for connector, outcome in zip(connectors, outcomes):
         name = getattr(connector, "name", type(connector).__name__)
         if isinstance(outcome, BaseException):
             # One dead source must not cost the caller the other eight.
-            if isinstance(outcome, QuotaExhausted) and getattr(outcome, "skipped", False):
-                msg = str(outcome)
-            else:
-                msg = f"{type(outcome).__name__}: {outcome}"
-            errors[name] = msg
-            source_status[name] = classify_source_error(outcome, message=msg)
-            per_source[name] = 0
+            item = SourceHealth.from_error(name, outcome)
+            health[name] = item
             logger.warning("source %r failed: %s", name, outcome)
             continue
         papers, timed_out = outcome
         papers = list(papers or [])
         if timed_out:
-            msg = f"timeout: exceeded the {timeout}s per-source budget"
-            errors[name] = msg
-            source_status[name] = {"kind": "timeout", "message": msg}
-            per_source[name] = 0
+            health[name] = SourceHealth.from_timeout(name, timeout)
             logger.warning("source %r timed out after %ss", name, timeout)
             continue
-        per_source[name] = len(papers)
+        health[name] = SourceHealth.ok(name, count=len(papers))
         collected.extend(papers)
 
     return SearchResult(
@@ -340,10 +356,8 @@ async def search_all(
             sort=sort,
             min_citations=min_citations,
         ),
-        per_source=per_source,
-        errors=errors,
         query=query,
-        source_status=source_status,
+        health=health,
     )
 
 
@@ -372,6 +386,7 @@ __all__ = [
     "SOURCES",
     "SearchResult",
     "Source",
+    "SourceHealth",
     "YearRange",
     "ZenodoSearcher",
     "available",

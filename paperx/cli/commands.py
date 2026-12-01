@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..core.config import DEFAULT_SOURCES
-from ..core.http import status_map_from_errors
 from ..core.ids import ARXIV, DOI, OPENALEX, UNKNOWN, canonicalize_arxiv_alias, parse_id
 from ..core.model import SORT_CHOICES, postprocess_papers
 from ..core.store import HTML, LATEX, PDF, Store
@@ -61,6 +60,9 @@ class Outcome:
 
 def cmd_search(args: Any) -> Outcome:
     """Search every requested source and list the papers."""
+    if not str(getattr(args, "query", "") or "").strip():
+        raise SystemExit(_usage("query must not be empty"))
+
     # '--fields' is projected here rather than in the renderer, so '--json'
     # and the table view emit exactly the same projected records.
     try:
@@ -120,18 +122,13 @@ def cmd_search(args: Any) -> Outcome:
         min_citations=min_citations,
     )
     records = [paper.to_dict() for paper in papers]
-    source_status = (
-        dict(result.source_status)
-        if getattr(result, "source_status", None)
-        else status_map_from_errors(result.errors)
-    )
     payload = {
         "query": result.query,
         "count": len(papers),
         "papers": project_many(records, fields),
         "per_source": result.per_source,
         "errors": result.errors,
-        "source_status": source_status,
+        "source_status": dict(result.source_status),
     }
     if fields:
         # The renderer needs to know which columns to draw, but '_fields' is

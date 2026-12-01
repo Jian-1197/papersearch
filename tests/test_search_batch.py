@@ -177,6 +177,11 @@ class TestExecution:
         assert entry["error"] is None
         assert len(entry["papers"]) == 1
         assert entry["errors"] == {"crossref": "TimeoutError: timed out"}
+        assert entry["source_status"] == {
+            "crossref": {"kind": "timeout", "message": "TimeoutError: timed out"}
+        }
+        assert entry["retry_after"] is None
+        assert isinstance(entry["completed_at"], float)
         assert payload["failed"] == 0
         assert payload["stats"]["partial"] == 1
         assert payload["stats"]["error"] == 0
@@ -273,30 +278,76 @@ class TestResume:
         assert calls == ["one"]
         assert resumed["queries"][0]["status"] == "ok"
 
-    def test_partial_is_cached_across_resumes_and_preserves_source_errors(self, tmp_path: Path):
+    def test_partial_with_retry_after_is_cached_inside_window_and_refetched_after_expiry(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", ["one"])
         output = tmp_path / "out.json"
         calls = []
+        now = [1000.0]
 
         def partial(query, sources, **kwargs):
-            calls.append(query)
+            calls.append((query, now[0]))
             return SearchResult(
                 papers=[Paper(title="partial hit", source="arxiv")],
                 per_source={"arxiv": 1, "openalex": 0},
-                errors={"openalex": "QuotaExhausted: quota exhausted"},
+                errors={"openalex": "QuotaExhausted: quota exhausted; server says it resets in 3600s"},
+                source_status={
+                    "openalex": {
+                        "kind": "quota",
+                        "message": "QuotaExhausted: quota exhausted; server says it resets in 3600s",
+                        "retry_after": 3600,
+                    }
+                },
                 query=query,
             )
 
-        first = run_batch(path, output, search_fn=partial)
-        second = run_batch(path, output, search_fn=partial)
-        third = run_batch(path, output, search_fn=partial)
-        assert calls == ["one"]
+        first = run_batch(path, output, search_fn=partial, clock=lambda: now[0])
+        now[0] = 2000.0
+        second = run_batch(path, output, search_fn=partial, clock=lambda: now[0])
+        now[0] = 3500.0
+        third = run_batch(path, output, search_fn=partial, clock=lambda: now[0])
+        assert calls == [("one", 1000.0)]
         assert first["queries"][0]["status"] == "partial"
+        assert first["queries"][0]["retry_after"] == 3600
         assert second["queries"][0]["status"] == "cached"
         assert third["queries"][0]["status"] == "cached"
         assert second["failed"] == 0
         assert second["stats"]["cached"] == 1
-        assert second["source_errors"] == {"q001": {"openalex": "QuotaExhausted: quota exhausted"}}
+        assert second["source_errors"] == {
+            "q001": {"openalex": "QuotaExhausted: quota exhausted; server says it resets in 3600s"}
+        }
+
+        # Once the retry_after window passes, even an entry previously marked 'cached'
+        # must expire and refetch rather than staying degraded forever.
+        now[0] = 4600.0
+        fourth = run_batch(
+            path,
+            output,
+            search_fn=lambda query, sources, **kwargs: result(query),
+            clock=lambda: now[0],
+        )
+        assert fourth["queries"][0]["status"] == "ok"
+        assert fourth["source_errors"] == {}
+
+    def test_partial_without_retry_after_is_retried_on_resume(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def timeout_partial(query, sources, **kwargs):
+            calls.append(query)
+            return SearchResult(
+                papers=[Paper(title="partial hit", source="arxiv")],
+                per_source={"arxiv": 1, "crossref": 0},
+                errors={"crossref": "TimeoutError: timed out"},
+                query=query,
+            )
+
+        first = run_batch(path, output, search_fn=timeout_partial)
+        second = run_batch(path, output, search_fn=lambda query, sources, **kwargs: result(query))
+        assert calls == ["one"]
+        assert first["queries"][0]["status"] == "partial"
+        assert first["queries"][0]["retry_after"] is None
+        assert second["queries"][0]["status"] == "ok"
 
     def test_global_config_mismatch_forces_new_search(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", ["one"])

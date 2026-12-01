@@ -219,18 +219,20 @@ class TestLayering:
         import ast
         from pathlib import Path
 
+        import paperx.core.health as health_module
         import paperx.core.http as http_module
 
-        source = Path(http_module.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        imported: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                imported.add(node.module.split(".")[0])
-        third_party = imported - sys.stdlib_module_names - {"paperx"}
-        assert not third_party, f"core.http imports third-party modules: {sorted(third_party)}"
+        for mod_name, module in (("core.http", http_module), ("core.health", health_module)):
+            source = Path(module.__file__).read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            imported: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    imported.add(node.module.split(".")[0])
+            third_party = imported - sys.stdlib_module_names - {"paperx"}
+            assert not third_party, f"{mod_name} imports third-party modules: {sorted(third_party)}"
 
 
 class TestSourceErrorClassificationAndQuotaCache:

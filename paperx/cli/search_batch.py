@@ -13,11 +13,13 @@ import json
 import math
 import os
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ..core.config import DEFAULT_SOURCES
+from ..core.health import batch_retry_after, build_health
 from ..core.model import SORT_CHOICES, postprocess_papers
 from ..sources import (
     SOURCES,
@@ -157,6 +159,7 @@ def run_batch(
     min_citations: Optional[int] = None,
     resume: bool = True,
     search_fn: Optional[SearchFunction] = None,
+    clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Run queries serially, atomically saving after every completed item.
 
@@ -217,7 +220,7 @@ def run_batch(
     searcher = search_fn if search_fn is not None else search_all_sync
 
     for spec, entry in zip(specs, document["queries"]):
-        cached = _matching_success(cached_by_id.get(spec.identifier), spec)
+        cached = _matching_success(cached_by_id.get(spec.identifier), spec, now=clock())
         if cached is not None:
             document["queries"][entry_index(document, spec.identifier)] = cached
             _refresh_summary(document)
@@ -244,6 +247,9 @@ def run_batch(
                 sort=spec.sort,
                 min_citations=spec.min_citations,
             )
+            health = result.health or build_health(
+                result.per_source, result.errors, result.source_status
+            )
             if result.errors and papers:
                 status = "partial"
             elif result.errors:
@@ -255,7 +261,10 @@ def run_batch(
                 papers=[paper.to_dict() for paper in papers],
                 per_source=dict(result.per_source),
                 errors=dict(result.errors),
+                source_status=dict(result.source_status),
                 error="one or more sources failed" if status == "error" else None,
+                completed_at=round(float(clock()), 3),
+                retry_after=batch_retry_after(health) if status == "partial" else None,
             )
         except KeyboardInterrupt:
             _refresh_summary(document)
@@ -267,7 +276,10 @@ def run_batch(
                 papers=[],
                 per_source={},
                 errors={},
+                source_status={},
                 error=f"{type(exc).__name__}: {exc}",
+                completed_at=round(float(clock()), 3),
+                retry_after=None,
             )
         _refresh_summary(document)
         _atomic_save(destination, document)
@@ -426,7 +438,10 @@ def _pending(spec: _QuerySpec) -> dict[str, Any]:
         "papers": [],
         "per_source": {},
         "errors": {},
+        "source_status": {},
         "error": None,
+        "completed_at": None,
+        "retry_after": None,
     }
 
 
@@ -450,7 +465,12 @@ def _previous_by_id(payload: Any) -> dict[str, dict[str, Any]]:
     }
 
 
-def _matching_success(item: Any, spec: _QuerySpec) -> Optional[dict[str, Any]]:
+def _matching_success(
+    item: Any,
+    spec: _QuerySpec,
+    *,
+    now: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
     if not isinstance(item, dict):
         return None
     status = item.get("status")
@@ -475,7 +495,27 @@ def _matching_success(item: Any, spec: _QuerySpec) -> Optional[dict[str, Any]]:
         return None
     if status == "cached" and errors and not papers:
         return None
+    # A partial result (including one already promoted to 'cached' on an earlier
+    # resume) only stays valid inside its retry_after window; transient partial
+    # failures without a server retry window are always retried.
+    if status == "partial" or (status == "cached" and errors):
+        completed_at = item.get("completed_at")
+        retry_after = item.get("retry_after")
+        if (
+            isinstance(completed_at, bool)
+            or not isinstance(completed_at, (int, float))
+            or not math.isfinite(completed_at)
+            or isinstance(retry_after, bool)
+            or not isinstance(retry_after, (int, float))
+            or not math.isfinite(retry_after)
+            or retry_after <= 0
+        ):
+            return None
+        current_time = time.time() if now is None else float(now)
+        if current_time >= float(completed_at) + float(retry_after):
+            return None
     cached = copy.deepcopy(item)
+    cached.setdefault("source_status", {})
     cached["status"] = "cached"
     return cached
 

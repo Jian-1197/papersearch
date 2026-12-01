@@ -144,6 +144,13 @@ def test_exit_codes() -> None:
         code, _out, _err = run(["nonsense"], home)
         eq("unknown command exits 1", code, EXIT_USAGE)
 
+        code, _out, err = run(["search", ""], home)
+        eq("empty query exits 1", code, EXIT_USAGE)
+        check("empty query names reason", "empty" in err.lower(), err)
+
+        code, _out, _err = run(["search", "   "], home)
+        eq("whitespace query exits 1", code, EXIT_USAGE)
+
         code, _out, err = run(["search", "q", "-s", "bogus"], home)
         eq("unknown source exits 1", code, EXIT_USAGE)
         check("unknown source names the offender", "bogus" in err, err)
