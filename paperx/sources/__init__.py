@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ..core.config import DEFAULT_SOURCES
+from ..core.http import QuotaExhausted, classify_source_error, status_map_from_errors
 from ..core.model import Paper, dedupe, postprocess_papers
 from ..core.ratelimit import RateLimiterRegistry
 from .acm import ACMSearcher
@@ -174,6 +175,7 @@ class SearchResult:
     per_source: dict[str, int] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
     query: str = ""
+    source_status: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -192,12 +194,18 @@ class SearchResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Lossless mapping for the CLI's JSON output."""
+        status = (
+            dict(self.source_status)
+            if self.source_status
+            else status_map_from_errors(self.errors)
+        )
         return {
             "query": self.query,
             "count": len(self.papers),
             "papers": [paper.to_dict() for paper in self.papers],
             "per_source": dict(self.per_source),
             "errors": dict(self.errors),
+            "source_status": status,
         }
 
 
@@ -254,6 +262,7 @@ async def search_all(
     timeout: Optional[float] = None,
     sort: str = "relevance",
     min_citations: Optional[int] = None,
+    merge_fuzzy: bool = False,
     registry: Optional[RateLimiterRegistry] = None,
     session: Any = None,
     **kwargs: Any,
@@ -298,19 +307,27 @@ async def search_all(
 
     per_source: dict[str, int] = {}
     errors: dict[str, str] = {}
+    source_status: dict[str, dict[str, Any]] = {}
     collected: list[Paper] = []
     for connector, outcome in zip(connectors, outcomes):
         name = getattr(connector, "name", type(connector).__name__)
         if isinstance(outcome, BaseException):
             # One dead source must not cost the caller the other eight.
-            errors[name] = f"{type(outcome).__name__}: {outcome}"
+            if isinstance(outcome, QuotaExhausted) and getattr(outcome, "skipped", False):
+                msg = str(outcome)
+            else:
+                msg = f"{type(outcome).__name__}: {outcome}"
+            errors[name] = msg
+            source_status[name] = classify_source_error(outcome, message=msg)
             per_source[name] = 0
             logger.warning("source %r failed: %s", name, outcome)
             continue
         papers, timed_out = outcome
         papers = list(papers or [])
         if timed_out:
-            errors[name] = f"timeout: exceeded the {timeout}s per-source budget"
+            msg = f"timeout: exceeded the {timeout}s per-source budget"
+            errors[name] = msg
+            source_status[name] = {"kind": "timeout", "message": msg}
             per_source[name] = 0
             logger.warning("source %r timed out after %ss", name, timeout)
             continue
@@ -319,13 +336,14 @@ async def search_all(
 
     return SearchResult(
         papers=postprocess_papers(
-            dedupe(collected),
+            dedupe(collected, merge_fuzzy=merge_fuzzy),
             sort=sort,
             min_citations=min_citations,
         ),
         per_source=per_source,
         errors=errors,
         query=query,
+        source_status=source_status,
     )
 
 

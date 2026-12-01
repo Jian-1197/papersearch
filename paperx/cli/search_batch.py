@@ -15,7 +15,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ..core.config import DEFAULT_SOURCES
 from ..core.model import SORT_CHOICES, postprocess_papers
@@ -36,6 +36,11 @@ SearchFunction = Callable[..., SearchResult]
 
 class BatchInputError(ValueError):
     """The query file or one of its entries is invalid."""
+
+
+def _strip_timeout(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of option mapping without the runtime tuning 'timeout'."""
+    return {k: v for k, v in options.items() if k != "timeout"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +73,7 @@ class _QuerySpec:
 
     @property
     def cache_key(self) -> str:
-        return _fingerprint({"query": self.query, "options": self.options})
+        return _fingerprint({"query": self.query, "options": _strip_timeout(self.options)})
 
 
 def load_queries(
@@ -193,7 +198,7 @@ def run_batch(
     if Path(input_path).resolve() == destination.resolve():
         raise BatchInputError("output must differ from the query input file")
     config = dict(defaults)
-    fingerprint = _fingerprint(config)
+    fingerprint = _fingerprint(_strip_timeout(config))
     previous = _read_previous(destination) if resume else None
     can_resume = (
         isinstance(previous, dict)
@@ -239,14 +244,19 @@ def run_batch(
                 sort=spec.sort,
                 min_citations=spec.min_citations,
             )
+            if result.errors and papers:
+                status = "partial"
+            elif result.errors:
+                status = "error"
+            else:
+                status = "ok"
             entry.update(
-                status="error" if result.errors else "ok",
+                status=status,
                 papers=[paper.to_dict() for paper in papers],
                 per_source=dict(result.per_source),
                 errors=dict(result.errors),
+                error="one or more sources failed" if status == "error" else None,
             )
-            if result.errors:
-                entry["error"] = "one or more sources failed"
         except KeyboardInterrupt:
             _refresh_summary(document)
             _atomic_save(destination, document)
@@ -443,16 +453,27 @@ def _previous_by_id(payload: Any) -> dict[str, dict[str, Any]]:
 def _matching_success(item: Any, spec: _QuerySpec) -> Optional[dict[str, Any]]:
     if not isinstance(item, dict):
         return None
+    status = item.get("status")
+    item_options = item.get("options")
+    papers = item.get("papers")
+    errors = item.get("errors")
     if (
-        item.get("status") not in {"ok", "cached"}
+        status not in {"ok", "partial", "cached"}
         or item.get("query") != spec.query
-        or item.get("options") != spec.options
+        or not isinstance(item_options, dict)
+        or _strip_timeout(item_options) != _strip_timeout(spec.options)
         or item.get("cache_key") != spec.cache_key
-        or not isinstance(item.get("papers"), list)
+        or not isinstance(papers, list)
         or not isinstance(item.get("per_source"), dict)
-        or item.get("errors") != {}
+        or not isinstance(errors, dict)
         or item.get("error") is not None
     ):
+        return None
+    if status == "ok" and errors:
+        return None
+    if status == "partial" and not papers:
+        return None
+    if status == "cached" and errors and not papers:
         return None
     cached = copy.deepcopy(item)
     cached["status"] = "cached"
@@ -468,7 +489,7 @@ def entry_index(document: dict[str, Any], identifier: str) -> int:
 
 def _refresh_summary(document: dict[str, Any]) -> None:
     queries = document["queries"]
-    counts = {status: 0 for status in ("pending", "ok", "error", "cached")}
+    counts = {status: 0 for status in ("pending", "ok", "partial", "error", "cached")}
     for entry in queries:
         counts[entry["status"]] += 1
     failed = counts["error"]
@@ -480,7 +501,7 @@ def _refresh_summary(document: dict[str, Any]) -> None:
         "total": len(queries),
         **counts,
         "failed": failed,
-        "completed": counts["ok"] + counts["error"] + counts["cached"],
+        "completed": counts["ok"] + counts["partial"] + counts["error"] + counts["cached"],
         "papers": sum(len(entry["papers"]) for entry in queries),
         "source_errors": sum(len(entry["errors"]) for entry in queries),
     }

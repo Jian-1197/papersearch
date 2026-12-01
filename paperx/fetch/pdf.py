@@ -94,6 +94,7 @@ def fetch_pdf(
     deadline: float = 120.0,
     allow_title_check: bool = True,
     use_cache: bool = True,
+    deep: bool = False,
     sleep: Optional[Callable[[float], None]] = None,
     registry=None,
 ) -> FetchReport:
@@ -186,7 +187,8 @@ def fetch_pdf(
         email = get_env("UNPAYWALL_EMAIL", "")
         core_api_key = get_env("CORE_API_KEY", "")
         any_resolver_candidate = False
-        for stage in resolver_chain():
+        stage_errors: list[str] = []
+        for stage in resolver_chain(deep=deep):
             if stage == "unpaywall" and not email:
                 continue
             stage_candidates = _resolve_for_stage(
@@ -196,6 +198,7 @@ def fetch_pdf(
                 email=email,
                 core_api_key=core_api_key,
                 registry=registry,
+                errors=stage_errors,
             )
             if stage_candidates:
                 any_resolver_candidate = True
@@ -212,24 +215,43 @@ def fetch_pdf(
             if stage_candidates and try_candidates(stage_candidates, seen_urls) is not None:
                 return report
 
-        if not any_resolver_candidate:
+        if stage_errors:
+            report.notes.extend(stage_errors)
+
+        if not any_resolver_candidate and not stage_errors:
             # 'no retrievable copy' and 'we never asked the one service that
             # might have had it' are very different answers, and the second is
             # fixable by the user. Saying nothing here made a missing contact
             # address look like a paywall.
             if not email:
-                report.notes = [
-                    "CORE, Europe PMC and OpenAIRE returned no open copy; "
-                    "Unpaywall was not queried because no contact address is "
-                    "configured; set one with 'paperx config set email you@example.org'"
-                ]
-            else:
-                report.notes = [
+                if deep:
+                    report.notes.append(
+                        "CORE, Europe PMC and OpenAIRE returned no open copy; "
+                        "Unpaywall was not queried because no contact address is "
+                        "configured; set one with 'paperx config set email you@example.org'"
+                    )
+                else:
+                    report.notes.append(
+                        "Unpaywall was not queried because no contact address is "
+                        "configured; set one with 'paperx config set email you@example.org'"
+                    )
+            elif deep:
+                report.notes.append(
                     "Unpaywall, CORE, Europe PMC and OpenAIRE were queried and returned no open copy"
-                ]
+                )
+            else:
+                report.notes.append(
+                    "Unpaywall was queried and returned no open copy "
+                    "(pass --deep to check CORE, Europe PMC and OpenAIRE)"
+                )
             if not report.attempts:
                 logger.info("no PDF candidates for %s", identifier)
             return report
+        if not email and stage_errors:
+            report.notes.append(
+                "Unpaywall was not queried because no contact address is "
+                "configured; set one with 'paperx config set email you@example.org'"
+            )
 
     if not candidates and not report.attempts:
         logger.info("no PDF candidates for %s", identifier)
@@ -255,7 +277,7 @@ def _fallback_doi_for(
     paper_doi = getattr(paper, "doi", "") if paper is not None else ""
     parsed_doi = parse_doi(paper_doi)
     if parsed_doi is not None:
-        return PaperId(kind=DOI, value=parsed_doi, raw=paper_doi)
+        return PaperId(kind=DOI, value=parsed_doi.value, raw=paper_doi)
     return None
 
 
@@ -267,46 +289,17 @@ def _resolve_for_stage(
     email: str,
     core_api_key: str = "",
     registry=None,
+    errors: Optional[list[str]] = None,
 ) -> list[Candidate]:
     if stage == "openaire":
-        return resolve_openaire(session, identifier, registry=registry)
+        return resolve_openaire(session, identifier, registry=registry, errors=errors)
     if stage == "core":
-        return resolve_core(session, identifier, api_key=core_api_key, registry=registry)
+        return resolve_core(session, identifier, api_key=core_api_key, registry=registry, errors=errors)
     if stage == "europepmc":
-        return resolve_europepmc(session, identifier, registry=registry)
+        return resolve_europepmc(session, identifier, registry=registry, errors=errors)
     if stage == "unpaywall":
-        return resolve_unpaywall(session, identifier, email=email, registry=registry)
+        return resolve_unpaywall(session, identifier, email=email, registry=registry, errors=errors)
     return []
-
-
-def _resolve_doi(
-    session: requests.Session,
-    identifier,
-    *,
-    email: str,
-    core_api_key: str = "",
-    registry=None,
-) -> list[Candidate]:
-    """Ask the OA resolvers for repository copies of a DOI.
-
-    Failure of any resolver is not fatal: an unreachable Unpaywall simply
-    contributes no candidates, and the report will say the chain found nothing.
-    """
-    resolved: list[Candidate] = []
-    for stage in resolver_chain():
-        resolved.extend(
-            _resolve_for_stage(
-                stage,
-                session,
-                identifier,
-                email=email,
-                core_api_key=core_api_key,
-                registry=registry,
-            )
-        )
-    if not resolved:
-        logger.debug("no OA resolver produced a candidate for %s", identifier)
-    return resolved
 
 
 def _download_one(

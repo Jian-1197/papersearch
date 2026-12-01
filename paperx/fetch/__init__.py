@@ -179,7 +179,7 @@ def ensure(
 #: Which keyword arguments each fetcher understands. Keeping this explicit is
 #: what lets 'ensure_all' take a single kwargs dict without silently dropping
 #: or mis-routing an option.
-PDF_KWARGS = frozenset({"extra_urls", "deadline", "allow_title_check", "use_cache", "sleep"})
+PDF_KWARGS = frozenset({"extra_urls", "deadline", "allow_title_check", "use_cache", "deep", "sleep"})
 LATEX_KWARGS = frozenset({"deadline", "use_cache"})
 HTML_KWARGS = frozenset({"deadline", "use_cache"})
 

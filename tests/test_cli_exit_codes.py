@@ -49,6 +49,55 @@ class TestSearchExitCodes:
         monkeypatch.setattr(commands, "search_all_sync", _clean)
         assert app.main(["search", "q", "--fail-on-source-error", "--json"]) == EXIT_OK
 
+    def test_search_forwards_merge_fuzzy_and_rejects_invalid_numeric_bounds(self, monkeypatch, capsys):
+        seen: list[dict] = []
+
+        def spy(query, sources=None, **kwargs):
+            seen.append(kwargs)
+            return SearchResult(papers=[], per_source={}, errors={}, query=query)
+
+        monkeypatch.setattr(commands, "search_all_sync", spy)
+        assert app.main(["search", "q", "--merge-fuzzy", "--json"]) == EXIT_OK
+        assert seen[0]["merge_fuzzy"] is True
+
+        for bad_argv in (
+            ["search", "q", "--timeout", "0"],
+            ["search", "q", "--timeout", "-5"],
+            ["search", "q", "--timeout", "nan"],
+            ["search", "q", "--timeout", "inf"],
+            ["search", "q", "-n", "0"],
+            ["search", "q", "-n", "-2"],
+            ["search-batch", "in.json", "-o", "out.json", "--timeout", "0"],
+            ["search-batch", "in.json", "-o", "out.json", "-n", "0"],
+            ["graph", "1706.03762", "--timeout", "0"],
+            ["graph", "1706.03762", "-n", "0"],
+            ["watch", "check", "--timeout", "-1"],
+            ["watch", "check", "-n", "0"],
+            ["tex", "1706.03762", "--offset", "-1"],
+            ["tex", "1706.03762", "--max-chars", "0"],
+            ["tex", "1706.03762", "--page", "0"],
+            ["tex", "1706.03762", "--dpi", "0"],
+            ["html", "1706.03762", "--offset", "-1"],
+            ["html", "1706.03762", "--max-chars", "0"],
+        ):
+            assert app.main(bad_argv) == EXIT_USAGE, f"expected EXIT_USAGE for {bad_argv!r}"
+        capsys.readouterr()
+
+    def test_fetch_forwards_deep_flag(self, monkeypatch):
+        seen: list[dict] = []
+
+        class _FakeResult:
+            artifacts: dict = {}
+            notes: dict = {}
+
+        def fake_ensure_all(identifier, **kwargs):
+            seen.append(kwargs)
+            return _FakeResult()
+
+        monkeypatch.setattr(commands, "ensure_all", fake_ensure_all)
+        app.main(["fetch", "10.1038/nature12373", "--pdf", "--deep", "--json"])
+        assert seen[0]["deep"] is True
+
 
 class TestSearchBatch:
     def test_partial_source_failure_exits_partial(self, monkeypatch, batch_paths):
@@ -68,6 +117,28 @@ class TestSearchBatch:
         assert saved["failed"] == 1
         assert saved["stats"]["error"] == 1
         assert saved["stats"]["ok"] == 1
+
+    def test_partial_with_papers_exits_partial_and_renders_source_details(self, monkeypatch, batch_paths, capsys):
+        from paperx.core.model import Paper
+
+        query_file, output = batch_paths
+
+        def fake(query, sources, **kwargs):
+            if query == "b":
+                return SearchResult(
+                    papers=[Paper(title="Hit", source="arxiv")],
+                    per_source={"arxiv": 1, "openalex": 0},
+                    errors={"openalex": "QuotaExhausted: resets in 3600s"},
+                    query=query,
+                )
+            return SearchResult(papers=[Paper(title="Ok", source="arxiv")], per_source={"arxiv": 1}, errors={}, query=query)
+
+        monkeypatch.setattr(search_batch, "search_all_sync", fake)
+        assert app.main(["search-batch", str(query_file), "-o", str(output)]) == EXIT_PARTIAL
+        captured = capsys.readouterr()
+        assert "2 queries: 1 ok, 1 partial, 0 cached, 0 failed" in captured.out
+        assert "q002: openalex: QuotaExhausted: resets in 3600s" in captured.err
+        assert "one or more sources failed" not in captured.err
 
     def test_successful_run_then_resume(self, monkeypatch, batch_paths):
         query_file, output = batch_paths

@@ -160,7 +160,7 @@ class TestExecution:
         assert payload["failed"] == payload["stats"]["failed"] == 1
         assert payload["stats"]["completed"] == 3
 
-    def test_source_failure_is_not_empty_success_and_keeps_diagnostics(self, tmp_path: Path):
+    def test_partial_source_failure_keeps_results_and_diagnostics(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", ["one"])
 
         def fake_search(query, sources, **kwargs):
@@ -173,13 +173,36 @@ class TestExecution:
 
         payload = run_batch(path, tmp_path / "out.json", search_fn=fake_search)
         entry = payload["queries"][0]
-        assert entry["status"] == "error"
+        assert entry["status"] == "partial"
+        assert entry["error"] is None
         assert len(entry["papers"]) == 1
         assert entry["errors"] == {"crossref": "TimeoutError: timed out"}
-        assert payload["failed"] == 1
+        assert payload["failed"] == 0
+        assert payload["stats"]["partial"] == 1
+        assert payload["stats"]["error"] == 0
         assert payload["source_errors"] == {"q001": entry["errors"]}
         assert payload["stats"]["papers"] == 1
         assert payload["stats"]["source_errors"] == 1
+
+    def test_empty_source_failure_is_marked_error_and_failed(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one"])
+
+        def fake_search(query, sources, **kwargs):
+            return SearchResult(
+                papers=[],
+                per_source={"arxiv": 0, "crossref": 0},
+                errors={"crossref": "TimeoutError: timed out"},
+                query=query,
+            )
+
+        payload = run_batch(path, tmp_path / "out.json", search_fn=fake_search)
+        entry = payload["queries"][0]
+        assert entry["status"] == "error"
+        assert entry["error"] == "one or more sources failed"
+        assert payload["failed"] == 1
+        assert payload["stats"]["error"] == 1
+        assert payload["stats"]["partial"] == 0
+        assert payload["source_errors"] == {"q001": entry["errors"]}
 
 
 class TestResume:
@@ -236,7 +259,7 @@ class TestResume:
         assert [entry["status"] for entry in resumed["queries"]] == ["ok", "cached"]
         assert resumed["failed"] == 0
 
-    def test_source_error_is_also_retried(self, tmp_path: Path):
+    def test_source_error_with_zero_papers_is_retried(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", ["one"])
         output = tmp_path / "out.json"
         calls = []
@@ -249,6 +272,31 @@ class TestResume:
         resumed = run_batch(path, output, search_fn=lambda *args, **kwargs: result("one"))
         assert calls == ["one"]
         assert resumed["queries"][0]["status"] == "ok"
+
+    def test_partial_is_cached_across_resumes_and_preserves_source_errors(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", ["one"])
+        output = tmp_path / "out.json"
+        calls = []
+
+        def partial(query, sources, **kwargs):
+            calls.append(query)
+            return SearchResult(
+                papers=[Paper(title="partial hit", source="arxiv")],
+                per_source={"arxiv": 1, "openalex": 0},
+                errors={"openalex": "QuotaExhausted: quota exhausted"},
+                query=query,
+            )
+
+        first = run_batch(path, output, search_fn=partial)
+        second = run_batch(path, output, search_fn=partial)
+        third = run_batch(path, output, search_fn=partial)
+        assert calls == ["one"]
+        assert first["queries"][0]["status"] == "partial"
+        assert second["queries"][0]["status"] == "cached"
+        assert third["queries"][0]["status"] == "cached"
+        assert second["failed"] == 0
+        assert second["stats"]["cached"] == 1
+        assert second["source_errors"] == {"q001": {"openalex": "QuotaExhausted: quota exhausted"}}
 
     def test_global_config_mismatch_forces_new_search(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", ["one"])
@@ -279,6 +327,27 @@ class TestResume:
         write_input(path, [{"query": "one", "limit": 3}])
         run_batch(path, output, search_fn=fake_search)
         assert calls == [2, 3]
+
+    def test_changed_timeout_does_not_invalidate_cache_or_resume(self, tmp_path: Path):
+        path = write_input(tmp_path / "queries.json", [{"id": "q1", "query": "one", "timeout": 25}])
+        output = tmp_path / "out.json"
+        calls: list[float] = []
+
+        def fake_search(query, sources, **kwargs):
+            calls.append(kwargs["timeout"])
+            return result(query)
+
+        first = run_batch(path, output, timeout=25.0, search_fn=fake_search)
+        assert calls == [25.0]
+        assert first["queries"][0]["timeout"] if "timeout" in first["queries"][0] else first["queries"][0]["options"]["timeout"] == 25.0
+
+        # Change both global default timeout and per-item timeout -> cache still hits!
+        write_input(path, [{"id": "q1", "query": "one", "timeout": 60}])
+        resumed = run_batch(path, output, timeout=45.0, search_fn=fake_search)
+        assert calls == [25.0]
+        assert first["config_fingerprint"] == resumed["config_fingerprint"]
+        assert resumed["config"]["timeout"] == 45.0
+        assert resumed["queries"][0]["status"] == "cached"
 
     def test_changed_query_with_same_id_does_not_reuse_cache(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", [{"id": "x", "query": "old"}])

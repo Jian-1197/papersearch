@@ -171,7 +171,7 @@ class TestDedupe:
             references=["W1", "W2"],
             extra={"pub_type": "inproceedings", "pages": "6000-6010"},
         )
-        merged = dedupe([arx, acm])
+        merged = dedupe([arx, acm], merge_fuzzy=True)
         assert len(merged) == 1
         winner = merged[0]
         assert winner.source == "arxiv"
@@ -206,7 +206,7 @@ class TestDedupe:
             venue="SIGMOD 2024",
             extra={"pub_type": "inproceedings"},
         )
-        merged = dedupe([oa_preprint, cr])
+        merged = dedupe([oa_preprint, cr], merge_fuzzy=True)
         assert len(merged) == 1
         assert merged[0].doi == "10.1145/12345"
         assert merged[0].venue == "SIGMOD 2024"
@@ -326,7 +326,7 @@ class TestDedupe:
             authors=["Wei Zhang"],
             citations=99,
         )
-        merged = dedupe([conf, journal, copy])
+        merged = dedupe([conf, journal, copy], merge_fuzzy=True)
         assert len(merged) == 3
         assert [p.source for p in merged] == ["acm", "crossref", "europepmc"]
         assert "sources" not in merged[0].extra
@@ -366,7 +366,7 @@ class TestDedupe:
             source="europepmc",
             authors=["Wei Zhang"],
         )
-        merged = dedupe([conf, journal, oa_conf, s2_journal, copy])
+        merged = dedupe([conf, journal, oa_conf, s2_journal, copy], merge_fuzzy=True)
         assert len(merged) == 3
         by_source = {p.source: p for p in merged}
         assert by_source["acm"].extra["sources"] == ["acm", "openalex"]
@@ -380,7 +380,7 @@ class TestDedupe:
         b = Paper(title="Same Title", source="crossref", authors=["Wei Zhang"], doi="10.1109/222222")
         c = Paper(title="Same Title", source="openalex", authors=["Wei Zhang"], doi="10.1145/111111")
         with caplog.at_level(logging.DEBUG, logger="paperx.core.model"):
-            dedupe([a, b, c])
+            dedupe([a, b, c], merge_fuzzy=True)
         messages = [rec.getMessage() for rec in caplog.records]
         assert any("publisher DOI conflict" in msg for msg in messages)
         assert any("merged openalex" in msg for msg in messages)
@@ -411,11 +411,11 @@ class TestDedupe:
             extra={"crossref_type": "posted-content", "pub_type": "preprint"},
         )
 
-        merged_with_oa = dedupe([arx, oa, cr_posted])
+        merged_with_oa = dedupe([arx, oa, cr_posted], merge_fuzzy=True)
         assert len(merged_with_oa) == 1
         assert merged_with_oa[0].doi == "10.48550/arxiv.1706.03762"
 
-        merged_without_oa = dedupe([arx, cr_posted])
+        merged_without_oa = dedupe([arx, cr_posted], merge_fuzzy=True)
         assert len(merged_without_oa) == 1
         assert merged_without_oa[0].doi == ""
 
@@ -435,168 +435,66 @@ class TestDedupe:
             doi="10.1101/2024.01.01.123456",
             extra={"crossref_type": "posted-content", "pub_type": "preprint"},
         )
-        merged = dedupe([epmc, cr_biorxiv])
+        merged = dedupe([epmc, cr_biorxiv], merge_fuzzy=True)
         assert len(merged) == 1
         assert merged[0].doi == "10.1101/2024.01.01.123456"
 
-    def test_reordered_authors_merge_on_same_title(self):
-        openreview = Paper(
-            title="Neighborhood Attention Transformer",
-            source="openreview",
-            paper_id="or123",
-            authors=["Ali Hassani", "Steven Walton", "Humphrey Shi"],
-            venue="CVPR 2023",
-        )
-        core = Paper(
-            title="Neighborhood Attention Transformer",
-            source="core",
-            paper_id="core456",
-            authors=["Humphrey Shi", "Ali Hassani"],
-            citations=42,
-        )
-        merged = dedupe([openreview, core])
-        assert len(merged) == 1
-        assert merged[0].source == "openreview"
-        assert merged[0].citations == 42
-        assert merged[0].extra["sources"] == ["openreview", "core"]
-
-    def test_specific_title_merges_when_one_side_lacks_authors_in_either_order(self):
+    def test_default_dedupe_uses_hard_ids_only_and_avoids_core_pmid_collision(self):
+        # Same title + author without a shared hard ID stays separate by default.
         or_rec = Paper(
-            title="A Transformer with Stack Attention",
+            title="Attention Is All You Need",
             source="openreview",
             paper_id="or1",
-            authors=["Jane Doe", "John Smith"],
-            venue="ICLR 2024",
+            authors=["Ashish Vaswani"],
         )
-        core_no_authors = Paper(
-            title="A Transformer with Stack Attention",
+        core_rec = Paper(
+            title="Attention Is All You Need",
             source="core",
-            paper_id="core1",
-            authors=[],
-            citations=15,
+            paper_id="12345678",
+            authors=["Ashish Vaswani"],
         )
-        merged_or_first = dedupe([or_rec, core_no_authors])
-        assert len(merged_or_first) == 1
-        assert merged_or_first[0].authors == ["Jane Doe", "John Smith"]
-        assert merged_or_first[0].citations == 15
+        assert len(dedupe([or_rec, core_rec])) == 2
+        assert len(dedupe([or_rec, core_rec], merge_fuzzy=True)) == 1
 
-        merged_core_first = dedupe([core_no_authors, or_rec])
-        assert len(merged_core_first) == 1
-        assert merged_core_first[0].authors == ["Jane Doe", "John Smith"]
-        assert merged_core_first[0].venue == "ICLR 2024"
-
-    def test_short_generic_title_with_missing_authors_does_not_merge(self):
-        a = Paper(title="Introduction", source="openreview", authors=["Alice Wang"])
-        b = Paper(title="Introduction", source="core", authors=[])
-        assert len(dedupe([a, b])) == 2
-
-    def test_disjoint_authors_same_title_stay_separate_and_block_authorless_copy(self):
-        a = Paper(title="Robust Optimization Methods", source="openreview", authors=["Alice Wang"])
-        b = Paper(title="Robust Optimization Methods", source="core", authors=["Bob Miller"])
-        c = Paper(title="Robust Optimization Methods", source="europepmc", authors=[])
-        merged = dedupe([a, b, c])
-        assert len(merged) == 3
-
-        # Even if authorless came first, once two disjoint-authored papers appear,
-        # the third disjoint one stays separate (and after ambiguity no further authorless merges).
-        merged_rev = dedupe([c, a, b])
-        assert len(merged_rev) == 2
-        assert {p.source for p in merged_rev} == {"europepmc", "core"}
-
-    def test_single_shared_non_first_surname_across_years_or_venues_does_not_merge(self):
-        miccai = Paper(
-            title="Self-Supervised Medical Image Registration",
-            source="openreview",
-            paper_id="or-2018",
-            authors=["Alice Chen", "Ming Li", "Wei Zhang"],
-            venue="MICCAI 2018",
-            published_date=date(2018, 9, 1),
-        )
-        tmi = Paper(
-            title="Self-Supervised Medical Image Registration",
-            source="core",
-            paper_id="core-2024",
-            authors=["Bob Wang", "Ming Li", "Hong Liu"],
-            venue="IEEE TMI 2024",
-            published_date=date(2024, 3, 15),
-        )
-        authorless = Paper(
-            title="Self-Supervised Medical Image Registration",
+        # PMID, PMCID and OpenAlex W-ID merge cleanly across sources.
+        epmc_med = Paper(
+            title="Bio Paper",
             source="europepmc",
-            paper_id="epmc-1",
-            authors=[],
+            paper_id="PMID:12345678",
+            extra={"pmcid": "PMC9999999"},
         )
-        assert len(dedupe([miccai, tmi, authorless])) == 3
+        epmc_pmc = Paper(
+            title="Bio Paper",
+            source="europepmc",
+            paper_id="PMC9999999",
+            extra={"pmid": "12345678"},
+            citations=25,
+        )
+        # Bare numeric CORE ID must NOT collide with PMID:12345678.
+        core_numeric = Paper(
+            title="Unrelated Core Paper",
+            source="core",
+            paper_id="12345678",
+        )
+        merged_bio = dedupe([epmc_med, epmc_pmc, core_numeric])
+        assert len(merged_bio) == 2
+        assert merged_bio[0].citations == 25
 
-        # Even without years and with only 2 authors each, 1 shared non-first
-        # surname is insufficient to merge two papers with distinct first authors.
-        two_a = Paper(
-            title="Self-Supervised Medical Image Registration",
-            source="openreview",
-            authors=["Alice Chen", "Ming Li"],
+        # OpenAlex W-ID merges with extra.openalex_id.
+        oa_a = Paper(title="Graph Study", source="openalex", paper_id="W2741809807")
+        oa_b = Paper(
+            title="Graph Study (Extended)",
+            source="crossref",
+            paper_id="10.1/x",
+            extra={"openalex_id": "W2741809807"},
+            citations=88,
         )
-        two_b = Paper(
-            title="Self-Supervised Medical Image Registration",
-            source="core",
-            authors=["Bob Wang", "Ming Li"],
-        )
-        assert len(dedupe([two_a, two_b])) == 2
+        merged_oa = dedupe([oa_a, oa_b])
+        assert len(merged_oa) == 1
+        assert merged_oa[0].citations == 88
 
-    def test_short_generic_title_sharing_surname_does_not_merge(self):
-        a = Paper(
-            title="Deep Learning",
-            source="openreview",
-            authors=["Alice Chen", "Ming Li"],
-        )
-        b = Paper(
-            title="Deep Learning",
-            source="core",
-            authors=["Bob Wang", "Ming Li"],
-        )
-        c = Paper(
-            title="Deep Learning",
-            source="zenodo",
-            authors=["Ming Li", "Alice Chen"],
-        )
-        assert len(dedupe([a, b])) == 2
-        assert len(dedupe([a, c])) == 2
-
-    def test_reordered_authors_respect_year_proximity(self):
-        preprint_2022 = Paper(
-            title="Neighborhood Attention Transformer",
-            source="openreview",
-            paper_id="or-22",
-            authors=["Ali Hassani", "Steven Walton", "Humphrey Shi"],
-            published_date=date(2022, 4, 1),
-        )
-        journal_2023 = Paper(
-            title="Neighborhood Attention Transformer",
-            source="core",
-            paper_id="core-23",
-            authors=["Humphrey Shi", "Ali Hassani"],
-            published_date=date(2023, 6, 1),
-        )
-        unrelated_2026 = Paper(
-            title="Neighborhood Attention Transformer",
-            source="core",
-            paper_id="core-26",
-            authors=["Humphrey Shi", "Ali Hassani"],
-            published_date=date(2026, 1, 1),
-        )
-        assert len(dedupe([preprint_2022, journal_2023])) == 1
-        assert len(dedupe([preprint_2022, unrelated_2026])) == 2
-
-    def test_authorless_fallback_respects_year_proximity(self):
-        old = Paper(
-            title="A Transformer with Stack Attention",
-            source="openreview",
-            authors=["Jane Doe", "John Smith"],
-            venue="ICLR 2018",
-        )
-        later_authorless = Paper(
-            title="A Transformer with Stack Attention",
-            source="core",
-            authors=[],
-            published_date=date(2024, 5, 1),
-        )
-        assert len(dedupe([old, later_authorless])) == 2
+    def test_merge_fuzzy_requires_non_empty_first_author_surname(self):
+        a = Paper(title="Same Specific Title Here", source="openreview", authors=[])
+        b = Paper(title="Same Specific Title Here", source="core", authors=["Jane Doe"])
+        c = Paper(title="Same Specific Title Here", source="europepmc", authors=[])
+        assert len(dedupe([a, b, c], merge_fuzzy=True)) == 3

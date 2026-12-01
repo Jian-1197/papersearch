@@ -162,7 +162,12 @@ def _normalise_doi_value(raw: str) -> str:
 
 
 def resolve_openaire(
-    session, identifier: PaperId, *, timeout: float = DEFAULT_TIMEOUT, registry=None
+    session,
+    identifier: PaperId,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    registry=None,
+    errors: Optional[list[str]] = None,
 ) -> list[Candidate]:
     """Ask OpenAIRE for repository copies of a DOI.
 
@@ -181,8 +186,12 @@ def resolve_openaire(
         )
     except Exception as exc:
         logger.debug("openaire lookup failed for %s: %s", identifier.value, exc)
+        if errors is not None:
+            errors.append(f"openaire: {exc}")
         return []
     if response.status_code != 200:
+        if errors is not None and response.status_code != 404:
+            errors.append(f"openaire: HTTP {response.status_code}")
         return []
     try:
         payload = response.json()
@@ -198,6 +207,7 @@ def resolve_core(
     api_key: str = "",
     timeout: float = DEFAULT_TIMEOUT,
     registry=None,
+    errors: Optional[list[str]] = None,
 ) -> list[Candidate]:
     """Ask CORE v3 for OA repository copies of a DOI."""
     if identifier.kind != DOI:
@@ -234,8 +244,12 @@ def resolve_core(
                     session_headers["Authorization"] = removed
     except Exception as exc:
         logger.debug("core lookup failed for %s: %s", identifier.value, exc)
+        if errors is not None:
+            errors.append(f"core: {exc}")
         return []
     if response.status_code != 200:
+        if errors is not None and response.status_code != 404:
+            errors.append(f"core: HTTP {response.status_code}")
         return []
     try:
         payload = response.json()
@@ -282,6 +296,7 @@ def resolve_europepmc(
     *,
     timeout: float = DEFAULT_TIMEOUT,
     registry=None,
+    errors: Optional[list[str]] = None,
 ) -> list[Candidate]:
     """Ask Europe PMC for OA PDF links and PMCIDs matching a DOI."""
     if identifier.kind != DOI:
@@ -289,7 +304,7 @@ def resolve_europepmc(
     params: dict[str, str | int] = {
         "query": f'DOI:"{identifier.value}"',
         "format": "json",
-        "resultType": "core",
+        "resultType": "lite",
         "pageSize": 3,
     }
     try:
@@ -302,8 +317,12 @@ def resolve_europepmc(
         )
     except Exception as exc:
         logger.debug("europepmc lookup failed for %s: %s", identifier.value, exc)
+        if errors is not None:
+            errors.append(f"europepmc: {exc}")
         return []
     if response.status_code != 200:
+        if errors is not None and response.status_code != 404:
+            errors.append(f"europepmc: HTTP {response.status_code}")
         return []
     try:
         payload = response.json()
@@ -358,7 +377,13 @@ def resolve_europepmc(
 
 
 def resolve_unpaywall(
-    session, identifier: PaperId, *, email: str = "", timeout: float = DEFAULT_TIMEOUT, registry=None
+    session,
+    identifier: PaperId,
+    *,
+    email: str = "",
+    timeout: float = DEFAULT_TIMEOUT,
+    registry=None,
+    errors: Optional[list[str]] = None,
 ) -> list[Candidate]:
     """Ask Unpaywall for the best OA location of a DOI.
 
@@ -381,8 +406,12 @@ def resolve_unpaywall(
         )
     except Exception as exc:
         logger.debug("unpaywall lookup failed for %s: %s", identifier.value, exc)
+        if errors is not None:
+            errors.append(f"unpaywall: {exc}")
         return []
     if response.status_code != 200:
+        if errors is not None and response.status_code != 404:
+            errors.append(f"unpaywall: HTTP {response.status_code}")
         return []
     try:
         payload = response.json()
@@ -436,6 +465,8 @@ def _urls_from_blob(payload, identifier: PaperId, origin: str) -> list[Candidate
     return [Candidate(url=url, origin=origin, identifier=identifier) for url in dict.fromkeys(found)]
 
 
-def resolver_chain() -> tuple[str, ...]:
+def resolver_chain(*, deep: bool = False) -> tuple[str, ...]:
     """Names of the resolvers, in the order 'ensure' should consult them."""
-    return ("unpaywall", "core", "europepmc", "openaire")
+    if deep:
+        return ("unpaywall", "core", "europepmc", "openaire")
+    return ("unpaywall",)

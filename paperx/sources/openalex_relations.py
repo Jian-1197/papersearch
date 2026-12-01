@@ -39,6 +39,8 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests
 
+from ..core.http import QuotaExhausted, classify_rate_limit
+
 
 class OpenAlexRelationError(RuntimeError):
     """An upstream failure, distinct from a successful empty relationship set."""
@@ -125,6 +127,8 @@ class _Budget:
                     timeout=min(10.0, remaining),
                     allow_redirects=False,
                 )
+            except QuotaExhausted as exc:
+                raise OpenAlexRelationError(f"OpenAlex {exc}") from exc
             except requests.RequestException as exc:
                 raise OpenAlexRelationError(
                     "OpenAlex lookup failed: network/timeout error"
@@ -148,6 +152,13 @@ class _Budget:
                     continue
                 if response.status_code == 404:
                     raise OpenAlexRelationError("OpenAlex work was not found (HTTP 404)")
+                if response.status_code == 429:
+                    quota = classify_rate_limit(response)
+                    if quota is not None:
+                        record = getattr(searcher, "_record_quota", None)
+                        if callable(record):
+                            record(quota)
+                        raise OpenAlexRelationError(f"OpenAlex {quota}")
                 if response.status_code != 200:
                     # Never echo response bodies or URLs: they can carry a key.
                     raise OpenAlexRelationError(

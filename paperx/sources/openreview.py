@@ -73,8 +73,10 @@ class OpenReviewSearcher(BaseSource):
                 params=params,
                 allow_redirects=False,
             )
+        except requests.Timeout:
+            raise OpenReviewError("OpenReview request timed out") from None
         except requests.RequestException:
-            raise OpenReviewError("OpenReview request failed (network or timeout)") from None
+            raise OpenReviewError("OpenReview network request failed") from None
         if response.status_code in {401, 403}:
             body = getattr(response, "text", "") or ""
             if "ChallengeRequiredError" in body:

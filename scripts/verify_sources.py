@@ -169,12 +169,11 @@ class FakeResponse:
         headers: dict[str, str] | None = None,
     ) -> None:
         self.status_code = status_code
-        self.headers = dict(headers or {})
+        self.headers: dict[str, str] = dict(headers or {})
         self.content = content.encode("utf-8") if isinstance(content, str) else content
         self._json_data = json_data
         self.text = text if text is not None else self.content.decode("utf-8", "replace")
         self.url = url
-        self.headers: dict[str, str] = {}
 
     def json(self) -> Any:
         if self._json_data is None:
@@ -554,9 +553,9 @@ def test_shared_retry() -> None:
 
     # A Retry-After header is honoured, and is still clamped by the maximum.
     connector, _, session = wire(
-        EuropePMCSearcher,
+        CrossRefSearcher,
         FakeResponse(429, b"", json_data=None),
-        FakeResponse(200, json_data=EUROPEPMC_JSON),
+        FakeResponse(200, json_data=CROSSREF_JSON),
     )
     connector.session._repeat_last = False
     sleeps: list[float] = []
@@ -653,9 +652,17 @@ def test_arxiv() -> None:
     # -- query construction
     eq("bare word is prefixed", ArxivSearcher._build_search_query("transformer"), "all:transformer")
     eq(
-        "multi-word prose combines phrase and ANDed terms",
+        "multi-word prose starts with exact phrase",
         ArxivSearcher._build_search_query("graph neural nets"),
-        'all:"graph neural nets" OR (all:graph AND all:neural AND all:nets)',
+        'all:"graph neural nets"',
+    )
+    eq(
+        "multi-word prose fallback ladder",
+        ArxivSearcher._build_search_queries("the impact of climate change on agriculture"),
+        (
+            'all:"the impact of climate change on agriculture"',
+            "all:impact AND all:climate AND all:change AND all:agriculture",
+        ),
     )
     eq("field prefix passes through", ArxivSearcher._build_search_query("ti:attention"), "ti:attention")
     eq("boolean passes through", ArxivSearcher._build_search_query("foo AND bar"), "foo AND bar")
@@ -663,12 +670,12 @@ def test_arxiv() -> None:
     eq(
         "whitespace is normalised",
         ArxivSearcher._build_search_query("  foo   bar  "),
-        'all:"foo bar" OR (all:foo AND all:bar)',
+        'all:"foo bar"',
     )
     eq(
-        "stopwords are stripped from natural language queries",
+        "natural language phrase keeps all words",
         ArxivSearcher._build_search_query("a survey of graph neural networks"),
-        'all:"a survey of graph neural networks" OR (all:survey AND all:graph AND all:neural AND all:networks)',
+        'all:"a survey of graph neural networks"',
     )
 
     # -- soft rate limit: HTTP 200 whose body says "Rate exceeded."
@@ -1092,6 +1099,17 @@ def test_relations() -> None:
             check(f"refuses {why}", "redirect" in str(exc).lower(), str(exc))
         else:
             check(f"refuses {why}", False, "no exception")
+
+    # -- a valid safe redirect is actually followed via Location header
+    connector, _, session = wire(
+        OpenAlexSearcher,
+        Redirect("https://api.openalex.org/works/W2741809807"),
+        FakeResponse(200, json_data=seed),
+        FakeResponse(200, json_data=page),
+    )
+    redirected = related_works(connector, "10.1038/nature12373", "cites", max_results=5)
+    eq("safe redirect resolves seed work", redirected["work_id"], "W2741809807")
+    eq("safe redirect takes 3 requests", session.call_count, 3)
 
     # -- a 404 is "not found", not "no citations"
     connector, _, _ = wire(OpenAlexSearcher, FakeResponse(404, b""))

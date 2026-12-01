@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..core.config import DEFAULT_SOURCES
+from ..core.http import status_map_from_errors
 from ..core.ids import ARXIV, DOI, OPENALEX, UNKNOWN, canonicalize_arxiv_alias, parse_id
 from ..core.model import SORT_CHOICES, postprocess_papers
 from ..core.store import HTML, LATEX, PDF, Store
@@ -102,6 +103,9 @@ def cmd_search(args: Any) -> Outcome:
         except ValueError as exc:
             raise SystemExit(_usage(str(exc)))
 
+    if getattr(args, "merge_fuzzy", False):
+        kwargs["merge_fuzzy"] = True
+
     result: SearchResult = search_all_sync(
         args.query,
         names or None,
@@ -116,12 +120,18 @@ def cmd_search(args: Any) -> Outcome:
         min_citations=min_citations,
     )
     records = [paper.to_dict() for paper in papers]
+    source_status = (
+        dict(result.source_status)
+        if getattr(result, "source_status", None)
+        else status_map_from_errors(result.errors)
+    )
     payload = {
         "query": result.query,
         "count": len(papers),
         "papers": project_many(records, fields),
         "per_source": result.per_source,
         "errors": result.errors,
+        "source_status": source_status,
     }
     if fields:
         # The renderer needs to know which columns to draw, but '_fields' is
@@ -211,11 +221,15 @@ def cmd_fetch(args: Any) -> Outcome:
             exit_code=EXIT_NOT_FOUND,
         )
 
+    fetch_kwargs: dict[str, Any] = {"use_cache": not args.force}
+    if getattr(args, "deep", False):
+        fetch_kwargs["deep"] = True
+
     result = ensure_all(
         identifier,
         store=store,
         kinds=wanted,
-        use_cache=not args.force,
+        **fetch_kwargs,
     )
 
     payload = {
@@ -928,6 +942,7 @@ def cmd_config(args: Any) -> Outcome:
         except KeyError as exc:
             raise SystemExit(_usage(str(exc.args[0] if exc.args else exc)))
         key = args.key.strip().lower().replace("-", "_")
+        _invalidate_quota_for_config_key(key)
         display_value = mask_secret(args.value) if is_secret_key(key) else args.value
         return Outcome(
             payload={"path": str(path), "key": key, "value": display_value},
@@ -938,7 +953,29 @@ def cmd_config(args: Any) -> Outcome:
         if not args.key:
             raise SystemExit(_usage("config unset needs a key"))
         key = args.key.strip().lower().replace("-", "_")
+        if key in {"quota", "quota_cache"}:
+            from ..core.quota import QuotaCache
+
+            removed = QuotaCache().clear()
+            return Outcome(
+                payload={"key": key, "removed": removed},
+                kind="config-unset",
+                exit_code=EXIT_OK if removed else EXIT_NOT_FOUND,
+            )
+        if key.endswith("_quota"):
+            source_name = key[: -len("_quota")]
+            if source_name in SOURCES:
+                from ..core.quota import QuotaCache
+
+                removed = QuotaCache().clear(source_name)
+                return Outcome(
+                    payload={"key": key, "removed": removed},
+                    kind="config-unset",
+                    exit_code=EXIT_OK if removed else EXIT_NOT_FOUND,
+                )
         removed = unset_value(args.key)
+        if removed:
+            _invalidate_quota_for_config_key(key)
         return Outcome(
             payload={"key": key, "removed": removed},
             kind="config-unset",
@@ -964,6 +1001,27 @@ def cmd_config(args: Any) -> Outcome:
         return Outcome(payload={"key": key, "value": display_value}, kind="config-get")
 
     raise SystemExit(_usage(f"unknown config action {args.action!r}"))
+
+
+_QUOTA_SOURCES_FOR_CONFIG_KEY: dict[str, tuple[str, ...]] = {
+    "email": ("openalex", "crossref", "acm"),
+    "openalex_email": ("openalex",),
+    "openalex_api_key": ("openalex",),
+    "crossref_email": ("crossref", "acm"),
+    "core_api_key": ("core",),
+    "zenodo_access_token": ("zenodo",),
+}
+
+
+def _invalidate_quota_for_config_key(key: str) -> None:
+    targets = _QUOTA_SOURCES_FOR_CONFIG_KEY.get(key)
+    if not targets:
+        return
+    from ..core.quota import QuotaCache
+
+    cache = QuotaCache()
+    for name in targets:
+        cache.clear(name)
 
 
 # -- store -----------------------------------------------------------------

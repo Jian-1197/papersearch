@@ -46,7 +46,7 @@ arXiv / DOI / OpenReview / PMID / PMCID / OpenAlex 统一解析为 `PaperId`：
 
 ### 跨源去重与合并（`core/model.py`）
 
-- 跨源合流使用**多键等价（`identity_keys()`）**：同时索引正式 DOI、arXiv stem（含 DataCite arXiv DOI）以及「归一化标题 + 第一作者姓氏（兼容 `Family, Given` 与去重音）」，解决 arXiv 无 DOI 而 ACM/Crossref 有 DOI 时无法合流的问题；若两条记录携带**不同正式出版商 DOI**，拒绝仅凭标题合并（避免混淆会议版与期刊扩展版）。
+- 跨源合流默认采用**硬标识符精确合并（`identity_keys(include_title=False)`）**：仅按正式 DOI、arXiv stem（含 DataCite arXiv DOI）、显式 PMID（避免与 CORE 纯数字 ID 冲突）、PMCID 与 OpenAlex W-ID 合并；传入 `--merge-fuzzy` 时额外启用轻量「归一化完整标题 + 非空第一作者姓氏」匹配（不同正式出版商 DOI 仍拒绝合并）。
 - 8 个默认源按优先级排序（`arxiv, openreview, acm, europepmc, openalex, crossref, core, zenodo`），合并采用 **Merge-Enrich**：主身份与 `pdf_url` 遵循 first-wins（优先保住 arXiv 原生 ID 与直链），同时吸收低优先级源提供的正式 `doi`、`venue`、卷期页码、`citations`、`references` 等书目字段，并在 `extra.sources` 记录合流来源。
 
 ### 引用解析与规范 BibTeX（`cite.py`）
@@ -107,10 +107,10 @@ arXiv 的 LaTeXML 渲染补足了纯 LaTeX 源码难以低成本表达的三类�
 
 ### 429 分类与防雪崩重试（`core/http.py`、`sources/base.py`）
 
-- **区分瞬时限速与额度耗尽**：收到 429 时检查 `X-RateLimit-Reset` 或超长 `Retry-After`；确认为额度耗尽时抛出 `QuotaExhausted` 立即失败并说明恢复时间，避免无意义重试加剧封禁；瞬时限速才执行指数退避重试。
+- **区分瞬时限速与额度耗尽**：收到 429 时检查 `X-RateLimit-Reset` 或超长 `Retry-After`；确认为额度耗尽时抛出 `QuotaExhausted` 立即失败并说明恢复时间，同时按凭证作用域将冷却窗口原子写入 `~/.paperx/quota.json`（冷却期内直接跳过并发出 `skipped:` 提示，可用 `paperx config unset quota` 或更新 key 清除）；瞬时限速才执行指数退避重试。
 - **20% 向下抖动（jitter）**：避免多线程同时触发 429 后在同一时刻集体重试造成惊群。
 - **CORE 429 退避与配额提示**：遇 429/5xx 时按退避策略最多重试 3 次（含 20% 抖动并受总预算控制）；失败时结合是否配置 `CORE_API_KEY` 给出配额提示，遇 401/403 则自动剥离失效 key 降级匿名重试一次。
-- **守护线程超时**：`search_all` 使用私有 daemon 线程池执行同步连接器，单源超时不会拖住进程退出；单源失败默认进入 `errors`/`warnings`（退出码 `0`），脚本需要严格模式时显式传 `--fail-on-source-error`（退出码 `3`）。
+- **守护线程超时与源状态分级**：`search_all` 使用私有 daemon 线程池执行同步连接器，单源超时不会拖住进程退出；源级失败归入 `errors` 与结构化 `source_status`（`quota` / `timeout` / `network` / `http_4xx` / `http_5xx` / `unknown`），表格显示分级标签与底部汇总，单源失败默认退出码 `0`（传 `--fail-on-source-error` 时退 `3`）。
 
 ---
 
@@ -124,7 +124,7 @@ arXiv 的 LaTeXML 渲染补足了纯 LaTeX 源码难以低成本表达的三类�
 
 ### PDF 候选链与防错检（`fetch/fallback.py`、`fetch/verify.py`）
 
-- 候选顺序：标识符原生直链（arXiv / PMCID）→ 元数据 `pdf_url` → 按阶段懒解析 OA 回退链（Unpaywall（需配置 `email`）→ CORE → Europe PMC → OpenAIRE，单阶段查询超时 8.0s）；即使直链或 `paper.pdf_url` 下载失败（如 403/503），对带有 DOI 的条目（含 `10.48550/arXiv.*`）仍会继续回退到 OA 解析链，并在任一阶段命中有效 PDF 即停止。
+- 候选顺序：标识符原生直链（arXiv / PMCID）→ 元数据 `pdf_url` → Unpaywall（需配置 `email`）；传入 `--deep` 时才按阶段懒解析 `CORE → Europe PMC (lite) → OpenAIRE`（单阶段查询超时 8.0s），并在解析器遇 403/超时/网络异常时于 `notes` 中如实报告失败原因而非误报“无开放版本”。
 - **魔数校验**：拦截返回 HTTP 200 却是 HTML 登录/付费墙页的伪 PDF；同时 `fetch --json` 的 `format` 字段以实际字节魔数判定（纠正 arXiv 对部分早期论文 `/e-print/` 直接返回 PDF 却被标作 latex 的现象）。
 - **非对称标题相似度校验**：包含度按参考标题（左侧）token 计分，既容忍仓储元数据追加副标题，又防止单向片段误判；`--force` 重取时自动回填索引中记录的旧标题做防篡改比对。
 

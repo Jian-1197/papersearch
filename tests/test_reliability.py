@@ -19,9 +19,11 @@ from paperx.core.http import (
     LONG_RETRY_AFTER,
     QuotaExhausted,
     classify_rate_limit,
+    classify_source_error,
     quota_reset,
     retry_after,
 )
+from paperx.core.quota import MAX_QUOTA_TTL_SECONDS, QuotaCache
 from paperx.core.ratelimit import RateLimiterRegistry, backoff_delay, default_registry
 
 
@@ -192,13 +194,19 @@ class TestLayering:
         import subprocess as _  # noqa: F401  - see note below
         import sys
 
-        for name in list(sys.modules):
-            if name.startswith("paperx."):
+        saved = {name: mod for name, mod in sys.modules.items() if name == "paperx" or name.startswith("paperx.")}
+        try:
+            for name in list(saved):
                 del sys.modules[name]
-        import paperx.fetch  # noqa: F401
+            import paperx.fetch  # noqa: F401
 
-        loaded = [name for name in sys.modules if name.startswith("paperx.sources")]
-        assert not loaded, f"fetch must not import sources, got {loaded}"
+            loaded = [name for name in sys.modules if name.startswith("paperx.sources")]
+            assert not loaded, f"fetch must not import sources, got {loaded}"
+        finally:
+            for name in list(sys.modules):
+                if name == "paperx" or name.startswith("paperx."):
+                    del sys.modules[name]
+            sys.modules.update(saved)
 
     def test_core_http_is_dependency_free(self):
         """core.http must not import a third-party package.
@@ -223,3 +231,123 @@ class TestLayering:
                 imported.add(node.module.split(".")[0])
         third_party = imported - sys.stdlib_module_names - {"paperx"}
         assert not third_party, f"core.http imports third-party modules: {sorted(third_party)}"
+
+
+class TestSourceErrorClassificationAndQuotaCache:
+    def test_epoch_reset_header_is_converted_to_remaining_seconds(self, monkeypatch):
+        monkeypatch.setattr("paperx.core.http.time.time", lambda: 1_700_000_000.0)
+        resp = FakeResponse(429, {"X-RateLimit-Reset": "1700003600"})
+        reset = quota_reset(resp)
+        assert reset == 3600.0
+        err = classify_rate_limit(resp)
+        assert isinstance(err, QuotaExhausted)
+        assert err.reset_in == 3600.0
+
+    def test_classify_source_error_covers_all_kinds(self):
+        assert classify_source_error(
+            QuotaExhausted("quota exhausted; server says it resets in 1800s", reset_in=1800)
+        ) == {
+            "kind": "quota",
+            "message": "QuotaExhausted: quota exhausted; server says it resets in 1800s",
+            "retry_after": 1800,
+        }
+        assert classify_source_error(requests.Timeout("read timed out"))["kind"] == "timeout"
+        assert classify_source_error(requests.exceptions.SSLError("UNEXPECTED_EOF"))["kind"] == "network"
+
+        http_400 = requests.HTTPError("bad request", response=FakeResponse(400))
+        http_503 = requests.HTTPError("unavailable", response=FakeResponse(503))
+        assert classify_source_error(http_400)["kind"] == "http_4xx"
+        assert classify_source_error(http_503)["kind"] == "http_5xx"
+
+        # String-only fallbacks for custom connector exceptions (OpenReviewError / ArxivSearcher).
+        assert classify_source_error(message="OpenReviewError: OpenReview request timed out")["kind"] == "timeout"
+        assert classify_source_error(message="OpenReviewError: OpenReview network request failed")["kind"] == "network"
+        assert classify_source_error(message="OpenReviewError: OpenReview API returned HTTP 503")["kind"] == "http_5xx"
+        assert classify_source_error(message="RequestException: arxiv search failed: HTTP 406")["kind"] == "http_4xx"
+        assert classify_source_error(message="RuntimeError: unexpected boom")["kind"] == "unknown"
+
+    def test_injected_session_is_isolated_from_on_disk_quota_cache(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setenv("PAPERX_HOME", str(tmp_path))
+        QuotaCache().record("dummy", 3600.0, reason="preexisting")
+        source = make_source([FakeResponse(200)])
+        assert source._quota_cache is None
+        assert source._get_retrying().status_code == 200
+
+    def test_quota_cache_skips_second_call_respects_scope_and_caps_ttl(self, tmp_path: Path):
+        now = [1000.0]
+        cache = QuotaCache(tmp_path / "quota.json", clock=lambda: now[0])
+        from paperx.sources.base import BaseSource
+
+        class Dummy(BaseSource):
+            name = "openalex"
+            BASE_URL = "https://api.openalex.org/works"
+
+            def __init__(self, session, api_key=""):
+                self.api_key = api_key
+                super().__init__(registry=_zero_registry(), session=session)
+                self._quota_cache = cache
+
+        first_session = FakeSession([FakeResponse(429, {"X-RateLimit-Reset": "17520"})])
+        src1 = Dummy(first_session)
+        with pytest.raises(QuotaExhausted) as exc1:
+            src1._get_retrying()
+        assert exc1.value.skipped is False
+        assert len(first_session.calls) == 1
+
+        # Second call inside the window must not hit the network.
+        second_session = FakeSession([])
+        src2 = Dummy(second_session)
+        with pytest.raises(QuotaExhausted) as exc2:
+            src2._get_retrying()
+        assert exc2.value.skipped is True
+        assert str(exc2.value) == "skipped: quota resets in 4h52m"
+        assert second_session.calls == []
+
+        # Changing credentials/scope invalidates the cached cooldown automatically.
+        third_session = FakeSession([FakeResponse(200)])
+        src3 = Dummy(third_session, api_key="paid-key")
+        assert src3._get_retrying().status_code == 200
+        assert len(third_session.calls) == 1
+
+        # Excessively large reset values are clamped to MAX_QUOTA_TTL_SECONDS.
+        cache.record("core", 99_999_999.0)
+        active = cache.active("core")
+        assert active is not None and active[0] <= MAX_QUOTA_TTL_SECONDS
+
+        # Clearing a single source or all sources removes entries cleanly.
+        assert cache.clear("openalex") is True
+        assert cache.clear("openalex") is False
+        assert cache.active("openalex") is None
+        assert cache.clear() is True
+        assert not (tmp_path / "quota.json").exists()
+
+    def test_search_all_and_cli_config_unset_quota(self, tmp_path: Path, monkeypatch, capsys):
+        from paperx.cli import app
+        from paperx.cli.output import EXIT_NOT_FOUND, EXIT_OK
+        from paperx.sources import search_all_sync
+        from paperx.sources.openalex import OpenAlexSearcher
+
+        monkeypatch.setenv("PAPERX_HOME", str(tmp_path))
+        QuotaCache().record("openalex", 3600.0, reason="quota exhausted", scope=OpenAlexSearcher(registry=_zero_registry(), session=FakeSession([]))._quota_scope())
+
+        # Verify OpenAlexSearcher with explicit quota cache skips without touching session.
+        oa = OpenAlexSearcher(registry=_zero_registry(), session=FakeSession([]))
+        oa._quota_cache = QuotaCache()
+        res = search_all_sync("transformers", [oa])
+        assert res.errors == {"openalex": "skipped: quota resets in 1h"}
+        assert res.source_status["openalex"]["kind"] == "quota"
+        assert res.source_status["openalex"]["skipped"] is True
+
+        # CLI `config unset openalex_quota` clears it cleanly.
+        assert app.main(["config", "unset", "openalex_quota"]) == EXIT_OK
+        assert QuotaCache().active("openalex") is None
+        assert app.main(["config", "unset", "quota"]) == EXIT_NOT_FOUND
+        capsys.readouterr()
+
+
+def _zero_registry() -> RateLimiterRegistry:
+    from paperx.core.config import Settings
+
+    settings = Settings.resolve(".")
+    settings.host_intervals = {k: 0.0 for k in settings.host_intervals}
+    return RateLimiterRegistry(settings)

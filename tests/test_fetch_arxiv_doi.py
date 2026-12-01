@@ -10,8 +10,9 @@ from typing import Any
 from paperx.cli.commands import cmd_fetch, cmd_html, cmd_tex
 from paperx.cli.output import EXIT_OK
 from paperx.core.ids import ARXIV, parse_id
+from paperx.core.model import Paper
 from paperx.core.store import HTML, LATEX, PDF, Store
-from paperx.fetch import ensure_all, fetch_html, fetch_latex, fetch_pdf
+from paperx.fetch import ensure, ensure_all, fetch_html, fetch_latex, fetch_pdf, fetch_report
 
 
 class _FakeResponse:
@@ -223,3 +224,77 @@ def test_arxiv_datacite_doi_falls_back_to_oa_resolvers_when_direct_fails(tmp_pat
     assert PDF in res
     assert any("unpaywall.org/v2/10.48550" in u for u in session2.calls)
     assert fetch_pdf(parse_id("2303.17580"), store=store2, session=session2, allow_title_check=False).cached
+
+
+def test_paper_doi_fallback_for_arxiv_identifier(tmp_path, monkeypatch):
+    """After arXiv direct PDF fails, a valid paper.doi triggers Unpaywall across all fetch entrypoints."""
+    monkeypatch.setenv("PAPERX_HOME", str(tmp_path))
+    monkeypatch.setenv("UNPAYWALL_EMAIL", "tester@example.org")
+
+    from paperx.core.config import Settings
+    from paperx.core.ratelimit import RateLimiterRegistry
+
+    settings = Settings.resolve(".")
+    settings.host_intervals = {k: 0.0 for k in settings.host_intervals}
+    zero_registry = RateLimiterRegistry(settings)
+
+    class _PaperDoiFallbackSession:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+            self.calls: list[str] = []
+
+        def get(self, url: str, **kwargs: Any) -> _FakeResponse:
+            self.calls.append(url)
+            if "arxiv.org/pdf/" in url:
+                return _FakeResponse(404, b"not found")
+            if "api.unpaywall.org/v2/10.1234%2Fabc.def" in url:
+                return _FakeResponse(
+                    200,
+                    json_data={"best_oa_location": {"url_for_pdf": "https://repo.example.org/paper.pdf"}},
+                )
+            if url == "https://repo.example.org/paper.pdf":
+                resp = _FakeResponse(200, _MINIMAL_PDF)
+                resp.url = url
+                return resp
+            return _FakeResponse(404, b"not found")
+
+    paper = Paper(title="T", source="openalex", doi="10.1234/abc.def")
+
+    # 1. fetch_report
+    rep = fetch_report(
+        "2401.00001",
+        store=Store(tmp_path / "s_report"),
+        session=(s1 := _PaperDoiFallbackSession()),
+        paper=paper,
+        allow_title_check=False,
+        registry=zero_registry,
+    )
+    assert rep.ok
+    assert [a.origin for a in rep.attempts] == ["arxiv", "unpaywall"]
+    assert any("api.unpaywall.org/v2/10.1234%2Fabc.def" in u for u in s1.calls)
+
+    # 2. ensure
+    art = ensure(
+        "2401.00001",
+        "pdf",
+        store=Store(tmp_path / "s_ensure"),
+        session=(s2 := _PaperDoiFallbackSession()),
+        paper=paper,
+        allow_title_check=False,
+        registry=zero_registry,
+    )
+    assert art is not None and art.read_bytes() == _MINIMAL_PDF
+    assert any("api.unpaywall.org/v2/10.1234%2Fabc.def" in u for u in s2.calls)
+
+    # 3. ensure_all
+    res = ensure_all(
+        "2401.00001",
+        store=Store(tmp_path / "s_all"),
+        session=(s3 := _PaperDoiFallbackSession()),
+        paper=paper,
+        kinds=(PDF,),
+        allow_title_check=False,
+        registry=zero_registry,
+    )
+    assert PDF in res
+    assert any("api.unpaywall.org/v2/10.1234%2Fabc.def" in u for u in s3.calls)

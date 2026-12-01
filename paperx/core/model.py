@@ -20,7 +20,17 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Iterable, Optional, Union
 
-from .ids import DOI, PaperId, is_arxiv_doi, parse_arxiv, parse_arxiv_doi, parse_doi, parse_id
+from .ids import (
+    DOI,
+    PaperId,
+    is_arxiv_doi,
+    parse_arxiv,
+    parse_arxiv_doi,
+    parse_doi,
+    parse_id,
+    parse_openalex,
+    parse_pmcid,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +44,6 @@ _AUTHOR_SPLIT_RE = re.compile(r"\s*(?:;|\band\b|&)\s*")
 _AUTHOR_COMMA_RE = re.compile(r"\s*,\s*")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _DATE_PREFIX_RE = re.compile(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?")
-_YEAR_IN_TEXT_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 _NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "phd", "md"})
 _PREPRINT_VENUE_RE = re.compile(
     r"^(?:arxiv(?:\s*\([^)]*\))?|corr|biorxiv|medrxiv|ssrn|preprint|submitted\s+to\b.*)$",
@@ -110,77 +119,6 @@ def first_author_surname(authors: Iterable[str]) -> str:
         if surname:
             return surname
     return ""
-
-
-def _author_surnames(authors: Iterable[str]) -> frozenset[str]:
-    """Set of normalised non-empty surnames for all authors."""
-    surnames: set[str] = set()
-    for author in authors:
-        surname = author_surname(author)
-        if surname:
-            surnames.add(surname)
-    return frozenset(surnames)
-
-
-def _is_specific_title(norm_title: str) -> bool:
-    """True when a normalised title is specific enough for secondary matching."""
-    return len(norm_title.split()) >= 3 or len(norm_title) >= 20
-
-
-def _authors_overlap_sufficient(
-    raw_surnames: frozenset[str], existing_surnames: frozenset[str]
-) -> bool:
-    """Require distinctive author-surname overlap before merging on title alone."""
-    shared = len(raw_surnames & existing_surnames)
-    if shared == 0:
-        return False
-    if len(raw_surnames) == 1 and len(existing_surnames) == 1:
-        return True
-    min_len = min(len(raw_surnames), len(existing_surnames))
-    return shared >= 2 and (shared / min_len) >= 0.5
-
-
-def _paper_year(paper: "Paper") -> Optional[int]:
-    """Extract a 4-digit publication year from date or venue metadata, if known."""
-    pub = paper.published_date
-    if isinstance(pub, (date, datetime)):
-        return int(pub.year)
-    if isinstance(pub, str):
-        text = pub.strip()
-        if text:
-            match = _DATE_PREFIX_RE.match(text)
-            if match:
-                return int(match.group(1))
-    extra = paper.extra or {}
-    bib_year = extra.get("bibtex_year")
-    if isinstance(bib_year, str) and bib_year.isdigit() and len(bib_year) == 4:
-        return int(bib_year)
-    for text in (
-        paper.venue,
-        str(extra.get("published_venue") or ""),
-        str(extra.get("venue") or ""),
-    ):
-        if not text:
-            continue
-        match = _YEAR_IN_TEXT_RE.search(text)
-        if match:
-            return int(match.group(1))
-    return None
-
-
-def _years_compatible(a: "Paper", b: "Paper", *, max_gap: int = 2) -> bool:
-    """When both records carry a year, allow preprint/published lag up to 'max_gap'."""
-    year_a = _paper_year(a)
-    year_b = _paper_year(b)
-    if year_a is not None and year_b is not None:
-        return abs(year_a - year_b) <= max_gap
-    return True
-
-
-def _bare_title_from_ntitle_key(key: str) -> str:
-    if not key.startswith("ntitle:"):
-        return ""
-    return key.split("|", 1)[0].removeprefix("ntitle:")
 
 
 def _is_preprint_venue(venue: str) -> bool:
@@ -294,43 +232,64 @@ class Paper:
             return f"title:{title}|first:{first}"
         return f"id:{self.source}:{self.paper_id.lower()}"
 
-    def identity_keys(self) -> tuple[str, ...]:
-        """All equivalence keys that identify this paper across sources.
+    def identity_keys(self, *, include_title: bool = True) -> tuple[str, ...]:
+        """Equivalence keys that identify this paper across sources.
 
-        Unlike 'key()' (which returns one canonical string for watch state and
-        legacy callers), a paper can carry multiple cross-provider join keys at
-        once -- for example an arXiv copy without a publisher DOI and an ACM
-        copy with one still share the same normalised title + first-author
-        surname, and an OpenAlex record with a DataCite arXiv DOI shares the
-        arXiv stem with the native arXiv record.
+        Hard identifiers cover DOI, arXiv stem (including DataCite arXiv DOIs),
+        explicit PMID, PMCID and OpenAlex W-ID. When 'include_title' is True,
+        a normalised title + first-author surname key is appended for fuzzy
+        cross-source matching and topic-watch tracking.
         """
         keys: list[str] = []
+
+        def _add(key: str) -> None:
+            if key not in keys:
+                keys.append(key)
+
         doi = _normalise_doi(self.doi)
         if doi:
-            keys.append(f"doi:{doi}")
+            _add(f"doi:{doi}")
             from_doi = parse_arxiv_doi(doi)
             if from_doi is not None:
-                keys.append(f"arxiv:{from_doi.value.lower()}")
+                _add(f"arxiv:{from_doi.value.lower()}")
 
-        pub_doi = _normalise_doi(str((self.extra or {}).get("published_doi") or ""))
-        if pub_doi and f"doi:{pub_doi}" not in keys:
-            keys.append(f"doi:{pub_doi}")
+        extra = self.extra or {}
+        pub_doi = _normalise_doi(str(extra.get("published_doi") or ""))
+        if pub_doi:
+            _add(f"doi:{pub_doi}")
 
         arxiv = self.arxiv_id()
         if arxiv is not None:
-            arxiv_key = f"arxiv:{arxiv.value.lower()}"
-            if arxiv_key not in keys:
-                keys.append(arxiv_key)
+            _add(f"arxiv:{arxiv.value.lower()}")
 
-        norm_title = normalize_title_key(self.title)
-        if norm_title:
-            surname = first_author_surname(self.authors)
-            title_key = f"ntitle:{norm_title}|surname:{surname}"
-            if title_key not in keys:
-                keys.append(title_key)
+        # Only accept explicit PMID markers (never bare numeric paper_id, which
+        # collides with CORE's integer work IDs).
+        for raw_pmid in (
+            self.paper_id if self.paper_id.lower().startswith("pmid:") else "",
+            str(extra.get("pmid") or ""),
+        ):
+            cleaned_pmid = raw_pmid.strip().lower().removeprefix("pmid:").strip()
+            if cleaned_pmid.isdigit():
+                _add(f"pmid:{cleaned_pmid}")
+
+        for raw_pmcid in (self.paper_id, str(extra.get("pmcid") or "")):
+            parsed_pmcid = parse_pmcid(raw_pmcid)
+            if parsed_pmcid is not None:
+                _add(f"pmcid:{parsed_pmcid.value.lower()}")
+
+        for raw_oa in (self.paper_id, str(extra.get("openalex_id") or "")):
+            parsed_oa = parse_openalex(raw_oa)
+            if parsed_oa is not None:
+                _add(f"openalex:{parsed_oa.value.lower()}")
+
+        if include_title:
+            norm_title = normalize_title_key(self.title)
+            if norm_title:
+                surname = first_author_surname(self.authors)
+                _add(f"ntitle:{norm_title}|surname:{surname}")
 
         if not keys:
-            keys.append(f"id:{self.source}:{self.paper_id.lower()}")
+            _add(f"id:{self.source}:{self.paper_id.lower()}")
         return tuple(keys)
 
     def arxiv_id(self) -> Optional[PaperId]:
@@ -544,43 +503,27 @@ def _merge_into(primary: Paper, incoming: Paper) -> None:
         primary.extra["sources"] = sources
 
 
-def dedupe(papers: Iterable[Paper]) -> list[Paper]:
+def dedupe(papers: Iterable[Paper], *, merge_fuzzy: bool = False) -> list[Paper]:
     """Merge duplicates across sources while keeping priority order.
 
-    First-wins still governs 'source', 'paper_id', 'title' and 'pdf_url' so
-    arXiv records retain their reading identity, while duplicates from later
-    sources enrich missing DOI, venue, bibliographic details, citations and
-    references instead of being silently dropped.
+    By default ('merge_fuzzy=False'), records collapse only on exact hard
+    identifiers (DOI, arXiv ID, explicit PMID, PMCID, OpenAlex W-ID). Passing
+    'merge_fuzzy=True' also merges on normalised full title + first-author
+    surname when both records do not carry conflicting publisher DOIs.
     """
     key_to_index: dict[str, int] = {}
     slots: list[Optional[Paper]] = []
     ambiguous_titles: set[str] = set()
-    bare_title_clusters: dict[str, list[int]] = {}
-    ambiguous_bare_titles: set[str] = set()
 
-    def mark_bare_title_ambiguous(norm_title: str) -> None:
-        if not norm_title:
-            return
-        ambiguous_bare_titles.add(norm_title)
-        bare_key = f"ntitle:{norm_title}|surname:"
-        ambiguous_titles.add(bare_key)
-        key_to_index.pop(bare_key, None)
-
-    def mark_ntitle_ambiguous(ntitle_key: str) -> None:
-        ambiguous_titles.add(ntitle_key)
-        key_to_index.pop(ntitle_key, None)
-        mark_bare_title_ambiguous(_bare_title_from_ntitle_key(ntitle_key))
-
-    def register_bare_title(paper: Paper, idx: int) -> None:
-        norm_title = normalize_title_key(paper.title)
-        if not norm_title:
-            return
-        bucket = bare_title_clusters.setdefault(norm_title, [])
-        if idx not in bucket:
-            bucket.append(idx)
+    def usable_keys(paper: Paper) -> tuple[str, ...]:
+        return tuple(
+            k
+            for k in paper.identity_keys(include_title=merge_fuzzy)
+            if not (k.startswith("ntitle:") and k.endswith("|surname:"))
+        )
 
     for raw in papers:
-        keys = raw.identity_keys()
+        keys = usable_keys(raw)
         matched_indices: list[int] = []
         for k in keys:
             if k.startswith("ntitle:") and k in ambiguous_titles:
@@ -598,7 +541,8 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
             if existing is None:
                 continue
             if k.startswith("ntitle:") and _conflicts_on_publisher_doi(existing, raw):
-                mark_ntitle_ambiguous(k)
+                ambiguous_titles.add(k)
+                key_to_index.pop(k, None)
                 logger.debug(
                     "dedupe: publisher DOI conflict on %s (%s vs %s); keeping separate",
                     k,
@@ -608,125 +552,30 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
                 continue
             matched_indices.append(idx)
 
-        # Conservative secondary same-title matching when first-author surname keys
-        # differ due to reordered or missing authors (e.g. OpenReview + CORE).
-        if not matched_indices:
-            norm_title = normalize_title_key(raw.title)
-            if (
-                norm_title
-                and _is_specific_title(norm_title)
-                and norm_title not in ambiguous_bare_titles
-            ):
-                active = [
-                    i for i in bare_title_clusters.get(norm_title, ())
-                    if slots[i] is not None
-                ]
-                if active:
-                    conflicting = next(
-                        (
-                            slots[i]
-                            for i in active
-                            if slots[i] is not None and _conflicts_on_publisher_doi(slots[i], raw)
-                        ),
-                        None,
-                    )
-                    if conflicting is not None:
-                        mark_bare_title_ambiguous(norm_title)
-                        logger.debug(
-                            "dedupe: publisher DOI conflict on bare title %r (%s vs %s); keeping separate",
-                            norm_title,
-                            _publisher_doi(conflicting),
-                            _publisher_doi(raw),
-                        )
-                    else:
-                        raw_surnames = _author_surnames(raw.authors)
-                        if raw_surnames:
-                            overlap: list[int] = []
-                            saw_authored_cluster = False
-                            saw_year_mismatch = False
-                            for i in active:
-                                existing = slots[i]
-                                assert existing is not None
-                                existing_surnames = _author_surnames(existing.authors)
-                                if existing_surnames:
-                                    saw_authored_cluster = True
-                                if not _years_compatible(existing, raw):
-                                    saw_year_mismatch = True
-                                    continue
-                                if existing_surnames and _authors_overlap_sufficient(
-                                    raw_surnames, existing_surnames
-                                ):
-                                    overlap.append(i)
-                            if overlap:
-                                matched_indices.extend(overlap)
-                                logger.debug(
-                                    "dedupe: matched %s(%s) by title+author overlap on %r",
-                                    raw.source,
-                                    raw.paper_id,
-                                    norm_title,
-                                )
-                            elif saw_authored_cluster or saw_year_mismatch:
-                                mark_bare_title_ambiguous(norm_title)
-                                logger.debug(
-                                    "dedupe: incompatible author surnames or years on same title %r; keeping separate",
-                                    norm_title,
-                                )
-                            elif len(active) == 1:
-                                matched_indices.append(active[0])
-                                logger.debug(
-                                    "dedupe: matched %s(%s) to authorless cluster on specific title %r",
-                                    raw.source,
-                                    raw.paper_id,
-                                    norm_title,
-                                )
-                        elif len(active) == 1:
-                            existing = slots[active[0]]
-                            assert existing is not None
-                            if _years_compatible(existing, raw):
-                                matched_indices.append(active[0])
-                                logger.debug(
-                                    "dedupe: matched authorless %s(%s) on specific title %r",
-                                    raw.source,
-                                    raw.paper_id,
-                                    norm_title,
-                                )
-                            else:
-                                mark_bare_title_ambiguous(norm_title)
-                                logger.debug(
-                                    "dedupe: year mismatch for authorless %s(%s) on %r; keeping separate",
-                                    raw.source,
-                                    raw.paper_id,
-                                    norm_title,
-                                )
-
         matched_indices.sort()
         if not matched_indices:
             idx = len(slots)
-            cloned = _clone_paper(raw)
-            slots.append(cloned)
+            slots.append(_clone_paper(raw))
             for k in keys:
                 if k in ambiguous_titles:
                     continue
                 key_to_index.setdefault(k, idx)
-            register_bare_title(cloned, idx)
             continue
 
         target_idx = matched_indices[0]
         target = slots[target_idx]
         assert target is not None
 
-        # If this record bridges two earlier clusters (e.g. one had only an
-        # arXiv id and another had only a DOI), fold the later cluster into the
-        # higher-priority one.
         for extra_idx in matched_indices[1:]:
             other = slots[extra_idx]
             if other is None:
                 continue
             if _conflicts_on_publisher_doi(target, other):
-                other_keys = set(other.identity_keys())
-                for k in target.identity_keys():
+                other_keys = set(usable_keys(other))
+                for k in usable_keys(target):
                     if k.startswith("ntitle:") and k in other_keys:
-                        mark_ntitle_ambiguous(k)
+                        ambiguous_titles.add(k)
+                        key_to_index.pop(k, None)
                 logger.debug(
                     "dedupe: skipping cluster fold due to publisher DOI conflict (%s vs %s)",
                     _publisher_doi(target),
@@ -745,11 +594,6 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
             for k, v in list(key_to_index.items()):
                 if v == extra_idx:
                     key_to_index[k] = target_idx
-            for bucket in bare_title_clusters.values():
-                if extra_idx in bucket:
-                    bucket[:] = [target_idx if i == extra_idx else i for i in bucket]
-                    # Deduplicate while preserving order
-                    bucket[:] = list(dict.fromkeys(bucket))
 
         _merge_into(target, raw)
         logger.debug(
@@ -759,14 +603,14 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
             target.source,
             target.paper_id,
         )
-        register_bare_title(target, target_idx)
-        for k in set(keys) | set(target.identity_keys()):
+        for k in set(keys) | set(usable_keys(target)):
             if k in ambiguous_titles:
                 continue
             if k.startswith("ntitle:") and k in key_to_index:
                 existing_owner = slots[key_to_index[k]]
                 if existing_owner is not None and _conflicts_on_publisher_doi(existing_owner, target):
-                    mark_ntitle_ambiguous(k)
+                    ambiguous_titles.add(k)
+                    key_to_index.pop(k, None)
                     logger.debug(
                         "dedupe: publisher DOI conflict on %s after merge (%s vs %s)",
                         k,

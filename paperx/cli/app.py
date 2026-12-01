@@ -13,14 +13,47 @@ already does, and argparse's 'subparsers' maps onto this command tree exactly.
 from __future__ import annotations
 
 import argparse
+import math
+import re
 from typing import Any, Optional, Sequence
 
 from .. import __version__
 from ..core.config import DEFAULT_SOURCES
+from ..core.http import status_map_from_errors
 from . import commands
 from .output import EXIT_OK, EXIT_USAGE, Output
 
 PROG = "paperx"
+
+
+def _positive_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive number: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive finite number, got {raw!r}")
+    return value
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {raw!r}") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {raw!r}")
+    return value
+
+
+def _non_negative_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid non-negative integer: {raw!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer, got {raw!r}")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -85,7 +118,7 @@ def _add_search(subparsers, parent) -> None:
         "-s", "--sources", default=",".join(DEFAULT_SOURCES),
         help="comma-separated source names (default: all)",
     )
-    parser.add_argument("-n", "--limit", type=int, default=10, help="results per source")
+    parser.add_argument("-n", "--limit", type=_positive_int, default=10, help="results per source")
     parser.add_argument(
         "--fail-on-source-error",
         action="store_true",
@@ -103,7 +136,7 @@ def _add_search(subparsers, parent) -> None:
     )
     parser.add_argument(
         "--min-citations",
-        type=int,
+        type=_non_negative_int,
         default=None,
         metavar="N",
         help="keep papers with at least N post-dedupe citations (enriched across sources)",
@@ -114,7 +147,12 @@ def _add_search(subparsers, parent) -> None:
         help="native upstream filter for a single source only (openalex, crossref, acm)",
     )
     parser.add_argument(
-        "--timeout", type=float, default=35.0, help="per-source timeout in seconds"
+        "--timeout", type=_positive_float, default=35.0, help="per-source timeout in seconds"
+    )
+    parser.add_argument(
+        "--merge-fuzzy",
+        action="store_true",
+        help="also merge records sharing normalized title and first-author surname",
     )
     # 'default=SUPPRESS' is load-bearing: without it argparse writes this
     # subparser's default into the namespace and clobbers the global '--json'
@@ -138,7 +176,7 @@ def _add_search_batch(subparsers, parent) -> None:
         "-s", "--sources", default="", help="default comma-separated sources"
     )
     parser.add_argument(
-        "-n", "--limit", type=int, default=10, help="default results per source"
+        "-n", "--limit", type=_positive_int, default=10, help="default results per source"
     )
     parser.add_argument(
         "--sort",
@@ -148,13 +186,13 @@ def _add_search_batch(subparsers, parent) -> None:
     )
     parser.add_argument(
         "--min-citations",
-        type=int,
+        type=_non_negative_int,
         default=None,
         metavar="N",
         help="default minimum post-dedupe citations",
     )
     parser.add_argument(
-        "--timeout", type=float, default=35.0, help="per-source timeout"
+        "--timeout", type=_positive_float, default=35.0, help="per-source timeout"
     )
     parser.add_argument(
         "--fresh", action="store_true", help="ignore successful cached queries"
@@ -180,6 +218,11 @@ def _add_fetch(subparsers, parent) -> None:
     parser.add_argument(
         "-f", "--force", action="store_true", help="ignore the cache and refetch"
     )
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="also query CORE, Europe PMC and OpenAIRE when Unpaywall finds no copy",
+    )
     parser.set_defaults(handler=commands.cmd_fetch)
 
 
@@ -198,14 +241,14 @@ def _add_tex(subparsers, parent) -> None:
     parser.add_argument("--extract", metavar="DIR", help="unpack the package into DIR and stop")
     parser.add_argument("--keep-comments", action="store_true", dest="keep_comments",
                         help="do not strip percent comments")
-    parser.add_argument("--offset", type=int, default=0, help="start character for text mode")
-    parser.add_argument("--max-chars", type=int, default=12000, dest="max_chars",
+    parser.add_argument("--offset", type=_non_negative_int, default=0, help="start character for text mode")
+    parser.add_argument("--max-chars", type=_positive_int, default=12000, dest="max_chars",
                         help="maximum characters to emit")
     parser.add_argument("--render", type=int, metavar="N",
                         help="render or export the N-th figure from --files (1-based)")
     parser.add_argument("--output", metavar="FILE", help="where to write the rendered figure")
-    parser.add_argument("--page", type=int, default=1, help="page inside a multi-page figure file")
-    parser.add_argument("--dpi", type=int, default=150, help="raster resolution for --render")
+    parser.add_argument("--page", type=_positive_int, default=1, help="page inside a multi-page figure file")
+    parser.add_argument("--dpi", type=_positive_int, default=150, help="raster resolution for --render")
     parser.set_defaults(handler=commands.cmd_tex)
 
 
@@ -225,8 +268,8 @@ def _add_html(subparsers, parent) -> None:
                         help="list tables and figures, no body text")
     parser.add_argument("--table", metavar="N",
                         help="show one table by position (1-based), id, or caption text")
-    parser.add_argument("--offset", type=int, default=0, help="start character")
-    parser.add_argument("--max-chars", type=int, default=12000, dest="max_chars",
+    parser.add_argument("--offset", type=_non_negative_int, default=0, help="start character")
+    parser.add_argument("--max-chars", type=_positive_int, default=12000, dest="max_chars",
                         help="maximum characters to emit")
     parser.set_defaults(handler=commands.cmd_html)
 
@@ -280,7 +323,7 @@ def _add_graph(subparsers, parent) -> None:
         "--cited-by", action="store_true", dest="cited_by",
         help="works that cite this paper",
     )
-    parser.add_argument("-n", "--limit", type=int, default=10, help="results to return")
+    parser.add_argument("-n", "--limit", type=_positive_int, default=10, help="results to return")
     parser.add_argument(
         "--filter", default="", help="extra OpenAlex filter, e.g. 'from_publication_date:2024-01-01'"
     )
@@ -288,7 +331,7 @@ def _add_graph(subparsers, parent) -> None:
         "--max-requests", type=int, default=8, dest="max_requests",
         help="request budget for the lookup (2-8)",
     )
-    parser.add_argument("--timeout", type=float, default=30.0, help="total budget in seconds")
+    parser.add_argument("--timeout", type=_positive_float, default=30.0, help="total budget in seconds")
     parser.set_defaults(handler=commands.cmd_graph, cited_by=False, references_mode=False)
 
 
@@ -311,8 +354,8 @@ def _add_watch(subparsers, parent) -> None:
 
     check = actions.add_parser("check", help="search saved topics for new papers", parents=[parent])
     check.add_argument("topic", nargs="?", help="only this topic")
-    check.add_argument("-n", "--limit", type=int, default=5, help="results per topic")
-    check.add_argument("--timeout", type=float, default=35.0)
+    check.add_argument("-n", "--limit", type=_positive_int, default=5, help="results per topic")
+    check.add_argument("--timeout", type=_positive_float, default=35.0)
 
     parser.set_defaults(handler=commands.cmd_watch)
 
@@ -454,14 +497,72 @@ def render(outcome: Any, output: Output) -> None:
     renderer(payload, output)
 
 
+_STATUS_TAGS: dict[str, str] = {
+    "quota": "QUOTA",
+    "timeout": "TIMEOUT",
+    "network": "NET",
+    "http_4xx": "HTTP4XX",
+    "http_5xx": "HTTP5XX",
+    "unknown": "ERR",
+}
+_HTTP_STATUS_MSG_RE = re.compile(r"\bHTTP\s*(\d{3})\b", re.IGNORECASE)
+
+
+def _format_short_wait(seconds: float) -> str:
+    if seconds >= 3600:
+        return f"~{max(1, round(seconds / 3600))}h"
+    if seconds >= 60:
+        return f"~{max(1, round(seconds / 60))}m"
+    return f"~{max(1, int(round(seconds)))}s"
+
+
+def _format_unavailable_reason(info: dict[str, Any], raw_reason: str) -> str:
+    kind = str(info.get("kind") or "unknown")
+    if kind == "quota":
+        wait = info.get("retry_after")
+        if isinstance(wait, (int, float)) and wait > 0:
+            return f"quota exhausted, resets in {_format_short_wait(wait)}"
+        return "quota exhausted"
+    if kind == "timeout":
+        return "timeout"
+    if kind == "network":
+        return "network error"
+    if kind in {"http_4xx", "http_5xx"}:
+        match = _HTTP_STATUS_MSG_RE.search(str(info.get("message") or raw_reason))
+        if match:
+            return f"HTTP {match.group(1)}"
+        return "http error"
+    return "failed"
+
+
+def _write_unavailable_summary(
+    output: Output,
+    errors: dict[str, str],
+    source_status: dict[str, dict[str, Any]],
+) -> None:
+    if not errors:
+        return
+    parts = [
+        f"{name} ({_format_unavailable_reason(source_status.get(name) or {}, reason)})"
+        for name, reason in errors.items()
+    ]
+    noun = "source" if len(parts) == 1 else "sources"
+    output.write(f"{len(parts)} {noun} unavailable: {', '.join(parts)}")
+
+
 def _render_search(payload: dict, output: Output) -> None:
     papers = payload.get("papers", [])
     fields = tuple(payload.get("_fields") or ())
     errors = payload.get("errors") or {}
+    source_status = payload.get("source_status") or (
+        status_map_from_errors(errors) if errors else {}
+    )
     output.write(f"{payload.get('count', 0)} papers for {payload.get('query', '')!r}")
     if payload.get("per_source"):
         counts = ", ".join(
-            f"{name}:ERR" if name in errors else f"{name}:{count}"
+            f"{name}:{_STATUS_TAGS.get(str((source_status.get(name) or {}).get('kind') or 'unknown'), 'ERR')}"
+            if name in errors
+            else f"{name}:{count}"
             for name, count in payload["per_source"].items()
         )
         suffix = f"  ({len(errors)} failed)" if errors else ""
@@ -469,6 +570,7 @@ def _render_search(payload: dict, output: Output) -> None:
     for warning in payload.get("warnings", []):
         output.warn(warning)
     if not papers:
+        _write_unavailable_summary(output, errors, source_status)
         return
     output.write()
 
@@ -476,6 +578,7 @@ def _render_search(payload: dict, output: Output) -> None:
         # A projection decides the columns, so the default layout is skipped.
         rows = [[_cell(paper.get(name)) for name in fields] for paper in papers]
         output.table(rows, headers=[name.upper() for name in fields])
+        _write_unavailable_summary(output, errors, source_status)
         return
 
     show_citations = bool(payload.get("_show_citations"))
@@ -502,18 +605,23 @@ def _render_search(payload: dict, output: Output) -> None:
         else ["#", "source", "year", "authors", "title"]
     )
     output.table(rows, headers=headers)
+    _write_unavailable_summary(output, errors, source_status)
 
 
 def _render_search_batch(payload: dict, output: Output) -> None:
     stats = payload.get("stats", {})
     output.write(
         f"{stats.get('total', 0)} queries: {stats.get('ok', 0)} ok, "
+        f"{stats.get('partial', 0)} partial, "
         f"{stats.get('cached', 0)} cached, {stats.get('error', 0)} failed"
     )
     for query in payload.get("queries", []):
-        if query.get("status") == "error" or query.get("errors"):
-            detail = query.get("error") or "; ".join(
-                f"{name}: {reason}" for name, reason in (query.get("errors") or {}).items()
+        errors = query.get("errors") or {}
+        if query.get("status") in {"error", "partial"} or errors:
+            detail = (
+                "; ".join(f"{name}: {reason}" for name, reason in errors.items())
+                if errors
+                else (query.get("error") or "failed")
             )
             output.warn(f"{query.get('id')}: {detail}")
     output.write(f"saved to {payload.get('output', '')}")

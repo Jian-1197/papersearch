@@ -57,7 +57,8 @@ class _RouterSession:
 
 
 def test_resolver_chain_order():
-    assert resolver_chain() == ("unpaywall", "core", "europepmc", "openaire")
+    assert resolver_chain() == ("unpaywall",)
+    assert resolver_chain(deep=True) == ("unpaywall", "core", "europepmc", "openaire")
 
 
 def test_resolve_core_key_retry_and_doi_matching():
@@ -155,7 +156,7 @@ def test_fetch_pdf_lazy_staged_resolution_stops_on_first_working_stage(tmp_path,
             else (_ for _ in ()).throw(AssertionError(f"unexpected later resolver call: {url}"))
         )
     )
-    rep1 = fetch_pdf(doi, store=store1, session=session1, allow_title_check=False)
+    rep1 = fetch_pdf(doi, store=store1, session=session1, allow_title_check=False, deep=True)
     assert rep1.ok
     assert [a.origin for a in rep1.attempts] == ["unpaywall"]
     assert len(session1.calls) == 2
@@ -181,10 +182,30 @@ def test_fetch_pdf_lazy_staged_resolution_stops_on_first_working_stage(tmp_path,
             else (_ for _ in ()).throw(AssertionError(f"unexpected later resolver call: {url}"))
         )
     )
-    rep2 = fetch_pdf(doi, store=store2, session=session2, allow_title_check=False)
+    rep2 = fetch_pdf(doi, store=store2, session=session2, allow_title_check=False, deep=True)
     assert rep2.ok
     assert [a.origin for a in rep2.attempts] == ["unpaywall", "core"]
     assert not any("ebi.ac.uk" in c["url"] or "openaire" in c["url"] for c in session2.calls)
+
+
+def test_fetch_pdf_default_skips_deep_resolvers_and_surfaces_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPERX_HOME", str(tmp_path))
+    monkeypatch.setenv("UNPAYWALL_EMAIL", "tester@example.org")
+
+    doi = parse_id("10.1371/journal.pone.0000308")
+    store = Store(tmp_path / "default_only")
+    session = _RouterSession(
+        lambda url, kwargs: (
+            _FakeResponse(403)
+            if "unpaywall" in url
+            else (_ for _ in ()).throw(AssertionError(f"unexpected deep resolver call: {url}"))
+        )
+    )
+    rep = fetch_pdf(doi, store=store, session=session, allow_title_check=False)
+    assert not rep.ok
+    assert len(session.calls) == 1
+    assert any("unpaywall: HTTP 403" in note for note in rep.notes)
+    assert not any("no open copy" in note for note in rep.notes)
 
 
 def test_fetch_pdf_all_resolvers_empty_reports_accurate_notes(tmp_path, monkeypatch):
@@ -195,9 +216,20 @@ def test_fetch_pdf_all_resolvers_empty_reports_accurate_notes(tmp_path, monkeypa
     monkeypatch.delenv("PAPERX_EMAIL", raising=False)
 
     doi = parse_id("10.1093/bib/bbad467")
+    store_no_email_default = Store(tmp_path / "s_no_email_default")
+    session_default = _RouterSession(
+        lambda url, kwargs: (_ for _ in ()).throw(AssertionError(f"unexpected call: {url}"))
+    )
+    rep_no_email_default = fetch_pdf(
+        doi, store=store_no_email_default, session=session_default, allow_title_check=False
+    )
+    assert not rep_no_email_default.ok
+    assert "Unpaywall was not queried" in rep_no_email_default.notes[0]
+    assert "paperx config set email" in rep_no_email_default.notes[0]
+
     store_no_email = Store(tmp_path / "s_no_email")
     session = _RouterSession(lambda url, kwargs: _FakeResponse(200, json_data={}))
-    rep_no_email = fetch_pdf(doi, store=store_no_email, session=session, allow_title_check=False)
+    rep_no_email = fetch_pdf(doi, store=store_no_email, session=session, allow_title_check=False, deep=True)
     assert not rep_no_email.ok
     assert "CORE, Europe PMC and OpenAIRE" in rep_no_email.notes[0]
     assert "paperx config set email" in rep_no_email.notes[0]
@@ -207,7 +239,14 @@ def test_fetch_pdf_all_resolvers_empty_reports_accurate_notes(tmp_path, monkeypa
     session2 = _RouterSession(lambda url, kwargs: _FakeResponse(200, json_data={}))
     rep_with_email = fetch_pdf(doi, store=store_with_email, session=session2, allow_title_check=False)
     assert not rep_with_email.ok
-    assert "Unpaywall, CORE, Europe PMC and OpenAIRE were queried" in rep_with_email.notes[0]
+    assert "Unpaywall was queried and returned no open copy" in rep_with_email.notes[0]
+    assert "--deep" in rep_with_email.notes[0]
+
+    store_deep = Store(tmp_path / "s_deep")
+    session3 = _RouterSession(lambda url, kwargs: _FakeResponse(200, json_data={}))
+    rep_deep = fetch_pdf(doi, store=store_deep, session=session3, allow_title_check=False, deep=True)
+    assert not rep_deep.ok
+    assert "Unpaywall, CORE, Europe PMC and OpenAIRE were queried" in rep_deep.notes[0]
 
 
 def test_resolve_core_with_real_session_case_insensitive_headers(monkeypatch):

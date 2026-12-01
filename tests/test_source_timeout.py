@@ -13,6 +13,7 @@ import requests
 from paperx.cli import app, commands
 from paperx.cli.output import EXIT_OK
 from paperx.core.config import Settings
+from paperx.core.model import author_surname
 from paperx.core.ratelimit import RateLimiterRegistry
 from paperx.sources import SearchResult
 from paperx.sources.base import request_budget
@@ -37,10 +38,12 @@ class _RecordingSession:
     def __init__(self, responses: list[Any]) -> None:
         self._responses = list(responses)
         self.timeouts: list[float] = []
+        self.calls: list[dict[str, Any]] = []
         self.headers: dict[str, str] = {}
 
     def get(self, url: str, params: Any = None, headers: Any = None, timeout: float = 30.0, **kwargs: Any):
         self.timeouts.append(timeout)
+        self.calls.append({"url": url, "params": params, "headers": headers, "timeout": timeout})
         item = self._responses.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -111,26 +114,62 @@ def test_cancel_event_wakes_sleep_immediately():
     assert elapsed < 1.0
 
 
-def test_search_table_renders_err_while_json_keeps_int_per_source(monkeypatch, capsys):
+def test_search_table_renders_classified_tags_while_json_keeps_int_per_source(monkeypatch, capsys):
     def fake_search(query, sources, **kwargs):
         return SearchResult(
             papers=[],
-            per_source={"arxiv": 2, "europepmc": 0},
-            errors={"europepmc": "timeout: exceeded the 25.0s per-source budget"},
+            per_source={"arxiv": 2, "europepmc": 0, "openalex": 0},
+            errors={
+                "europepmc": "timeout: exceeded the 25.0s per-source budget",
+                "openalex": "QuotaExhausted: quota exhausted; server says it resets in 18586s",
+            },
             query=query,
         )
 
     monkeypatch.setattr(commands, "search_all_sync", fake_search)
 
-    assert app.main(["search", "gnn", "-s", "arxiv,europepmc"]) == EXIT_OK
+    assert app.main(["search", "gnn", "-s", "arxiv,europepmc,openalex"]) == EXIT_OK
     captured = capsys.readouterr()
-    assert "arxiv:2, europepmc:ERR  (1 failed)" in captured.out
+    assert "arxiv:2, europepmc:TIMEOUT, openalex:QUOTA  (2 failed)" in captured.out
+    assert (
+        "2 sources unavailable: europepmc (timeout), openalex (quota exhausted, resets in ~5h)"
+        in captured.out
+    )
     assert "warning: europepmc: timeout" in captured.err
 
-    assert app.main(["--json", "search", "gnn", "-s", "arxiv,europepmc"]) == EXIT_OK
+    assert app.main(["--json", "search", "gnn", "-s", "arxiv,europepmc,openalex"]) == EXIT_OK
     json_out = json.loads(capsys.readouterr().out)
-    assert json_out["per_source"] == {"arxiv": 2, "europepmc": 0}
+    assert json_out["per_source"] == {"arxiv": 2, "europepmc": 0, "openalex": 0}
     assert "europepmc" in json_out["errors"]
+    assert json_out["source_status"]["europepmc"]["kind"] == "timeout"
+    assert json_out["source_status"]["openalex"] == {
+        "kind": "quota",
+        "retry_after": 18586,
+        "message": "QuotaExhausted: quota exhausted; server says it resets in 18586s",
+    }
+
+
+def test_search_table_renders_bottom_unavailable_summary_with_papers(monkeypatch, capsys):
+    from paperx.core.model import Paper
+
+    def fake_search(query, sources, **kwargs):
+        return SearchResult(
+            papers=[Paper(title="Attention Is All You Need", source="arxiv", paper_id="1706.03762")],
+            per_source={"arxiv": 1, "core": 0, "zenodo": 0},
+            errors={
+                "core": "SSLError: UNEXPECTED_EOF",
+                "zenodo": "HTTPError: 503 Server Error (HTTP 503)",
+            },
+            query=query,
+        )
+
+    monkeypatch.setattr(commands, "search_all_sync", fake_search)
+
+    assert app.main(["search", "attention", "-s", "arxiv,core,zenodo"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "arxiv:1, core:NET, zenodo:HTTP5XX  (2 failed)" in out
+    assert "Attention Is All You Need" in out
+    assert "2 sources unavailable: core (network error), zenodo (HTTP 503)" in out
 
 
 def test_cli_default_search_timeouts_are_35s():
@@ -158,3 +197,114 @@ def test_core_searcher_cancel_event_raises_timeout():
     with request_budget(10.0, cancel_event):
         with pytest.raises(requests.Timeout, match="timeout budget"):
             src.search("gnn", limit=1)
+
+
+def test_europepmc_search_uses_lite_and_parses_author_string_issn_pmcid():
+    assert EuropePMCSearcher.MAX_ATTEMPTS == 2
+    session = _RecordingSession(
+        [
+            _FakeResponse(
+                200,
+                {
+                    "resultList": {
+                        "result": [
+                            {
+                                "id": "38000001",
+                                "source": "MED",
+                                "pmid": "38000001",
+                                "pmcid": "PMC10700001",
+                                "doi": "10.1000/epmc.lite",
+                                "title": "Lite Mode Paper",
+                                "authorString": "Joel W, van der Waals J, AlphaFold Team, Varadarajan S.",
+                                "journalTitle": "Briefings",
+                                "journalIssn": "1467-5463",
+                                "pubYear": "2024",
+                                "inPMC": "Y",
+                                "isOpenAccess": "Y",
+                                "citedByCount": 12,
+                            }
+                        ]
+                    }
+                },
+            ),
+            _FakeResponse(
+                200,
+                {
+                    "resultList": {
+                        "result": [
+                            {
+                                "id": "38000001",
+                                "source": "MED",
+                                "title": "Lite Mode Paper",
+                                "authorList": {"author": [{"fullName": "William Joel"}]},
+                                "abstractText": "Full core abstract.",
+                            }
+                        ]
+                    }
+                },
+            ),
+        ]
+    )
+    src = EuropePMCSearcher(registry=_zero_registry(), session=session)
+    papers = src.search("graph neural networks", limit=5)
+    assert session.calls[0]["params"]["resultType"] == "lite"
+    assert len(papers) == 1
+    p = papers[0]
+    assert p.authors == ["Joel, W", "van der Waals, J", "AlphaFold Team", "Varadarajan, S"]
+    assert author_surname(p.authors[0]) == "joel"
+    assert p.extra["issn"] == "1467-5463"
+    assert p.pdf_url == "https://europepmc.org/articles/PMC10700001?pdf=render"
+
+    # get_paper_by_id preserves resultType=core for cite fidelity.
+    by_id = src.get_paper_by_id("PMID:38000001")
+    assert by_id is not None
+    assert session.calls[1]["params"]["resultType"] == "core"
+    assert by_id.authors == ["William Joel"]
+    assert by_id.abstract == "Full core abstract."
+
+
+def test_europepmc_handles_null_json_fields():
+    session = _RecordingSession(
+        [
+            _FakeResponse(200, {"resultList": None}),
+            _FakeResponse(
+                200,
+                {
+                    "resultList": {
+                        "result": [
+                            {
+                                "id": "123",
+                                "source": "MED",
+                                "title": "Null Containers",
+                                "authorList": None,
+                                "fullTextUrlList": None,
+                                "keywordList": None,
+                            }
+                        ]
+                    }
+                },
+            ),
+        ]
+    )
+    src = EuropePMCSearcher(registry=_zero_registry(), session=session)
+    assert src.search("q", limit=5) == []
+    papers = src.search("q", limit=5)
+    assert len(papers) == 1
+    assert papers[0].authors == []
+
+
+def test_core_searcher_retries_ssl_and_connection_errors():
+    session = _RecordingSession(
+        [
+            requests.exceptions.SSLError("EOF occurred in violation of protocol"),
+            requests.exceptions.ConnectionError("reset"),
+            _FakeResponse(200, {"results": [{"id": 7, "title": "Recovered CORE Paper"}]}),
+        ]
+    )
+    src = CORESearcher(api_key="test-key", registry=_zero_registry(), session=session)
+    slept: list[float] = []
+    src.sleep = slept.append
+    papers = src.search("gnn", limit=1)
+    assert [p.title for p in papers] == ["Recovered CORE Paper"]
+    assert len(session.calls) == 3
+    assert len(slept) == 2

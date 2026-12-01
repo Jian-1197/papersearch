@@ -642,7 +642,8 @@ def test_resolvers() -> None:
     eq("a dead resolver yields nothing", resolve_openaire(Boom(), doi), [])
 
     # -- resolve_core and resolve_europepmc
-    eq("resolver chain order", resolver_chain(), ("unpaywall", "core", "europepmc", "openaire"))
+    eq("default resolver chain order", resolver_chain(), ("unpaywall",))
+    eq("deep resolver chain order", resolver_chain(deep=True), ("unpaywall", "core", "europepmc", "openaire"))
     core_blob = {
         "results": [
             {
@@ -702,7 +703,7 @@ def test_resolvers() -> None:
                 FakeResponse(200, json_data=blob),  # openaire: found
                 FakeResponse(200, [MINIMAL_PDF]),
             )
-            report = fetch_pdf(doi, store=store, session=session, allow_title_check=False)
+            report = fetch_pdf(doi, store=store, session=session, allow_title_check=False, deep=True)
             check("a doi is resolved through the oa chain", report.ok, report.reason)
             eq("the resolved candidate is attributed", report.attempts[0].origin, "openaire")
             eq("all four resolvers were consulted", len([c for c in session.calls if "pdf" not in c["url"]]), 4)
@@ -750,7 +751,7 @@ def test_resolvers() -> None:
     store_noemail, tmp_noemail = temp_store()
     try:
         session = FakeSession(FakeResponse(200, json_data={}), repeat_last=True)
-        report = fetch_pdf(doi, store=store_noemail, session=session, allow_title_check=False)
+        report = fetch_pdf(doi, store=store_noemail, session=session, allow_title_check=False, deep=True)
         check("a doi with no resolver configured reports nothing", not report.ok)
         check(
             "openaire was still tried",
@@ -972,7 +973,7 @@ def test_missing_email_is_explained() -> None:
                 )
                 check(
                     "with an address the resolvers are reported as queried",
-                    any("were queried" in note for note in report.notes),
+                    any("was queried" in note or "were queried" in note for note in report.notes),
                     str(report.notes),
                 )
             finally:

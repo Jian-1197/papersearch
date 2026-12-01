@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 import requests
 
+from ..core.http import classify_rate_limit
 from ..core.ids import extract_doi
 from ..core.model import Paper
 from ..core.ratelimit import backoff_delay
@@ -122,22 +123,28 @@ class CORESearcher(BaseSource):
                 break
             try:
                 response = self._get("/search/works", params=params)
-            except requests.Timeout as exc:
+            except requests.RequestException as exc:
                 last_error = exc
                 if self._is_cancelled():
                     break
                 if attempt < self.MAX_ATTEMPTS - 1:
                     if not self._sleep_with_budget(
                         backoff_delay(
-                            attempt, initial=self.BACKOFF_INITIAL, maximum=self.BACKOFF_MAXIMUM
+                            attempt,
+                            initial=self.BACKOFF_INITIAL,
+                            maximum=self.BACKOFF_MAXIMUM,
+                            jitter=self.BACKOFF_JITTER,
                         )
                     ):
                         break
                 continue
-            except requests.RequestException as exc:
-                raise exc
 
             if response.status_code in self.RETRYABLE_STATUS_CODES:
+                if response.status_code == 429:
+                    quota = classify_rate_limit(response)
+                    if quota is not None:
+                        self._record_quota(quota)
+                        raise quota from None
                 # CORE's anonymous tier allows roughly 3-4 requests per
                 # minute and answers excess traffic with a bare 429 (no
                 # Retry-After), so the backoff below is usually too short to

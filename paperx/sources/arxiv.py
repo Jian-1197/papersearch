@@ -22,9 +22,10 @@ What was kept verbatim, because it is hard-won:
   and shape, and that each entry can actually be consumed.
 * '_is_soft_rate_limit' -- arXiv also signals throttling with a 200 whose body
   is the literal text "Rate exceeded.".
-* '_build_search_query' -- plain multi-word prose combines exact phrase OR
-  stopword-filtered AND terms in one request; explicit quotes and structured
-  queries (ti:, au:, AND/OR/ANDNOT) pass through untouched.
+* '_build_search_queries' -- plain multi-word prose tries exact phrase, then
+  all-word AND (deliberately no OR step, to avoid noise on missing papers);
+  explicit quotes and structured queries (ti:, au:, AND/OR/ANDNOT) pass through
+  untouched.
 """
 
 from __future__ import annotations
@@ -38,8 +39,9 @@ from xml.etree import ElementTree
 import feedparser
 import requests
 
+from ..core.http import classify_rate_limit
 from ..core.ids import extract_doi, parse_arxiv
-from ..core.model import Paper, normalize_title_key
+from ..core.model import Paper
 from .base import BaseSource, YearRange, parse_year_range
 
 logger = logging.getLogger(__name__)
@@ -66,9 +68,6 @@ class ArxivSearcher(BaseSource):
     RETRY_DELAY = 1.5
     SOFT_LIMIT_DELAY = 5.0
     MAX_RESULTS_PER_REQUEST = 2000
-    #: Minimum candidate pool fetched for plain multi-word relevance searches
-    #: so exact title matches buried below newer abstracts still surface.
-    RERANK_POOL_SIZE = 30
 
     _FIELD_PREFIX_RE = re.compile(
         r"(?:^|\s)(ti|au|abs|co|jr|cat|rn|id|all):",
@@ -76,15 +75,12 @@ class ArxivSearcher(BaseSource):
     )
     _BOOLEAN_OP_RE = re.compile(r"(?:^|\s)(AND|OR|ANDNOT)(?:\s|$)")
     _EDGE_PUNCT = ".,;:!?()[]{}'\"-\u2013\u2014"
-    _ENGLISH_STOPWORDS = frozenset({
+    #: Standard Lucene English stopwords omitted by arXiv's term index in AND/OR queries.
+    _LUCENE_STOPWORDS = frozenset({
         "a", "an", "and", "are", "as", "at", "be", "but", "by",
-        "do", "does", "did", "for", "from", "had", "has", "have",
-        "he", "her", "his", "how", "i", "if", "in", "into", "is",
-        "it", "its", "my", "no", "not", "of", "on", "or", "our",
-        "she", "so", "such", "than", "that", "the", "their", "then",
-        "there", "these", "they", "this", "to", "was", "we", "were",
-        "what", "when", "where", "which", "who", "why", "will", "with",
-        "you", "your",
+        "for", "if", "in", "into", "is", "it", "no", "not",
+        "of", "on", "or", "such", "that", "the", "their", "then",
+        "there", "these", "they", "this", "to", "was", "will", "with",
     })
 
     def search(self, query: str, *, limit: int = 10, **kwargs: Any) -> list[Paper]:
@@ -100,8 +96,6 @@ class ArxivSearcher(BaseSource):
         Raises:
             requests.RequestException: when no usable response was obtained.
         """
-        normalized = " ".join((query or "").split())
-        primary_query, fallback_query = self._build_search_query_with_fallback(query)
         year_range = parse_year_range(kwargs.get("year"))
         if year_range is not None and year_range.end is not None and year_range.end < 1990:
             return []
@@ -109,34 +103,25 @@ class ArxivSearcher(BaseSource):
         wanted = max(1, int(limit))
         sort_by = kwargs.get("sort_by", "relevance")
         sort_order = kwargs.get("sort_order", "descending")
-        is_plain_multiword = (
-            bool(normalized)
-            and not self._is_structured_query(normalized)
-            and len(normalized.split()) > 1
-        )
-        should_rerank = is_plain_multiword and sort_by == "relevance"
-        fetch_limit = (
-            min(max(wanted, self.RERANK_POOL_SIZE), self.MAX_RESULTS_PER_REQUEST)
-            if should_rerank
-            else wanted
-        )
-        papers = self._fetch_papers(
-            self._apply_year_range(primary_query, year_range),
-            limit=fetch_limit,
-            sort_by=sort_by,
-            sort_order=sort_order,
-        )
-        if not papers and fallback_query is not None and not self._is_cancelled():
-            papers = self._fetch_papers(
-                self._apply_year_range(fallback_query, year_range),
-                limit=fetch_limit,
+        papers: list[Paper] = []
+        seen_ids: set[str] = set()
+        for idx, raw_query in enumerate(self._build_search_queries(query)):
+            if idx > 0 and self._is_cancelled():
+                break
+            batch = self._fetch_papers(
+                self._apply_year_range(raw_query, year_range),
+                limit=wanted,
                 sort_by=sort_by,
                 sort_order=sort_order,
             )
-        if should_rerank and papers:
-            papers = self._rerank_by_title_relevance(
-                papers, normalized, self._extract_kept_terms(normalized)
-            )
+            for paper in batch:
+                key = re.sub(r"v\d+$", "", paper.paper_id or "") or paper.url
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                papers.append(paper)
+                if len(papers) >= wanted:
+                    return papers
         return papers[:wanted]
 
     @staticmethod
@@ -251,6 +236,11 @@ class ArxivSearcher(BaseSource):
                 continue
 
             if response.status_code in self.RETRYABLE_STATUS_CODES:
+                if response.status_code == 429:
+                    quota = classify_rate_limit(response)
+                    if quota is not None:
+                        self._record_quota(quota)
+                        raise quota from None
                 if attempt < self.MAX_ATTEMPTS - 1:
                     if not self._sleep_with_budget((attempt + 1) * self.RETRY_DELAY):
                         break
@@ -326,74 +316,40 @@ class ArxivSearcher(BaseSource):
         )
 
     @classmethod
-    def _extract_kept_terms(cls, normalized: str) -> list[str]:
-        kept: list[str] = []
-        for term in normalized.split():
-            cleaned = term.strip(cls._EDGE_PUNCT)
-            if not cleaned or not any(ch.isalnum() for ch in cleaned):
-                continue
-            if cleaned.lower() in cls._ENGLISH_STOPWORDS:
-                continue
-            kept.append(cleaned)
-        return kept
+    def _build_search_queries(cls, query: str) -> tuple[str, ...]:
+        """Build deterministic arXiv queries: exact phrase -> AND of kept terms.
 
-    @staticmethod
-    def _rerank_by_title_relevance(
-        papers: list[Paper], query: str, kept_terms: list[str]
-    ) -> list[Paper]:
-        """Promote exact/strong title matches ahead of abstract-heavy hits, preserving ties."""
-        norm_query = normalize_title_key(query)
-        if not norm_query or len(papers) <= 1:
-            return papers
-        kept_tokens = [
-            tok
-            for term in kept_terms
-            if (norm_term := normalize_title_key(term))
-            for tok in norm_term.split()
-        ]
-
-        def _tier(paper: Paper) -> int:
-            norm_title = normalize_title_key(paper.title)
-            if not norm_title:
-                return 4
-            if norm_title == norm_query:
-                return 0
-            if norm_title.startswith(norm_query + " "):
-                return 1
-            if f" {norm_query} " in f" {norm_title} ":
-                return 2
-            if kept_tokens:
-                title_tokens = set(norm_title.split())
-                if all(tok in title_tokens for tok in kept_tokens):
-                    return 3
-            return 4
-
-        return sorted(papers, key=_tier)
-
-    @classmethod
-    def _build_search_query_with_fallback(cls, query: str) -> tuple[str, Optional[str]]:
-        """Build a single-request phrase-boosted + stopword-filtered AND arXiv query."""
+        Deliberately no OR step: an OR fallback returns unrelated noise for
+        missing queries and pads short exact matches with off-topic hits.
+        Returning fewer results (or none) is the honest answer.
+        """
         normalized = " ".join((query or "").split())
         if not normalized:
-            return ("", None)
+            return ("",)
         if cls._is_structured_query(normalized):
-            return (normalized, None)
-        terms = normalized.split()
-        if len(terms) == 1:
-            return (f"all:{normalized}", None)
+            return (normalized,)
+        tokens = [
+            tok
+            for raw in normalized.split()
+            if (tok := raw.strip(cls._EDGE_PUNCT)) and any(ch.isalnum() for ch in tok)
+        ]
+        if not tokens:
+            return (f'all:"{normalized}"',)
+        if len(tokens) == 1:
+            return (f"all:{tokens[0]}",)
         phrase = f'all:"{normalized}"'
-        kept = cls._extract_kept_terms(normalized)
+        kept = [tok for tok in tokens if tok.lower() not in cls._LUCENE_STOPWORDS]
         if not kept:
-            return (phrase, None)
+            return (phrase,)
         if len(kept) == 1:
-            return (f"{phrase} OR all:{kept[0]}", None)
-        and_clause = " AND ".join(f"all:{term}" for term in kept)
-        return (f"{phrase} OR ({and_clause})", None)
+            return (phrase, f"all:{kept[0]}")
+        and_query = " AND ".join(f"all:{tok}" for tok in kept)
+        return (phrase, and_query)
 
     @classmethod
     def _build_search_query(cls, query: str) -> str:
-        """AND plain multi-word terms while preserving explicit quotes and arXiv syntax."""
-        return cls._build_search_query_with_fallback(query)[0]
+        """Return the primary arXiv query for 'query'."""
+        return cls._build_search_queries(query)[0]
 
     # -- parsing ----------------------------------------------------------
 

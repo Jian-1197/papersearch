@@ -31,8 +31,9 @@ import requests
 
 from .. import __version__
 from ..core.env import get_env
-from ..core.http import classify_rate_limit, extract_error_detail, retry_after
+from ..core.http import QuotaExhausted, classify_rate_limit, extract_error_detail, retry_after
 from ..core.model import Paper
+from ..core.quota import QuotaCache, format_quota_wait, scope_fingerprint
 from ..core.ratelimit import (
     GateTimeout,
     RateLimiter,
@@ -131,6 +132,9 @@ class BaseSource:
         self._limiter: Optional[RateLimiter] = (
             self.registry.for_url(self.BASE_URL) if self.BASE_URL else None
         )
+        # Only consult/persist the file-backed quota cache on real sessions so
+        # injected test sessions stay isolated from ~/.paperx/quota.json.
+        self._quota_cache: Optional[QuotaCache] = QuotaCache() if session is None else None
         self.session = session if session is not None else self._new_session()
 
     # -- construction -----------------------------------------------------
@@ -192,6 +196,43 @@ class BaseSource:
         self.sleep(delay)
         return not self._is_cancelled()
 
+    # -- quota cooldown ---------------------------------------------------
+
+    def _quota_scope(self) -> str:
+        auth = ""
+        headers = getattr(self.session, "headers", None)
+        if headers is not None:
+            auth = str(headers.get("Authorization") or "")
+        return scope_fingerprint(
+            auth,
+            str(getattr(self, "api_key", "") or ""),
+            str(getattr(self, "access_token", "") or ""),
+            str(getattr(self, "email", "") or ""),
+        )
+
+    def _raise_if_quota_cached(self) -> None:
+        if self._quota_cache is None or not self.name:
+            return
+        active = self._quota_cache.active(self.name, scope=self._quota_scope())
+        if active is None:
+            return
+        remaining, _reason = active
+        raise QuotaExhausted(
+            f"skipped: quota resets in {format_quota_wait(remaining)}",
+            reset_in=remaining,
+            skipped=True,
+        )
+
+    def _record_quota(self, quota: QuotaExhausted) -> None:
+        if self._quota_cache is None or not self.name or getattr(quota, "skipped", False):
+            return
+        self._quota_cache.record(
+            self.name,
+            quota.reset_in,
+            reason=str(quota),
+            scope=self._quota_scope(),
+        )
+
     # -- request path -----------------------------------------------------
 
     @property
@@ -218,6 +259,7 @@ class BaseSource:
             raise RuntimeError(
                 f"{type(self).__name__} has no BASE_URL, so its requests cannot be rate limited"
             )
+        self._raise_if_quota_cached()
         self._effective_timeout(timeout)
         remaining = self._remaining_budget()
         slot_timeout = max(0.1, remaining) if remaining is not None else None
@@ -293,6 +335,7 @@ class BaseSource:
                 if response.status_code == 429:
                     quota = classify_rate_limit(response)
                     if quota is not None:
+                        self._record_quota(quota)
                         raise quota from None
                 if attempt < self.MAX_ATTEMPTS - 1:
                     last_error = requests.HTTPError(

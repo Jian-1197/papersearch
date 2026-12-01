@@ -157,7 +157,16 @@ def test_exit_codes() -> None:
 
         code, _out, err = run(["search", "q", "--min-citations", "-1"], home)
         eq("negative min-citations exits 1", code, EXIT_USAGE)
-        check("negative min-citations reports reason", "min-citations" in err.lower(), err)
+        check("negative min-citations reports reason", "min-citations" in err.lower() or "non-negative" in err.lower(), err)
+
+        code, _out, _err = run(["search", "q", "--timeout", "0"], home)
+        eq("zero timeout exits 1", code, EXIT_USAGE)
+
+        code, _out, _err = run(["search", "q", "--timeout", "-5"], home)
+        eq("negative timeout exits 1", code, EXIT_USAGE)
+
+        code, _out, _err = run(["search", "q", "-n", "0"], home)
+        eq("zero limit exits 1", code, EXIT_USAGE)
 
         code, _out, err = run(["search", "q", "--filter", "is_oa:true"], home)
         eq("filter with multi-source exits 1", code, EXIT_USAGE)

@@ -29,6 +29,7 @@ paperx search "attention is all you need" -s arxiv,crossref -n 5
 paperx search "graph neural networks" --year 2020-2025 --fields title,venue,doi,year   # --year 支持 2024 / 2020-2025 / 2022- / -2024
 paperx search "transformer" --sort citations --min-citations 100 --year 2020-          # 去重后按引用/日期排序（arxiv/openreview/zenodo 自身无引用数，按富化后 citations 过滤）
 paperx search "gnn" --sort date --json
+paperx search "gnn" --merge-fuzzy                    # 仅 search 支持：额外按归一化完整标题+第一作者姓氏跨源合并（收益有限，search-batch 未接入）
 paperx search "gnn" --fail-on-source-error          # 有源失败时退出 3
 
 # 单源原生 --filter 速查（仅限单源 openalex / crossref / acm，多源或其它源报错退 1；更多字段见 reference.md）
@@ -42,6 +43,7 @@ paperx search-batch queries.json -o results.json --fresh
 # 下载到本地缓存（默认同时尝试 latex + html + pdf）
 paperx fetch 1706.03762
 paperx fetch 10.1038/nature12373 --pdf --json
+paperx fetch 10.1093/bib/bbad467 --pdf --deep --json  # 默认仅查直链+Unpaywall，加 --deep 再查 CORE/EuropePMC/OpenAIRE
 paperx fetch 1706.03762 --pdf -f                    # 忽略缓存强制重取
 
 # 深读 arXiv：LaTeX 源码（默认，无损保留表格/公式/引用）
@@ -100,8 +102,8 @@ paperx store gc -y                                  # 不加 -y 为干跑
 ]
 ```
 
-- 允许字段：`id`、`query`、`sources`、`limit`、`year`（单年或区间 `2020-2025` / `2022-` / `-2024`）、`timeout`、`sort`、`min_citations`、`filter`（未知字段会报错；省略 `id` 自动编号；CLI 亦支持 `--sort` / `--min-citations` 设全局默认）。
-- 每条完成后原子落盘；重跑时仅复用**全局配置与该项选项完全一致且上次成功**的结果，失败项自动重试；加 `--fresh` 强制全量重跑。
+- 允许字段：`id`、`query`、`sources`、`limit`、`year`（单年或区间 `2020-2025` / `2022-` / `-2024`）、`timeout`、`sort`、`min_citations`、`filter`（未知字段会报错；省略 `id` 自动编号；CLI 亦支持 `--sort` / `--min-citations` 设全局默认；不支持 `--merge-fuzzy`）。
+- 每条完成后原子落盘，状态区分 `ok`、`partial`（有结果但部分源失败）与 `error`（零结果且源失败）；重跑时 `ok` 与 `partial` 均复用缓存，`error` 自动重试；加 `--fresh` 强制全量重跑。
 
 ## 标识符与退出码
 
@@ -117,7 +119,7 @@ paperx store gc -y                                  # 不加 -y 为干跑
 3. **`graph --filter` 方向与 CLI flag 相反**：`--references`（它引了谁）/ `--cited-by`（谁引了它）以目标论文为主语；`--filter` 直接透传 OpenAlex 原生语法（如 `cites:W123` 表示引用了 W123 的论文）。
 4. **`tex` 只拉取 LaTeX 一种 artifact**：不会顺带缓存 HTML/PDF；需要全量缓存请显式用 `paperx fetch`。
 5. **arXiv 老论文 `/e-print/` 可能实际是 PDF**：若 `tex` 提示 `is a PDF, not a LaTeX source package`，改用 `html` 或 `fetch --pdf --json`（`fetch --json` 的 `format` 字段由字节魔数判定）。
-6. **单源失败默认不返回非零码**：失败源记录在 `errors`/`warnings`，不影响其它源；脚本需严格判定全成功时加 `--fail-on-source-error`。
+6. **单源失败默认不返回非零码**：失败源记录在 `errors` / `source_status` / `warnings`，表格区分为 `QUOTA` / `TIMEOUT` / `NET` / `HTTP4XX` / `HTTP5XX` / `ERR` 并在底部汇总；不影响其它源。脚本需严格判定全成功时加 `--fail-on-source-error`。明确返回配额重置窗口（如 OpenAlex）的源会缓存冷却时间到 `~/.paperx/quota.json`，冷却期内直接跳过并发出提示；配置新 key 或执行 `paperx config unset quota`（或 `<source>_quota`）可清除。
 7. **`store gc` 默认干跑**：必须加 `-y` 才实际删除孤儿对象。
 8. **`html --table` 序号从 1 开始**：若论文含无编号表，序号可能与标题编号错位，先跑 `--files` 确认。
 9. **PowerShell 下请用 `$LASTEXITCODE` 判退出码**：直接运行 `pwsh -Command "paperx ..."` 时，若 `paperx` 向 `stderr` 输出了 warning，外层 `pwsh` 进程退出码可能变成 `1`，而 `$LASTEXITCODE` 才是 `paperx` 的真实退出码（如部分源失败时的 `3`）；脚本/CI 中应检查 `$LASTEXITCODE` 或先重定向 `stderr`。
@@ -128,6 +130,7 @@ paperx store gc -y                                  # 不加 -y 为干跑
 |---|---|
 | `Unpaywall was not queried` | 执行 `paperx config set email ...` 后重试 |
 | `core` 缺失 + 429 | 等 1 分钟，或配置 `core_api_key` |
+| `openalex:QUOTA` / `skipped: quota resets in ...` | OpenAlex 当日配额耗尽；等待提示时间后恢复，或 `paperx config set openalex_api_key ...`；需强制重试可执行 `paperx config unset openalex_quota` |
 | `no artifact available` | 跑 `paperx fetch <id>` 看详细回退报告（区分付费墙、缺邮箱或无效 ID） |
 | `LaTeX source / HTML rendering is only available for arXiv papers` | 正常：非 arXiv 改用 `paperx fetch <id> --pdf --json` |
 | `is a PDF, not a LaTeX source package` / `no .tex files` / `has no LaTeX source` | 改用 `paperx html <id>` 或 `paperx fetch <id> --pdf --json` |

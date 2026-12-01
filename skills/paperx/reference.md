@@ -39,7 +39,8 @@ Run 'paperx <command> --help' for command-specific options.
 usage: paperx search [-h] [--json] [-s SOURCES] [-n LIMIT]
                      [--fail-on-source-error] [--year YEAR]
                      [--sort {relevance,citations,date}] [--min-citations N]
-                     [--filter FILTER] [--timeout TIMEOUT] [--fields LIST]
+                     [--filter FILTER] [--timeout TIMEOUT] [--merge-fuzzy]
+                     [--fields LIST]
                      query
 
 positional arguments:
@@ -65,6 +66,8 @@ options:
   --filter FILTER       native upstream filter for a single source only
                         (openalex, crossref, acm)
   --timeout TIMEOUT     per-source timeout in seconds
+  --merge-fuzzy         also merge records sharing normalized title and first-
+                        author surname
   --fields LIST         comma-separated paper fields to keep (e.g.
                         title,doi,year)
 ```
@@ -74,6 +77,7 @@ options:
 - **`--year`**：同时支持单年（`2024`）与年份区间（`2020-2025`、`2022-`、`-2024`；区间非法或 `start > end` 退出码 `1`）。自动翻译到全部 8 个源（arXiv `submittedDate`、OpenAlex `publication_year`、Crossref/ACM `from-pub-date`/`until-pub-date`、Europe PMC `PUB_YEAR`、CORE `yearPublished`、Zenodo `publication_date`、OpenReview 客户端年份过滤）。
 - **`--sort` 与 `--min-citations`**：严格在跨源去重合并（`dedupe`）**之后**执行，不改变 first-wins 主身份（`source`/`paper_id`/`pdf_url` 仍由源优先级决定）。`arxiv` / `openreview` / `zenodo` 自身不提供引用数，因此过滤与排序读取的是去重富化后的 `citations`。指定 `--sort citations` 或 `--min-citations` 时，文本表格会自动追加 `cited` 列（`--json` 不受影响）。
 - **`--filter`**：仅支持单源 `openalex`、`crossref`、`acm`（`acm` 自动与内置 `prefix:10.1145` 及 `--year` 拼接）。多源或其它单源一律报错并退出 `1`；若上游因字段/语法错返回 HTTP 400，会在 `errors`/`warnings` 中给出上游报错摘要。
+- **`--merge-fuzzy`**：仅 `search` 支持（未接入 `search-batch`）。因真实跨源重复常卡在缺少作者或 DOI，开启后对多数查询收益有限，默认保持关闭。
 
 ## paperx search-batch --help
 
@@ -102,7 +106,8 @@ options:
   --fresh               ignore successful cached queries
 ```
 
-- `search-batch` 条目允许字段：`id`、`query`、`sources`、`limit`、`year`（支持 `2024`、`2020-2025`、`2022-`、`-2024`）、`timeout`、`sort`、`min_citations`、`filter`（仅单源 `openalex`/`crossref`/`acm`）。
+- `search-batch` 条目允许字段：`id`、`query`、`sources`、`limit`、`year`（支持 `2024`、`2020-2025`、`2022-`、`-2024`）、`timeout`、`sort`、`min_citations`、`filter`（仅单源 `openalex`/`crossref`/`acm`；不支持 `merge_fuzzy`）。
+- 条目状态区分 `ok`、`partial`（有论文返回但部分源失败）与 `error`（零结果且源失败/异常）；`stats.failed` 仅统计 `error`，`stats.partial` 单独计数（`source_errors` 非空仍使命令退出码为 `3`）。断点续跑同时复用 `ok` 与 `partial` 缓存，仅重试 `error`。
 - `cache_key` 规范化：`2024` / `"2024"` / `"2024-2024"` 统一归一化为整数 `2024`，区间字符串去除首尾空格；未传 `sort`/`min_citations`/`filter` 或保持默认 `sort="relevance"` 时保持与旧版 checkpoint 兼容。
 
 ## paperx sources --help
@@ -118,7 +123,8 @@ options:
 ## paperx fetch --help
 
 ```
-usage: paperx fetch [-h] [--json] [--tex | --html | --pdf] [-f] identifier
+usage: paperx fetch [-h] [--json] [--tex | --html | --pdf] [-f] [--deep]
+                    identifier
 
 positional arguments:
   identifier   arXiv id, DOI, PMID or PMCID
@@ -130,6 +136,8 @@ options:
   --html       HTML rendering only
   --pdf        PDF only
   -f, --force  ignore the cache and refetch
+  --deep       also query CORE, Europe PMC and OpenAIRE when Unpaywall finds
+               no copy
 ```
 
 ## paperx tex --help
@@ -278,7 +286,7 @@ options:
   --json      emit machine-readable JSON instead of tables
 ```
 
-`config list` / `config get` / `config set` 默认对 `*_key`、`*_token`、`*_secret`、`*_password` 键掩码输出（含 `--json`）；需要查看明文时可在 `config list` 或 `config get` 后传 `--reveal`。
+`config list` / `config get` / `config set` 默认对 `*_key`、`*_token`、`*_secret`、`*_password` 键掩码输出（含 `--json`）；需要查看明文时可在 `config list` 或 `config get` 后传 `--reveal`。另外，`paperx config unset quota`（或 `<source>_quota`，如 `openalex_quota`）可清除 `~/.paperx/quota.json` 中的配额冷却缓存；更新对应 API key / email 时也会自动失效该源冷却。
 
 ## --fields 可用字段（search）
 
@@ -339,7 +347,8 @@ options:
   "per_source": {
     "arxiv": 1
   },
-  "errors": {}
+  "errors": {},
+  "source_status": {}
 }
 ```
 
@@ -347,6 +356,7 @@ options:
 - `per_source`：每源原始条数（失败源为 0）
 - `errors`：源名 → 错误消息；默认**单源失败不置非零退出码**（加
   `--fail-on-source-error` 时才退 3）
+- `source_status`：源名 → 结构化失败状态 `{kind, message, retry_after?, skipped?}`，`kind` 取值 `quota` / `timeout` / `network` / `http_4xx` / `http_5xx` / `unknown`
 - 不带 `--fields` 的 `papers[i]` 字段：title, source, paper_id, authors(list),
   abstract, doi, published_date, updated_date, pdf_url, url, venue, categories(list),
   keywords(list), citations(int), references(list), extra(object)
@@ -430,8 +440,8 @@ latex——这时 `format` 会如实报 `pdf`。
 
 - `search`：仅在传了 `--fail-on-source-error` **且** `errors` 非空时为 3。
   不传该 flag 时，源失败只进 warnings，退出码仍是 0。
-- `search-batch`：任一查询 `status=="error"` 或有 `source_errors` 即为 3；
-  全部成功（含"零结果"）为 0。
+- `search-batch`：任一查询 `status=="error"`、`"partial"` 或有 `source_errors` 即为 3；
+  全部 `ok`（含"零结果"）为 0。
 - `argparse` 默认用法错误退 2，CLI 已重映射为 1（2 专用于"未找到"或未识别标识符）。
 - Windows PowerShell 下若命令向 `stderr` 输出了 warning，外层 `pwsh` 进程退出码可能变成 1；脚本中应读取 `$LASTEXITCODE`（或重定向 `stderr`）以获取真实的 `paperx` 退出码。
 

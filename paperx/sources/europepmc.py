@@ -19,6 +19,7 @@ what the fetch layer's fallback chain wants. That metadata is preserved in
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import Any, Optional
 
@@ -29,6 +30,21 @@ from .base import BaseSource, parse_year_range
 logger = logging.getLogger(__name__)
 
 
+def _parse_author_string(raw: str) -> list[str]:
+    """Split Europe PMC lite 'authorString' ('Joel W, Ramachandran A.') into 'Surname, Initials'."""
+    authors: list[str] = []
+    for entry in (raw or "").split(","):
+        token = " ".join(entry.split()).rstrip(".")
+        if not token:
+            continue
+        parts = token.rsplit(" ", 1)
+        if len(parts) == 2 and re.fullmatch(r"[A-Z]{1,4}", parts[1]):
+            authors.append(f"{parts[0]}, {parts[1]}")
+        else:
+            authors.append(token)
+    return authors
+
+
 class EuropePMCSearcher(BaseSource):
     """Searcher for Europe PMC."""
 
@@ -36,6 +52,7 @@ class EuropePMCSearcher(BaseSource):
     BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
     ACCEPT = "application/json"
     DEFAULT_TIMEOUT: float = 15.0
+    MAX_ATTEMPTS: int = 2
 
     #: Europe PMC honours pageSize up to 1000; this endpoint's documented
     #: default is 25, so the clamp is what makes 'limit' mean anything.
@@ -70,7 +87,7 @@ class EuropePMCSearcher(BaseSource):
             "query": effective_query,
             "pageSize": wanted,
             "format": "json",
-            "resultType": "core",
+            "resultType": str(kwargs.get("result_type") or "lite"),
         }
         for flag in ("has_fulltext", "open_access"):
             if flag in kwargs:
@@ -84,8 +101,13 @@ class EuropePMCSearcher(BaseSource):
         self._raise_for_status(response)
         data = response.json()
 
+        result_list = data.get("resultList") if isinstance(data, dict) else None
+        raw_results = result_list.get("result") if isinstance(result_list, dict) else None
+        if not isinstance(raw_results, list):
+            raw_results = []
+
         papers: list[Paper] = []
-        for item in data.get("resultList", {}).get("result", []):
+        for item in raw_results:
             try:
                 paper = self._parse_item(item)
             except Exception as exc:
@@ -110,11 +132,13 @@ class EuropePMCSearcher(BaseSource):
             if not pmid.isdigit():
                 return None
             query = f"EXT_ID:{pmid}"
-        papers = self.search(query, limit=1)
+        papers = self.search(query, limit=1, result_type="core")
         return papers[0] if papers else None
 
     def _parse_item(self, item: dict[str, Any]) -> Optional[Paper]:
         """Map one Europe PMC result to a Paper."""
+        if not isinstance(item, dict):
+            return None
         paper_id = item.get("id", "")
         if not paper_id:
             return None
@@ -132,7 +156,7 @@ class EuropePMCSearcher(BaseSource):
             return None
 
         authors: list[str] = []
-        author_list = item.get("authorList", {}).get("author", [])
+        author_list = (item.get("authorList") or {}).get("author", [])
         if isinstance(author_list, list):
             for author in author_list:
                 if isinstance(author, dict):
@@ -143,6 +167,8 @@ class EuropePMCSearcher(BaseSource):
                     authors.append(author)
         elif isinstance(author_list, str):
             authors = [author_list]
+        if not authors and item.get("authorString"):
+            authors = _parse_author_string(str(item["authorString"]))
 
         abstract = item.get("abstractText", "") or ""
         doi = item.get("doi", "") or item.get("doiId", "")
@@ -164,7 +190,7 @@ class EuropePMCSearcher(BaseSource):
 
         landing_url = ""
         pdf_url = ""
-        urls = item.get("fullTextUrlList", {}).get("fullTextUrl", [])
+        urls = (item.get("fullTextUrlList") or {}).get("fullTextUrl", [])
         entries = urls if isinstance(urls, list) else [urls] if isinstance(urls, dict) else []
         for entry in entries:
             if not isinstance(entry, dict):
@@ -175,6 +201,14 @@ class EuropePMCSearcher(BaseSource):
                 landing_url = value
             elif style == "pdf" and not pdf_url:
                 pdf_url = value
+
+        pmcid_raw = str(item.get("pmcid") or "").strip().upper()
+        if pmcid_raw and not pmcid_raw.startswith("PMC"):
+            pmcid_raw = f"PMC{pmcid_raw}"
+        if not pdf_url and pmcid_raw and (
+            item.get("inPMC") == "Y" or item.get("inEPMC") == "Y" or item.get("hasPDF") == "Y"
+        ):
+            pdf_url = f"https://europepmc.org/articles/{pmcid_raw}?pdf=render"
 
         if not landing_url:
             if doi:
@@ -188,7 +222,7 @@ class EuropePMCSearcher(BaseSource):
                 )
 
         keywords: list[str] = []
-        keyword_list = item.get("keywordList", {}).get("keyword", [])
+        keyword_list = (item.get("keywordList") or {}).get("keyword", [])
         if isinstance(keyword_list, list):
             keywords = [kw for kw in keyword_list if isinstance(kw, str)]
         elif isinstance(keyword_list, str):
@@ -198,7 +232,7 @@ class EuropePMCSearcher(BaseSource):
         extra: dict[str, Any] = {
             "journal": journal_title,
             "pub_type": "article",
-            "issn": item.get("journalISSN", ""),
+            "issn": item.get("journalISSN") or item.get("journalIssn") or "",
             "is_open_access": item.get("isOpenAccess", "N") == "Y",
             "open_access_licence": item.get("openAccessLicence", ""),
             "pmid": item.get("pmid", ""),
