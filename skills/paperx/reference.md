@@ -278,6 +278,8 @@ options:
   --json      emit machine-readable JSON instead of tables
 ```
 
+`config list` / `config get` / `config set` 默认对 `*_key`、`*_token`、`*_secret`、`*_password` 键掩码输出（含 `--json`）；需要查看明文时可在 `config list` 或 `config get` 后传 `--reveal`。
+
 ## --fields 可用字段（search）
 
 `title` `authors` `year` `venue` `doi` `paper_id` `source` `published_date`
@@ -329,9 +331,9 @@ options:
   "count": 1,
   "papers": [
     {
-      "title": "Tool Attention Is All You Need: ...",
+      "title": "Attention Is All You Need",
       "doi": "",
-      "year": "2026"
+      "year": "2017"
     }
   ],
   "per_source": {

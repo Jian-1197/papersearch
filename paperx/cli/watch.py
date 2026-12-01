@@ -162,7 +162,7 @@ class WatchStore:
         return True
 
     def check(
-        self, topic: Optional[str], *, limit: int = 5, timeout: float = 60.0
+        self, topic: Optional[str], *, limit: int = 5, timeout: float = 35.0
     ) -> list[dict]:
         """Search every watch (or one) and report papers not seen before.
 

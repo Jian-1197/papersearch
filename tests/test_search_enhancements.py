@@ -446,9 +446,9 @@ class TestSingleSourceFilter:
         assert app.main(["search", "q", "-s", "crossref", "--filter", "has-abstract:true", "--year", "2020-2022", "--json"]) == EXIT_OK
         assert app.main(["search", "q", "-s", "acm", "--filter", "type:proceedings-article", "--json"]) == EXIT_OK
         assert calls == [
-            (["openalex"], {"limit": 10, "timeout": 60.0, "filter": "is_oa:true"}),
-            (["crossref"], {"limit": 10, "timeout": 60.0, "filter": "has-abstract:true", "year": "2020-2022"}),
-            (["acm"], {"limit": 10, "timeout": 60.0, "filter": "type:proceedings-article"}),
+            (["openalex"], {"limit": 10, "timeout": 35.0, "filter": "is_oa:true"}),
+            (["crossref"], {"limit": 10, "timeout": 35.0, "filter": "has-abstract:true", "year": "2020-2022"}),
+            (["acm"], {"limit": 10, "timeout": 35.0, "filter": "type:proceedings-article"}),
         ]
 
         # Multi-source, default all-sources, unsupported single source, and empty filter all fail with exit 1.
@@ -564,7 +564,7 @@ class TestSearchBatchEnhancements:
             "query": "transformers",
             "sources": ["openalex"],
             "limit": 10,
-            "timeout": 60.0,
+            "timeout": 35.0,
             "year": "2020-2022",
             "filter": "is_oa:true",
         }

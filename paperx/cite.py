@@ -34,8 +34,8 @@ from .core.ids import (
     PMID,
     UNKNOWN,
     PaperId,
+    canonicalize_arxiv_alias,
     is_arxiv_doi,
-    parse_arxiv_doi,
     parse_id,
 )
 from .core.model import (
@@ -265,11 +265,7 @@ def _resolve_one(
 ) -> Optional[_ResolvedRecord]:
     # arXiv DataCite DOIs (10.48550/arXiv.<id>) represent preprints, so treat
     # them identically to bare arXiv identifiers.
-    effective_id = identifier
-    if identifier.kind == DOI:
-        from_doi = parse_arxiv_doi(identifier.value)
-        if from_doi is not None:
-            effective_id = from_doi
+    effective_id = canonicalize_arxiv_alias(identifier)
 
     if use_cache:
         cached = _load_meta_cache(store, effective_id, prefer_published=prefer_published)

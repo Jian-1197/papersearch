@@ -24,7 +24,7 @@ from typing import Optional
 
 import requests
 
-from ..core.ids import ARXIV, PaperId
+from ..core.ids import ARXIV, PaperId, canonicalize_arxiv_alias
 from ..core.store import LATEX, Artifact, Store
 from .download import DownloadResult, download_to_tempfile
 from .errors import FetchFailed
@@ -68,6 +68,7 @@ def fetch_latex(
     rather than a directory tree the store cannot hash.
     """
     report = LatexReport()
+    identifier = canonicalize_arxiv_alias(identifier)
 
     if identifier.kind != ARXIV:
         return report

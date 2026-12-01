@@ -276,6 +276,20 @@ def is_arxiv_doi(doi: str) -> bool:
     return parse_arxiv_doi(doi) is not None
 
 
+def canonicalize_arxiv_alias(identifier: PaperId) -> PaperId:
+    """Convert an arXiv DataCite DOI (10.48550/arXiv.*) to its canonical ARXIV PaperId."""
+    if identifier.kind == DOI:
+        from_doi = parse_arxiv_doi(identifier.value)
+        if from_doi is not None:
+            return PaperId(
+                kind=ARXIV,
+                value=from_doi.value,
+                version=from_doi.version,
+                raw=identifier.raw or from_doi.raw,
+            )
+    return identifier
+
+
 def parse_id(raw: str) -> PaperId:
     """Parse any supported identifier.
 

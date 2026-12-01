@@ -25,11 +25,19 @@ from typing import Callable, Optional
 import requests
 
 from ..core.env import get_env
-from ..core.ids import PaperId
+from ..core.ids import DOI, PaperId, canonicalize_arxiv_alias, parse_doi, parse_id
 from ..core.store import HTML, LATEX, PDF, Artifact, Store
 from .download import DownloadResult, download_to_tempfile
 from .errors import FetchError, FetchFailed, TitleMismatch
-from .fallback import Candidate, candidates_for, resolve_openaire, resolve_unpaywall
+from .fallback import (
+    Candidate,
+    candidates_for,
+    resolve_core,
+    resolve_europepmc,
+    resolve_openaire,
+    resolve_unpaywall,
+    resolver_chain,
+)
 from .verify import verify_pdf_title
 
 logger = logging.getLogger(__name__)
@@ -111,6 +119,8 @@ def fetch_pdf(
         exists" is an answer about the corpus, and the CLI exits 0 on it.
     """
     report = FetchReport()
+    raw_identifier = identifier
+    identifier = canonicalize_arxiv_alias(identifier)
 
     if use_cache:
         cached = store.lookup(identifier, PDF)
@@ -134,74 +144,166 @@ def fetch_pdf(
                 title = str(stored)
                 break
 
-    # A DOI has no derivable URL: the OA copies live in repositories that have
-    # to be asked. Resolvers are consulted only when nothing so far can serve
-    # this identifier, so a working arXiv link never pays for an extra lookup.
-    resolver_note = ""
-    if not candidates and identifier.kind == "doi":
+    def try_candidates(batch: list[Candidate], seen_urls: set[str]) -> Optional[Artifact]:
+        for candidate in batch:
+            if not candidate.url or candidate.url in seen_urls:
+                continue
+            seen_urls.add(candidate.url)
+            attempt = Attempt(url=candidate.url, origin=candidate.origin, ok=False)
+            report.attempts.append(attempt)
+            try:
+                artifact = _download_one(
+                    session,
+                    candidate,
+                    store=store,
+                    deadline=deadline,
+                    allow_title_check=allow_title_check,
+                    title=title,
+                    sleep=sleep,
+                    registry=registry,
+                )
+            except (FetchFailed, FetchError) as exc:
+                attempt.reason = str(exc)
+                logger.debug("candidate %s rejected: %s", candidate.url, exc)
+                continue
+
+            attempt.ok = True
+            attempt.size = artifact.size
+            report.artifact = artifact
+            return artifact
+        return None
+
+    seen_urls: set[str] = set()
+    if candidates and try_candidates(candidates, seen_urls) is not None:
+        return report
+
+    # A DOI (including an alias like 10.48550/arXiv.* when direct arXiv PDF
+    # fails, or a DOI whose direct/metadata pdf_url failed) has OA copies in
+    # repositories that have to be asked. Resolvers are consulted lazily
+    # stage-by-stage, stopping as soon as one stage yields a valid PDF.
+    fallback_doi_id = _fallback_doi_for(raw_identifier, identifier, paper)
+    if fallback_doi_id is not None:
         email = get_env("UNPAYWALL_EMAIL", "")
-        for candidate in _resolve_doi(session, identifier, email=email, registry=registry):
-            candidates.append(candidate)
-        if not candidates:
+        core_api_key = get_env("CORE_API_KEY", "")
+        any_resolver_candidate = False
+        for stage in resolver_chain():
+            if stage == "unpaywall" and not email:
+                continue
+            stage_candidates = _resolve_for_stage(
+                stage,
+                session,
+                fallback_doi_id,
+                email=email,
+                core_api_key=core_api_key,
+                registry=registry,
+            )
+            if stage_candidates:
+                any_resolver_candidate = True
+            if fallback_doi_id != identifier:
+                stage_candidates = [
+                    Candidate(
+                        url=c.url,
+                        origin=c.origin,
+                        identifier=identifier,
+                        headers=c.headers,
+                    )
+                    for c in stage_candidates
+                ]
+            if stage_candidates and try_candidates(stage_candidates, seen_urls) is not None:
+                return report
+
+        if not any_resolver_candidate:
             # 'no retrievable copy' and 'we never asked the one service that
             # might have had it' are very different answers, and the second is
             # fixable by the user. Saying nothing here made a missing contact
             # address look like a paywall.
             if not email:
-                resolver_note = (
+                report.notes = [
+                    "CORE, Europe PMC and OpenAIRE returned no open copy; "
                     "Unpaywall was not queried because no contact address is "
                     "configured; set one with 'paperx config set email you@example.org'"
-                )
+                ]
             else:
-                resolver_note = (
-                    "OpenAIRE and Unpaywall were queried and returned no open copy"
-                )
+                report.notes = [
+                    "Unpaywall, CORE, Europe PMC and OpenAIRE were queried and returned no open copy"
+                ]
+            if not report.attempts:
+                logger.info("no PDF candidates for %s", identifier)
+            return report
 
-    if not candidates:
-        # Nothing to try at all: distinguish "we asked everyone and got nothing"
-        # from "we never asked the one service that could have answered".
+    if not candidates and not report.attempts:
         logger.info("no PDF candidates for %s", identifier)
-        report.notes = [resolver_note] if resolver_note else []
-        return report
-
-    for candidate in candidates:
-        attempt = Attempt(url=candidate.url, origin=candidate.origin, ok=False)
-        report.attempts.append(attempt)
-        try:
-            artifact = _download_one(
-                session,
-                candidate,
-                store=store,
-                deadline=deadline,
-                allow_title_check=allow_title_check,
-                title=title,
-                sleep=sleep,
-                registry=registry,
-            )
-        except (FetchFailed, FetchError) as exc:
-            attempt.reason = str(exc)
-            logger.debug("candidate %s rejected: %s", candidate.url, exc)
-            continue
-
-        attempt.ok = True
-        attempt.size = artifact.size
-        report.artifact = artifact
-        return report
-
     return report
 
 
-def _resolve_doi(session: requests.Session, identifier, *, email: str, registry=None) -> list[Candidate]:
+def _fallback_doi_for(
+    raw_identifier: PaperId,
+    canonical_identifier: PaperId,
+    paper,
+) -> Optional[PaperId]:
+    """Return a DOI PaperId for OA resolution after direct candidates fail."""
+    if raw_identifier.kind == DOI:
+        return raw_identifier
+    raw_text = getattr(canonical_identifier, "raw", "")
+    if raw_text:
+        try:
+            reparsed = parse_id(raw_text)
+        except ValueError:
+            reparsed = None
+        if reparsed is not None and reparsed.kind == DOI:
+            return reparsed
+    paper_doi = getattr(paper, "doi", "") if paper is not None else ""
+    parsed_doi = parse_doi(paper_doi)
+    if parsed_doi is not None:
+        return PaperId(kind=DOI, value=parsed_doi, raw=paper_doi)
+    return None
+
+
+def _resolve_for_stage(
+    stage: str,
+    session: requests.Session,
+    identifier,
+    *,
+    email: str,
+    core_api_key: str = "",
+    registry=None,
+) -> list[Candidate]:
+    if stage == "openaire":
+        return resolve_openaire(session, identifier, registry=registry)
+    if stage == "core":
+        return resolve_core(session, identifier, api_key=core_api_key, registry=registry)
+    if stage == "europepmc":
+        return resolve_europepmc(session, identifier, registry=registry)
+    if stage == "unpaywall":
+        return resolve_unpaywall(session, identifier, email=email, registry=registry)
+    return []
+
+
+def _resolve_doi(
+    session: requests.Session,
+    identifier,
+    *,
+    email: str,
+    core_api_key: str = "",
+    registry=None,
+) -> list[Candidate]:
     """Ask the OA resolvers for repository copies of a DOI.
 
     Failure of any resolver is not fatal: an unreachable Unpaywall simply
     contributes no candidates, and the report will say the chain found nothing.
     """
     resolved: list[Candidate] = []
-    for candidate in resolve_openaire(session, identifier, registry=registry):
-        resolved.append(candidate)
-    for candidate in resolve_unpaywall(session, identifier, email=email, registry=registry):
-        resolved.append(candidate)
+    for stage in resolver_chain():
+        resolved.extend(
+            _resolve_for_stage(
+                stage,
+                session,
+                identifier,
+                email=email,
+                core_api_key=core_api_key,
+                registry=registry,
+            )
+        )
     if not resolved:
         logger.debug("no OA resolver produced a candidate for %s", identifier)
     return resolved

@@ -29,7 +29,7 @@ from typing import Any, Optional
 import requests
 
 from ..core.config import Settings
-from ..core.ids import PaperId, parse_id
+from ..core.ids import PaperId, canonicalize_arxiv_alias, parse_id
 from ..core.ratelimit import RateLimiterRegistry
 from ..core.store import HTML, LATEX, PDF, Artifact, Store
 from .download import DownloadResult, download_to_tempfile
@@ -41,8 +41,11 @@ from .fallback import (
     UNPAYWALL_API,
     Candidate,
     candidates_for,
+    resolve_core,
+    resolve_europepmc,
     resolve_openaire,
     resolve_unpaywall,
+    resolver_chain,
 )
 from .html import HtmlReport, fetch_html
 from .pdf import Attempt, FetchReport, fetch_pdf
@@ -92,6 +95,11 @@ class EnsureResult:
         return tuple(self.artifacts)
 
 
+def _resolve_fetch_id(identifier: str | PaperId) -> PaperId:
+    parsed = identifier if isinstance(identifier, PaperId) else parse_id(identifier)
+    return canonicalize_arxiv_alias(parsed)
+
+
 def ensure(
     identifier: str | PaperId,
     kind: str = PDF,
@@ -123,7 +131,7 @@ def ensure(
             wrong file reports None after trying every candidate; that is a
             corpus answer, not a transport failure.
     """
-    paper_id = identifier if isinstance(identifier, PaperId) else parse_id(identifier)
+    paper_id = _resolve_fetch_id(identifier)
     resolved_store = store or Store.from_settings()
     # The registry parameter used to be documented but never wired: the fetch
     # layer talked to arxiv.org and the OA resolvers with no pacing at all,
@@ -187,6 +195,7 @@ def ensure_all(
     session: Optional[requests.Session] = None,
     paper: Any = None,
     kinds: tuple[str, ...] = PREFERRED_ORDER,
+    registry: Optional[RateLimiterRegistry] = None,
     **kwargs: Any,
 ) -> EnsureResult:
     """Fetch every requested kind, best-effort.
@@ -194,7 +203,10 @@ def ensure_all(
     Unlike 'ensure', a failure for one kind never prevents the others: the
     result records what succeeded and notes what did not.
     """
-    paper_id = identifier if isinstance(identifier, PaperId) else parse_id(identifier)
+    paper_id = _resolve_fetch_id(identifier)
+    from ..core.ratelimit import default_registry as _default_registry
+
+    resolved_registry = registry if registry is not None else _default_registry()
     result = EnsureResult(identifier=paper_id)
 
     for kind in kinds:
@@ -209,6 +221,7 @@ def ensure_all(
                     store=store or Store.from_settings(),
                     session=session,
                     paper=paper,
+                    registry=resolved_registry,
                     **_filter_kwargs(kwargs, PDF_KWARGS),
                 )
             except (FetchFailed, FetchError) as exc:
@@ -227,6 +240,7 @@ def ensure_all(
                 store=store,
                 session=session,
                 paper=paper,
+                registry=resolved_registry,
                 **kwargs,
             )
         except FetchFailed as exc:
@@ -249,6 +263,7 @@ def fetch_report(
     store: Optional[Store] = None,
     session: Optional[requests.Session] = None,
     paper: Any = None,
+    registry: Optional[RateLimiterRegistry] = None,
     **kwargs: Any,
 ) -> FetchReport:
     """Like 'ensure' for PDFs, but returns the full attempt log.
@@ -256,12 +271,16 @@ def fetch_report(
     The CLI uses this to explain failures; 'ensure' is for callers that only
     care whether it worked.
     """
-    paper_id = identifier if isinstance(identifier, PaperId) else parse_id(identifier)
+    paper_id = _resolve_fetch_id(identifier)
+    from ..core.ratelimit import default_registry as _default_registry
+
+    resolved_registry = registry if registry is not None else _default_registry()
     return fetch_pdf(
         paper_id,
         store=store or Store.from_settings(),
         session=session,
         paper=paper,
+        registry=resolved_registry,
         **kwargs,
     )
 
@@ -297,8 +316,11 @@ __all__ = [
     "looks_like_pdf",
     "normalize_title",
     "pdf_support_available",
+    "resolve_core",
+    "resolve_europepmc",
     "resolve_openaire",
     "resolve_unpaywall",
+    "resolver_chain",
     "title_similarity",
     "titles_match",
     "verify_pdf_title",

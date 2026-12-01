@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..core.config import DEFAULT_SOURCES
-from ..core.ids import ARXIV, DOI, OPENALEX, UNKNOWN, parse_id
+from ..core.ids import ARXIV, DOI, OPENALEX, UNKNOWN, canonicalize_arxiv_alias, parse_id
 from ..core.model import SORT_CHOICES, postprocess_papers
 from ..core.store import HTML, LATEX, PDF, Store
 from ..fetch import (
@@ -67,12 +67,7 @@ def cmd_search(args: Any) -> Outcome:
     except ValueError as exc:
         raise SystemExit(_usage(str(exc)))
 
-    names = _split_sources(args.sources)
-    unknown = [name for name in names if name not in SOURCES]
-    if unknown:
-        raise SystemExit(
-            _usage(f"unknown source(s): {', '.join(unknown)}; available: {', '.join(available())}")
-        )
+    names = _parse_valid_sources(args.sources)
 
     effective_sources = names or list(DEFAULT_SOURCES)
     kwargs: dict[str, Any] = {}
@@ -193,7 +188,7 @@ def cmd_sources(args: Any) -> Outcome:
 
 def cmd_fetch(args: Any) -> Outcome:
     """Download artifacts for one identifier into the store."""
-    identifier = parse_id(args.identifier)
+    identifier = canonicalize_arxiv_alias(parse_id(args.identifier))
     store = Store.from_settings()
 
     wanted: tuple[str, ...]
@@ -253,7 +248,7 @@ def cmd_tex(args: Any) -> Outcome:
     import tempfile
     from .. import texsource
 
-    identifier = parse_id(args.identifier)
+    identifier = canonicalize_arxiv_alias(parse_id(args.identifier))
     if identifier.kind == UNKNOWN:
         return Outcome(
             payload={
@@ -537,7 +532,7 @@ def cmd_html(args: Any) -> Outcome:
     package is missing tables that the HTML build still has. Where a table was
     published as an image, it says so instead of inventing cells.
     """
-    identifier = parse_id(args.identifier)
+    identifier = canonicalize_arxiv_alias(parse_id(args.identifier))
     if identifier.kind == UNKNOWN:
         return Outcome(
             payload={
@@ -870,7 +865,7 @@ def cmd_watch(args: Any) -> Outcome:
     if args.action == "add":
         if not args.topic:
             raise SystemExit(_usage("watch add needs a topic"))
-        record = watches.add(args.topic, sources=_split_sources(args.sources) or None)
+        record = watches.add(args.topic, sources=_parse_valid_sources(args.sources) or None)
         return Outcome(payload={"watch": record}, kind="watch-add")
 
     if args.action == "check":
@@ -899,16 +894,27 @@ def cmd_config(args: Any) -> Outcome:
     only affects processes started afterwards, which fails silently once and
     then looks like a bug in the tool.
     """
-    from ..core.userconfig import KNOWN_KEYS, config_path, load, set_value, unset_value
+    from ..core.userconfig import (
+        KNOWN_KEYS,
+        config_path,
+        is_secret_key,
+        load,
+        mask_secret,
+        redact_values,
+        set_value,
+        unset_value,
+    )
 
     if args.action == "path":
         return Outcome(payload={"path": str(config_path())}, kind="config-path")
 
     if args.action == "list":
+        reveal = bool(getattr(args, "reveal", False))
+        raw_values = load()
         return Outcome(
             payload={
                 "path": str(config_path()),
-                "values": load(),
+                "values": raw_values if reveal else redact_values(raw_values),
                 "known": KNOWN_KEYS,
             },
             kind="config-list",
@@ -921,17 +927,20 @@ def cmd_config(args: Any) -> Outcome:
             path = set_value(args.key, args.value)
         except KeyError as exc:
             raise SystemExit(_usage(str(exc.args[0] if exc.args else exc)))
+        key = args.key.strip().lower().replace("-", "_")
+        display_value = mask_secret(args.value) if is_secret_key(key) else args.value
         return Outcome(
-            payload={"path": str(path), "key": args.key.lower(), "value": args.value},
+            payload={"path": str(path), "key": key, "value": display_value},
             kind="config-set",
         )
 
     if args.action == "unset":
         if not args.key:
             raise SystemExit(_usage("config unset needs a key"))
+        key = args.key.strip().lower().replace("-", "_")
         removed = unset_value(args.key)
         return Outcome(
-            payload={"key": args.key.lower(), "removed": removed},
+            payload={"key": key, "removed": removed},
             kind="config-unset",
             exit_code=EXIT_OK if removed else EXIT_NOT_FOUND,
         )
@@ -947,7 +956,12 @@ def cmd_config(args: Any) -> Outcome:
                 kind="config-get",
                 exit_code=EXIT_NOT_FOUND,
             )
-        return Outcome(payload={"key": key, "value": values[key]}, kind="config-get")
+        reveal = bool(getattr(args, "reveal", False))
+        raw_value = values[key]
+        display_value = (
+            raw_value if (reveal or not is_secret_key(key)) else mask_secret(raw_value)
+        )
+        return Outcome(payload={"key": key, "value": display_value}, kind="config-get")
 
     raise SystemExit(_usage(f"unknown config action {args.action!r}"))
 
@@ -1042,6 +1056,16 @@ def _split_sources(value: Optional[str]) -> list[str]:
     if not value:
         return []
     return [part.strip() for part in re.split(r"[,\s]+", value) if part.strip()]
+
+
+def _parse_valid_sources(value: Optional[str]) -> list[str]:
+    names = _split_sources(value)
+    unknown = [name for name in names if name not in SOURCES]
+    if unknown:
+        raise SystemExit(
+            _usage(f"unknown source(s): {', '.join(unknown)}; available: {', '.join(available())}")
+        )
+    return names
 
 
 def _host_of(url: str) -> str:

@@ -12,6 +12,7 @@ from paperx.core.ids import (
     PMCID,
     PMID,
     UNKNOWN,
+    canonicalize_arxiv_alias,
     extract_doi,
     is_arxiv_doi,
     parse_arxiv_doi,
@@ -151,6 +152,24 @@ class TestArxivDataCiteDoi:
     def test_rejects_publisher_doi(self):
         assert parse_arxiv_doi("10.1145/3708319") is None
         assert not is_arxiv_doi("10.1038/nature12373")
+
+    def test_canonicalize_arxiv_alias_preserves_parse_id_and_normalizes_aliases(self):
+        # parse_id keeps DataCite DOIs typed as DOI
+        raw = parse_id("10.48550/arXiv.1706.03762")
+        assert raw.kind == DOI
+
+        for variant, expected_value in (
+            ("10.48550/arXiv.1706.03762", "1706.03762"),
+            ("10.48550/arxiv.1706.03762", "1706.03762"),
+            ("https://doi.org/10.48550/arXiv.1706.03762", "1706.03762"),
+            ("10.48550/arXiv.hep-th/9901001", "hep-th/9901001"),
+        ):
+            canonical = canonicalize_arxiv_alias(parse_id(variant))
+            assert canonical.kind == ARXIV
+            assert canonical.value == expected_value
+
+        publisher = parse_id("10.1038/nature12373")
+        assert canonicalize_arxiv_alias(publisher) is publisher
 
 
 class TestUnknown:

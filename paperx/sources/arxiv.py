@@ -22,9 +22,9 @@ What was kept verbatim, because it is hard-won:
   and shape, and that each entry can actually be consumed.
 * '_is_soft_rate_limit' -- arXiv also signals throttling with a 200 whose body
   is the literal text "Rate exceeded.".
-* '_build_search_query' -- plain multi-word prose is AND-ed per term;
-  explicit quotes and structured queries (ti:, au:, AND/OR/ANDNOT) pass
-  through untouched.
+* '_build_search_query' -- plain multi-word prose combines exact phrase OR
+  stopword-filtered AND terms in one request; explicit quotes and structured
+  queries (ti:, au:, AND/OR/ANDNOT) pass through untouched.
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ import feedparser
 import requests
 
 from ..core.ids import extract_doi, parse_arxiv
-from ..core.model import Paper
-from .base import BaseSource, parse_year_range
+from ..core.model import Paper, normalize_title_key
+from .base import BaseSource, YearRange, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -66,12 +66,26 @@ class ArxivSearcher(BaseSource):
     RETRY_DELAY = 1.5
     SOFT_LIMIT_DELAY = 5.0
     MAX_RESULTS_PER_REQUEST = 2000
+    #: Minimum candidate pool fetched for plain multi-word relevance searches
+    #: so exact title matches buried below newer abstracts still surface.
+    RERANK_POOL_SIZE = 30
 
     _FIELD_PREFIX_RE = re.compile(
         r"(?:^|\s)(ti|au|abs|co|jr|cat|rn|id|all):",
         re.IGNORECASE,
     )
     _BOOLEAN_OP_RE = re.compile(r"(?:^|\s)(AND|OR|ANDNOT)(?:\s|$)")
+    _EDGE_PUNCT = ".,;:!?()[]{}'\"-\u2013\u2014"
+    _ENGLISH_STOPWORDS = frozenset({
+        "a", "an", "and", "are", "as", "at", "be", "but", "by",
+        "do", "does", "did", "for", "from", "had", "has", "have",
+        "he", "her", "his", "how", "i", "if", "in", "into", "is",
+        "it", "its", "my", "no", "not", "of", "on", "or", "our",
+        "she", "so", "such", "than", "that", "the", "their", "then",
+        "there", "these", "they", "this", "to", "was", "we", "were",
+        "what", "when", "where", "which", "who", "why", "will", "with",
+        "you", "your",
+    })
 
     def search(self, query: str, *, limit: int = 10, **kwargs: Any) -> list[Paper]:
         """Search arXiv.
@@ -86,21 +100,67 @@ class ArxivSearcher(BaseSource):
         Raises:
             requests.RequestException: when no usable response was obtained.
         """
-        search_query = self._build_search_query(query)
+        normalized = " ".join((query or "").split())
+        primary_query, fallback_query = self._build_search_query_with_fallback(query)
         year_range = parse_year_range(kwargs.get("year"))
-        if year_range is not None:
-            if year_range.end is not None and year_range.end < 1990:
-                return []
-            start = max(1990, year_range.start) if year_range.start is not None else 1990
-            end = year_range.end if year_range.end is not None else 9999
-            clause = f"submittedDate:[{start:04d}01010000 TO {end:04d}12312359]"
-            search_query = f"({search_query}) AND {clause}" if search_query else clause
+        if year_range is not None and year_range.end is not None and year_range.end < 1990:
+            return []
 
+        wanted = max(1, int(limit))
+        sort_by = kwargs.get("sort_by", "relevance")
+        sort_order = kwargs.get("sort_order", "descending")
+        is_plain_multiword = (
+            bool(normalized)
+            and not self._is_structured_query(normalized)
+            and len(normalized.split()) > 1
+        )
+        should_rerank = is_plain_multiword and sort_by == "relevance"
+        fetch_limit = (
+            min(max(wanted, self.RERANK_POOL_SIZE), self.MAX_RESULTS_PER_REQUEST)
+            if should_rerank
+            else wanted
+        )
+        papers = self._fetch_papers(
+            self._apply_year_range(primary_query, year_range),
+            limit=fetch_limit,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+        if not papers and fallback_query is not None and not self._is_cancelled():
+            papers = self._fetch_papers(
+                self._apply_year_range(fallback_query, year_range),
+                limit=fetch_limit,
+                sort_by=sort_by,
+                sort_order=sort_order,
+            )
+        if should_rerank and papers:
+            papers = self._rerank_by_title_relevance(
+                papers, normalized, self._extract_kept_terms(normalized)
+            )
+        return papers[:wanted]
+
+    @staticmethod
+    def _apply_year_range(search_query: str, year_range: Optional[YearRange]) -> str:
+        if year_range is None:
+            return search_query
+        start = max(1990, year_range.start) if year_range.start is not None else 1990
+        end = year_range.end if year_range.end is not None else 9999
+        clause = f"submittedDate:[{start:04d}01010000 TO {end:04d}12312359]"
+        return f"({search_query}) AND {clause}" if search_query else clause
+
+    def _fetch_papers(
+        self,
+        search_query: str,
+        *,
+        limit: int,
+        sort_by: str,
+        sort_order: str,
+    ) -> list[Paper]:
         params = {
             "search_query": search_query,
             "max_results": max(1, min(int(limit), self.MAX_RESULTS_PER_REQUEST)),
-            "sortBy": kwargs.get("sort_by", "relevance"),
-            "sortOrder": kwargs.get("sort_order", "descending"),
+            "sortBy": sort_by,
+            "sortOrder": sort_order,
         }
         response = self._request_with_retries(params)
 
@@ -149,24 +209,32 @@ class ArxivSearcher(BaseSource):
         *when to try again* -- the sleeps happen outside the gate.
         """
         response: requests.Response | None = None
+        last_error: Optional[Exception] = None
         saw_unusable_406 = False
 
         for attempt in range(self.MAX_ATTEMPTS):
+            if self._is_cancelled():
+                break
             try:
                 response = self._get(params=params)
             except requests.RequestException as exc:
                 response = None
+                last_error = exc
                 logger.warning("arXiv request failed (attempt %s/%s): %s",
                                attempt + 1, self.MAX_ATTEMPTS, exc)
+                if isinstance(exc, requests.Timeout) and self._is_cancelled():
+                    break
                 if attempt < self.MAX_ATTEMPTS - 1:
-                    self.sleep((attempt + 1) * self.RETRY_DELAY)
+                    if not self._sleep_with_budget((attempt + 1) * self.RETRY_DELAY):
+                        break
                 continue
 
             if response.status_code == 200:
                 if not self._is_soft_rate_limit(response):
                     return response
                 if attempt < self.MAX_ATTEMPTS - 1:
-                    self.sleep((attempt + 1) * self.SOFT_LIMIT_DELAY)
+                    if not self._sleep_with_budget((attempt + 1) * self.SOFT_LIMIT_DELAY):
+                        break
                     continue
                 raise requests.RequestException(
                     "arxiv rate-limited: 'Rate exceeded.' body persisted "
@@ -178,12 +246,14 @@ class ArxivSearcher(BaseSource):
                     return response
                 saw_unusable_406 = True
                 if attempt < self.MAX_ATTEMPTS - 1:
-                    self.sleep((attempt + 1) * self.RETRY_DELAY)
+                    if not self._sleep_with_budget((attempt + 1) * self.RETRY_DELAY):
+                        break
                 continue
 
             if response.status_code in self.RETRYABLE_STATUS_CODES:
                 if attempt < self.MAX_ATTEMPTS - 1:
-                    self.sleep((attempt + 1) * self.RETRY_DELAY)
+                    if not self._sleep_with_budget((attempt + 1) * self.RETRY_DELAY):
+                        break
                     continue
                 if response.status_code == 429:
                     raise requests.RequestException(
@@ -198,9 +268,11 @@ class ArxivSearcher(BaseSource):
                 f"no successful response within {self.MAX_ATTEMPTS} attempts"
             )
         if response is None:
+            if self._is_cancelled():
+                raise requests.Timeout(f"{self.name} exceeded search timeout budget") from last_error
             raise requests.RequestException(
                 f"arxiv search failed: no response after {self.MAX_ATTEMPTS} attempts"
-            )
+            ) from last_error
         raise requests.RequestException(
             f"arxiv search failed: HTTP {response.status_code}"
         )
@@ -246,21 +318,82 @@ class ArxivSearcher(BaseSource):
             return False
 
     @classmethod
-    def _build_search_query(cls, query: str) -> str:
-        """AND plain multi-word terms while preserving explicit quotes and arXiv syntax."""
-        normalized = " ".join((query or "").split())
-        if not normalized:
-            return ""
-        if (
+    def _is_structured_query(cls, normalized: str) -> bool:
+        return bool(
             '"' in normalized
             or cls._FIELD_PREFIX_RE.search(normalized)
             or cls._BOOLEAN_OP_RE.search(normalized)
-        ):
-            return normalized
+        )
+
+    @classmethod
+    def _extract_kept_terms(cls, normalized: str) -> list[str]:
+        kept: list[str] = []
+        for term in normalized.split():
+            cleaned = term.strip(cls._EDGE_PUNCT)
+            if not cleaned or not any(ch.isalnum() for ch in cleaned):
+                continue
+            if cleaned.lower() in cls._ENGLISH_STOPWORDS:
+                continue
+            kept.append(cleaned)
+        return kept
+
+    @staticmethod
+    def _rerank_by_title_relevance(
+        papers: list[Paper], query: str, kept_terms: list[str]
+    ) -> list[Paper]:
+        """Promote exact/strong title matches ahead of abstract-heavy hits, preserving ties."""
+        norm_query = normalize_title_key(query)
+        if not norm_query or len(papers) <= 1:
+            return papers
+        kept_tokens = [
+            tok
+            for term in kept_terms
+            if (norm_term := normalize_title_key(term))
+            for tok in norm_term.split()
+        ]
+
+        def _tier(paper: Paper) -> int:
+            norm_title = normalize_title_key(paper.title)
+            if not norm_title:
+                return 4
+            if norm_title == norm_query:
+                return 0
+            if norm_title.startswith(norm_query + " "):
+                return 1
+            if f" {norm_query} " in f" {norm_title} ":
+                return 2
+            if kept_tokens:
+                title_tokens = set(norm_title.split())
+                if all(tok in title_tokens for tok in kept_tokens):
+                    return 3
+            return 4
+
+        return sorted(papers, key=_tier)
+
+    @classmethod
+    def _build_search_query_with_fallback(cls, query: str) -> tuple[str, Optional[str]]:
+        """Build a single-request phrase-boosted + stopword-filtered AND arXiv query."""
+        normalized = " ".join((query or "").split())
+        if not normalized:
+            return ("", None)
+        if cls._is_structured_query(normalized):
+            return (normalized, None)
         terms = normalized.split()
-        if len(terms) > 1:
-            return " AND ".join(f"all:{term}" for term in terms)
-        return f"all:{normalized}"
+        if len(terms) == 1:
+            return (f"all:{normalized}", None)
+        phrase = f'all:"{normalized}"'
+        kept = cls._extract_kept_terms(normalized)
+        if not kept:
+            return (phrase, None)
+        if len(kept) == 1:
+            return (f"{phrase} OR all:{kept[0]}", None)
+        and_clause = " AND ".join(f"all:{term}" for term in kept)
+        return (f"{phrase} OR ({and_clause})", None)
+
+    @classmethod
+    def _build_search_query(cls, query: str) -> str:
+        """AND plain multi-word terms while preserving explicit quotes and arXiv syntax."""
+        return cls._build_search_query_with_fallback(query)[0]
 
     # -- parsing ----------------------------------------------------------
 

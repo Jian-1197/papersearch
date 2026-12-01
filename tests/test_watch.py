@@ -170,3 +170,15 @@ class TestWatchStabilityAndEviction:
         assert isinstance(seen_dict, dict)
         assert "arxiv:1706.03762" in seen_dict
         assert "ntitle:attention is all you need|surname:vaswani" in seen_dict
+
+
+def test_cli_watch_add_rejects_unknown_source(tmp_path: Path, monkeypatch, capsys):
+    from paperx.cli import app
+    from paperx.cli.output import EXIT_USAGE
+    from paperx.core.config import ENV_HOME
+
+    monkeypatch.setenv(ENV_HOME, str(tmp_path))
+    assert app.main(["watch", "add", "gnn", "-s", "not_a_source"]) == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "unknown source(s): not_a_source" in err
+    assert not (tmp_path / "watch.json").exists()

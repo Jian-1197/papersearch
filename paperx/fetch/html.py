@@ -20,7 +20,7 @@ from typing import Optional
 
 import requests
 
-from ..core.ids import ARXIV, PaperId
+from ..core.ids import ARXIV, PaperId, canonicalize_arxiv_alias
 from ..core.store import HTML, Artifact, Store
 from .download import DownloadResult, download_to_tempfile
 from .errors import FetchFailed
@@ -55,6 +55,7 @@ def fetch_html(
 ) -> HtmlReport:
     """Download the arXiv HTML rendering, if one exists."""
     report = HtmlReport()
+    identifier = canonicalize_arxiv_alias(identifier)
 
     if identifier.kind != ARXIV:
         report.note = "HTML rendering is only available for arXiv identifiers"

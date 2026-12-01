@@ -33,6 +33,8 @@ _AUTHOR_SPLIT_RE = re.compile(r"\s*(?:;|\band\b|&)\s*")
 #: into two half-names and doubled the author list.
 _AUTHOR_COMMA_RE = re.compile(r"\s*,\s*")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_DATE_PREFIX_RE = re.compile(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?")
+_YEAR_IN_TEXT_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 _NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "phd", "md"})
 _PREPRINT_VENUE_RE = re.compile(
     r"^(?:arxiv(?:\s*\([^)]*\))?|corr|biorxiv|medrxiv|ssrn|preprint|submitted\s+to\b.*)$",
@@ -108,6 +110,77 @@ def first_author_surname(authors: Iterable[str]) -> str:
         if surname:
             return surname
     return ""
+
+
+def _author_surnames(authors: Iterable[str]) -> frozenset[str]:
+    """Set of normalised non-empty surnames for all authors."""
+    surnames: set[str] = set()
+    for author in authors:
+        surname = author_surname(author)
+        if surname:
+            surnames.add(surname)
+    return frozenset(surnames)
+
+
+def _is_specific_title(norm_title: str) -> bool:
+    """True when a normalised title is specific enough for secondary matching."""
+    return len(norm_title.split()) >= 3 or len(norm_title) >= 20
+
+
+def _authors_overlap_sufficient(
+    raw_surnames: frozenset[str], existing_surnames: frozenset[str]
+) -> bool:
+    """Require distinctive author-surname overlap before merging on title alone."""
+    shared = len(raw_surnames & existing_surnames)
+    if shared == 0:
+        return False
+    if len(raw_surnames) == 1 and len(existing_surnames) == 1:
+        return True
+    min_len = min(len(raw_surnames), len(existing_surnames))
+    return shared >= 2 and (shared / min_len) >= 0.5
+
+
+def _paper_year(paper: "Paper") -> Optional[int]:
+    """Extract a 4-digit publication year from date or venue metadata, if known."""
+    pub = paper.published_date
+    if isinstance(pub, (date, datetime)):
+        return int(pub.year)
+    if isinstance(pub, str):
+        text = pub.strip()
+        if text:
+            match = _DATE_PREFIX_RE.match(text)
+            if match:
+                return int(match.group(1))
+    extra = paper.extra or {}
+    bib_year = extra.get("bibtex_year")
+    if isinstance(bib_year, str) and bib_year.isdigit() and len(bib_year) == 4:
+        return int(bib_year)
+    for text in (
+        paper.venue,
+        str(extra.get("published_venue") or ""),
+        str(extra.get("venue") or ""),
+    ):
+        if not text:
+            continue
+        match = _YEAR_IN_TEXT_RE.search(text)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _years_compatible(a: "Paper", b: "Paper", *, max_gap: int = 2) -> bool:
+    """When both records carry a year, allow preprint/published lag up to 'max_gap'."""
+    year_a = _paper_year(a)
+    year_b = _paper_year(b)
+    if year_a is not None and year_b is not None:
+        return abs(year_a - year_b) <= max_gap
+    return True
+
+
+def _bare_title_from_ntitle_key(key: str) -> str:
+    if not key.startswith("ntitle:"):
+        return ""
+    return key.split("|", 1)[0].removeprefix("ntitle:")
 
 
 def _is_preprint_venue(venue: str) -> bool:
@@ -482,6 +555,29 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
     key_to_index: dict[str, int] = {}
     slots: list[Optional[Paper]] = []
     ambiguous_titles: set[str] = set()
+    bare_title_clusters: dict[str, list[int]] = {}
+    ambiguous_bare_titles: set[str] = set()
+
+    def mark_bare_title_ambiguous(norm_title: str) -> None:
+        if not norm_title:
+            return
+        ambiguous_bare_titles.add(norm_title)
+        bare_key = f"ntitle:{norm_title}|surname:"
+        ambiguous_titles.add(bare_key)
+        key_to_index.pop(bare_key, None)
+
+    def mark_ntitle_ambiguous(ntitle_key: str) -> None:
+        ambiguous_titles.add(ntitle_key)
+        key_to_index.pop(ntitle_key, None)
+        mark_bare_title_ambiguous(_bare_title_from_ntitle_key(ntitle_key))
+
+    def register_bare_title(paper: Paper, idx: int) -> None:
+        norm_title = normalize_title_key(paper.title)
+        if not norm_title:
+            return
+        bucket = bare_title_clusters.setdefault(norm_title, [])
+        if idx not in bucket:
+            bucket.append(idx)
 
     for raw in papers:
         keys = raw.identity_keys()
@@ -502,8 +598,7 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
             if existing is None:
                 continue
             if k.startswith("ntitle:") and _conflicts_on_publisher_doi(existing, raw):
-                ambiguous_titles.add(k)
-                key_to_index.pop(k, None)
+                mark_ntitle_ambiguous(k)
                 logger.debug(
                     "dedupe: publisher DOI conflict on %s (%s vs %s); keeping separate",
                     k,
@@ -512,6 +607,98 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
                 )
                 continue
             matched_indices.append(idx)
+
+        # Conservative secondary same-title matching when first-author surname keys
+        # differ due to reordered or missing authors (e.g. OpenReview + CORE).
+        if not matched_indices:
+            norm_title = normalize_title_key(raw.title)
+            if (
+                norm_title
+                and _is_specific_title(norm_title)
+                and norm_title not in ambiguous_bare_titles
+            ):
+                active = [
+                    i for i in bare_title_clusters.get(norm_title, ())
+                    if slots[i] is not None
+                ]
+                if active:
+                    conflicting = next(
+                        (
+                            slots[i]
+                            for i in active
+                            if slots[i] is not None and _conflicts_on_publisher_doi(slots[i], raw)
+                        ),
+                        None,
+                    )
+                    if conflicting is not None:
+                        mark_bare_title_ambiguous(norm_title)
+                        logger.debug(
+                            "dedupe: publisher DOI conflict on bare title %r (%s vs %s); keeping separate",
+                            norm_title,
+                            _publisher_doi(conflicting),
+                            _publisher_doi(raw),
+                        )
+                    else:
+                        raw_surnames = _author_surnames(raw.authors)
+                        if raw_surnames:
+                            overlap: list[int] = []
+                            saw_authored_cluster = False
+                            saw_year_mismatch = False
+                            for i in active:
+                                existing = slots[i]
+                                assert existing is not None
+                                existing_surnames = _author_surnames(existing.authors)
+                                if existing_surnames:
+                                    saw_authored_cluster = True
+                                if not _years_compatible(existing, raw):
+                                    saw_year_mismatch = True
+                                    continue
+                                if existing_surnames and _authors_overlap_sufficient(
+                                    raw_surnames, existing_surnames
+                                ):
+                                    overlap.append(i)
+                            if overlap:
+                                matched_indices.extend(overlap)
+                                logger.debug(
+                                    "dedupe: matched %s(%s) by title+author overlap on %r",
+                                    raw.source,
+                                    raw.paper_id,
+                                    norm_title,
+                                )
+                            elif saw_authored_cluster or saw_year_mismatch:
+                                mark_bare_title_ambiguous(norm_title)
+                                logger.debug(
+                                    "dedupe: incompatible author surnames or years on same title %r; keeping separate",
+                                    norm_title,
+                                )
+                            elif len(active) == 1:
+                                matched_indices.append(active[0])
+                                logger.debug(
+                                    "dedupe: matched %s(%s) to authorless cluster on specific title %r",
+                                    raw.source,
+                                    raw.paper_id,
+                                    norm_title,
+                                )
+                        elif len(active) == 1:
+                            existing = slots[active[0]]
+                            assert existing is not None
+                            if _years_compatible(existing, raw):
+                                matched_indices.append(active[0])
+                                logger.debug(
+                                    "dedupe: matched authorless %s(%s) on specific title %r",
+                                    raw.source,
+                                    raw.paper_id,
+                                    norm_title,
+                                )
+                            else:
+                                mark_bare_title_ambiguous(norm_title)
+                                logger.debug(
+                                    "dedupe: year mismatch for authorless %s(%s) on %r; keeping separate",
+                                    raw.source,
+                                    raw.paper_id,
+                                    norm_title,
+                                )
+
         matched_indices.sort()
         if not matched_indices:
             idx = len(slots)
@@ -521,6 +708,7 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
                 if k in ambiguous_titles:
                     continue
                 key_to_index.setdefault(k, idx)
+            register_bare_title(cloned, idx)
             continue
 
         target_idx = matched_indices[0]
@@ -538,8 +726,7 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
                 other_keys = set(other.identity_keys())
                 for k in target.identity_keys():
                     if k.startswith("ntitle:") and k in other_keys:
-                        ambiguous_titles.add(k)
-                        key_to_index.pop(k, None)
+                        mark_ntitle_ambiguous(k)
                 logger.debug(
                     "dedupe: skipping cluster fold due to publisher DOI conflict (%s vs %s)",
                     _publisher_doi(target),
@@ -558,6 +745,11 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
             for k, v in list(key_to_index.items()):
                 if v == extra_idx:
                     key_to_index[k] = target_idx
+            for bucket in bare_title_clusters.values():
+                if extra_idx in bucket:
+                    bucket[:] = [target_idx if i == extra_idx else i for i in bucket]
+                    # Deduplicate while preserving order
+                    bucket[:] = list(dict.fromkeys(bucket))
 
         _merge_into(target, raw)
         logger.debug(
@@ -567,14 +759,14 @@ def dedupe(papers: Iterable[Paper]) -> list[Paper]:
             target.source,
             target.paper_id,
         )
+        register_bare_title(target, target_idx)
         for k in set(keys) | set(target.identity_keys()):
             if k in ambiguous_titles:
                 continue
             if k.startswith("ntitle:") and k in key_to_index:
                 existing_owner = slots[key_to_index[k]]
                 if existing_owner is not None and _conflicts_on_publisher_doi(existing_owner, target):
-                    ambiguous_titles.add(k)
-                    key_to_index.pop(k, None)
+                    mark_ntitle_ambiguous(k)
                     logger.debug(
                         "dedupe: publisher DOI conflict on %s after merge (%s vs %s)",
                         k,
@@ -596,8 +788,6 @@ def to_doi(paper: Paper) -> str:
 
 
 SORT_CHOICES: tuple[str, ...] = ("relevance", "citations", "date")
-
-_DATE_PREFIX_RE = re.compile(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?")
 
 
 def _date_sort_key(value: DateValue) -> tuple[int, int, int, int, int, int, int]:

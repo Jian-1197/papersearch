@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ from .base import (
     YearRange,
     default_registry,
     parse_year_range,
+    request_budget,
     validate_source_filter,
 )
 from .core import CORESearcher
@@ -226,14 +228,21 @@ async def _search_one(
     running synchronous code under a deadline.
     """
     loop = asyncio.get_running_loop()
+    cancel_event = threading.Event()
     # Keyword arguments cannot go through run_in_executor, so bind them here.
     call = functools.partial(source.search, query, limit=limit, **kwargs)
-    future = loop.run_in_executor(_EXECUTOR, call)
+
+    def _run() -> list[Paper]:
+        with request_budget(timeout, cancel_event):
+            return call()
+
+    future = loop.run_in_executor(_EXECUTOR, _run)
     if timeout is None:
         return await future, False
     try:
         return await asyncio.wait_for(asyncio.shield(future), timeout=timeout), False
     except asyncio.TimeoutError:
+        cancel_event.set()
         return [], True
 
 
@@ -301,14 +310,7 @@ async def search_all(
         papers, timed_out = outcome
         papers = list(papers or [])
         if timed_out:
-            # The wall-clock budget ran out for this source. The connector is
-            # synchronous code in a thread, so it could not be interrupted;
-            # whatever it returned after the deadline is reported as a
-            # timeout rather than silently discarded.
-            errors[name] = (
-                f"timeout: exceeded the {timeout}s per-source budget "
-                "(synchronous connector, could not be interrupted)"
-            )
+            errors[name] = f"timeout: exceeded the {timeout}s per-source budget"
             per_source[name] = 0
             logger.warning("source %r timed out after %ss", name, timeout)
             continue

@@ -20,10 +20,12 @@ Three smaller things are unified here too:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
+import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Iterator, Optional, Protocol, Sequence, runtime_checkable
 
 import requests
 
@@ -32,11 +34,40 @@ from ..core.env import get_env
 from ..core.http import classify_rate_limit, extract_error_detail, retry_after
 from ..core.model import Paper
 from ..core.ratelimit import (
+    GateTimeout,
     RateLimiter,
     RateLimiterRegistry,
     backoff_delay,
     default_registry,
 )
+
+_BUDGET_LOCAL = threading.local()
+
+
+@dataclass(slots=True)
+class _RequestBudget:
+    """Thread-local per-source wall-clock budget and cancellation signal."""
+
+    deadline: Optional[float]
+    cancel_event: threading.Event
+
+
+@contextmanager
+def request_budget(
+    timeout: Optional[float],
+    cancel_event: Optional[threading.Event] = None,
+) -> Iterator[None]:
+    """Bind a per-source wall-clock budget and cancel event to the current thread."""
+    previous = getattr(_BUDGET_LOCAL, "current", None)
+    deadline = time.monotonic() + max(0.0, float(timeout)) if timeout is not None else None
+    _BUDGET_LOCAL.current = _RequestBudget(
+        deadline=deadline,
+        cancel_event=cancel_event if cancel_event is not None else threading.Event(),
+    )
+    try:
+        yield
+    finally:
+        _BUDGET_LOCAL.current = previous
 
 @runtime_checkable
 class Source(Protocol):
@@ -109,6 +140,58 @@ class BaseSource:
         session.headers.update({"User-Agent": self.USER_AGENT, "Accept": self.ACCEPT})
         return session
 
+    # -- budget & cancellation --------------------------------------------
+
+    @staticmethod
+    def _current_budget() -> Optional[_RequestBudget]:
+        return getattr(_BUDGET_LOCAL, "current", None)
+
+    def _remaining_budget(self) -> Optional[float]:
+        budget = self._current_budget()
+        if budget is None or budget.deadline is None:
+            return None
+        return max(0.0, budget.deadline - time.monotonic())
+
+    def _is_cancelled(self) -> bool:
+        budget = self._current_budget()
+        if budget is None:
+            return False
+        if budget.cancel_event.is_set():
+            return True
+        if budget.deadline is not None and (budget.deadline - time.monotonic()) <= 0.05:
+            return True
+        return False
+
+    def _effective_timeout(self, timeout: Optional[float] = None) -> float:
+        base = self.DEFAULT_TIMEOUT if timeout is None else float(timeout)
+        budget = self._current_budget()
+        if budget is None:
+            return base
+        if self._is_cancelled():
+            raise requests.Timeout(f"{self.name} exceeded search timeout budget")
+        remaining = self._remaining_budget()
+        if remaining is None:
+            return base
+        return min(base, max(0.5, remaining))
+
+    def _sleep_with_budget(self, seconds: float) -> bool:
+        """Sleep up to 'seconds', aborting early if cancelled or budget runs out."""
+        delay = max(0.0, float(seconds))
+        budget = self._current_budget()
+        if budget is None:
+            self.sleep(delay)
+            return True
+        if self._is_cancelled():
+            return False
+        remaining = self._remaining_budget()
+        if remaining is not None and remaining <= delay + 0.5:
+            return False
+        if self.sleep is time.sleep:
+            interrupted = budget.cancel_event.wait(timeout=delay)
+            return not interrupted and not self._is_cancelled()
+        self.sleep(delay)
+        return not self._is_cancelled()
+
     # -- request path -----------------------------------------------------
 
     @property
@@ -135,14 +218,21 @@ class BaseSource:
             raise RuntimeError(
                 f"{type(self).__name__} has no BASE_URL, so its requests cannot be rate limited"
             )
-        with self._limiter.slot():
-            return self.session.get(
-                self._resolve_url(url),
-                params=params,
-                headers=headers,
-                timeout=self.DEFAULT_TIMEOUT if timeout is None else timeout,
-                **kwargs,
-            )
+        self._effective_timeout(timeout)
+        remaining = self._remaining_budget()
+        slot_timeout = max(0.1, remaining) if remaining is not None else None
+        try:
+            with self._limiter.slot(timeout=slot_timeout):
+                effective_timeout = self._effective_timeout(timeout)
+                return self.session.get(
+                    self._resolve_url(url),
+                    params=params,
+                    headers=headers,
+                    timeout=effective_timeout,
+                    **kwargs,
+                )
+        except GateTimeout as exc:
+            raise requests.Timeout(str(exc)) from exc
 
     def _resolve_url(self, url: Optional[str]) -> str:
         """Turn a connector's path into an absolute URL.
@@ -183,12 +273,17 @@ class BaseSource:
         """
         last_error: Optional[Exception] = None
         for attempt in range(self.MAX_ATTEMPTS):
+            if self._is_cancelled():
+                break
             try:
                 response = self._get(url, params=params, **kwargs)
             except requests.RequestException as exc:
                 last_error = exc
+                if isinstance(exc, requests.Timeout) and self._is_cancelled():
+                    break
                 if attempt < self.MAX_ATTEMPTS - 1:
-                    self.sleep(self._backoff_for(attempt))
+                    if not self._sleep_with_budget(self._backoff_for(attempt)):
+                        break
                 continue
 
             if response.status_code in self.RETRYABLE_STATUS_CODES:
@@ -203,14 +298,17 @@ class BaseSource:
                     last_error = requests.HTTPError(
                         f"{self.name} returned HTTP {response.status_code}", response=response
                     )
-                    self.sleep(
+                    if not self._sleep_with_budget(
                         self._backoff_for(attempt, self._retry_after(response))
-                    )
+                    ):
+                        break
                     continue
             return response
 
         if last_error is not None:
             raise last_error
+        if self._is_cancelled():
+            raise requests.Timeout(f"{self.name} exceeded search timeout budget")
         raise requests.RequestException(f"{self.name} request failed")
 
     def _backoff_for(self, attempt: int, retry_after: Optional[float] = None) -> float:

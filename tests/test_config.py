@@ -147,3 +147,98 @@ class TestEmailFallback:
         assert get_env("UNPAYWALL_EMAIL") == "env@example.org"
         assert get_env("CROSSREF_EMAIL") == "env@example.org"
         assert get_env("OPENALEX_EMAIL") == "env@example.org"
+
+
+class TestSecretMasking:
+    def test_mask_secret_helpers(self):
+        from paperx.core.userconfig import is_secret_key, mask_secret, redact_values
+
+        assert is_secret_key("core_api_key")
+        assert is_secret_key("zenodo_access_token")
+        assert is_secret_key("custom-secret")
+        assert not is_secret_key("email")
+        assert not is_secret_key("unpaywall_email")
+
+        assert mask_secret("short") == "****"
+        assert mask_secret("12345678") == "****"
+        assert mask_secret("abcdefghijklmnop") == "abcd\u2026mnop"
+        assert mask_secret("") == ""
+
+        redacted = redact_values(
+            {
+                "email": "user@example.org",
+                "core_api_key": "secret-core-key-9876",
+                "zenodo_access_token": "tok123",
+            }
+        )
+        assert redacted == {
+            "email": "user@example.org",
+            "core_api_key": "secr\u20269876",
+            "zenodo_access_token": "****",
+        }
+
+    def test_cli_config_masks_secrets_and_supports_reveal(self, tmp_path: Path, monkeypatch, capsys):
+        import json
+        from paperx.cli import app
+        from paperx.cli.output import EXIT_OK
+        from paperx.core.userconfig import load
+
+        monkeypatch.setenv(ENV_HOME, str(tmp_path))
+
+        assert app.main(["config", "set", "email", "user@example.org"]) == EXIT_OK
+        capsys.readouterr()
+
+        secret = "core_secret_token_xyz9"
+        assert app.main(["--json", "config", "set", "core_api_key", secret]) == EXIT_OK
+        set_json = json.loads(capsys.readouterr().out)
+        assert set_json["value"] == "core\u2026xyz9"
+        assert secret not in json.dumps(set_json)
+        assert load()["core_api_key"] == secret
+
+        assert app.main(["config", "list"]) == EXIT_OK
+        list_txt = capsys.readouterr().out
+        assert "user@example.org" in list_txt
+        assert "core\u2026xyz9" in list_txt
+        assert secret not in list_txt
+
+        assert app.main(["--json", "config", "list"]) == EXIT_OK
+        list_json = json.loads(capsys.readouterr().out)
+        assert list_json["values"]["email"] == "user@example.org"
+        assert list_json["values"]["core_api_key"] == "core\u2026xyz9"
+
+        assert app.main(["config", "get", "core_api_key"]) == EXIT_OK
+        get_txt = capsys.readouterr().out.strip()
+        assert get_txt == "core\u2026xyz9"
+
+        assert app.main(["--json", "config", "get", "core_api_key"]) == EXIT_OK
+        assert json.loads(capsys.readouterr().out)["value"] == "core\u2026xyz9"
+
+        # --reveal returns plaintext for both list and get
+        assert app.main(["--json", "config", "list", "--reveal"]) == EXIT_OK
+        assert json.loads(capsys.readouterr().out)["values"]["core_api_key"] == secret
+
+        assert app.main(["config", "get", "core_api_key", "--reveal"]) == EXIT_OK
+        assert capsys.readouterr().out.strip() == secret
+
+        assert app.main(["config", "get", "email"]) == EXIT_OK
+        assert capsys.readouterr().out.strip() == "user@example.org"
+
+        # Non-string secret values must still be masked, and key names in set/unset output normalized.
+        from paperx.core.userconfig import mask_secret, redact_values
+
+        assert mask_secret(123456) == "****"
+        assert mask_secret(["token"]) == "****"
+        assert mask_secret(None) is None
+        assert mask_secret("") == ""
+        redacted = redact_values({"core_api_key": 987654321, "email": "user@example.org"})
+        assert redacted["core_api_key"] == "****"
+
+        assert app.main(["--json", "config", "set", "CORE-API-KEY", secret]) == EXIT_OK
+        norm_set = json.loads(capsys.readouterr().out)
+        assert norm_set["key"] == "core_api_key"
+        assert norm_set["value"] == "core\u2026xyz9"
+        assert secret not in json.dumps(norm_set)
+
+        assert app.main(["--json", "config", "unset", "CORE-API-KEY"]) == EXIT_OK
+        norm_unset = json.loads(capsys.readouterr().out)
+        assert norm_unset == {"key": "core_api_key", "removed": True}

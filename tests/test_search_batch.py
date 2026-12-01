@@ -62,7 +62,7 @@ class TestInput:
         queries = load_queries(path)
         assert queries[0]["sources"] == ["arxiv", "crossref"]
         assert queries[0]["limit"] == 10
-        assert queries[0]["timeout"] == 60.0
+        assert queries[0]["timeout"] == 35.0
         assert queries[1] == {
             "id": "q002",
             "query": "two",
@@ -140,7 +140,7 @@ class TestExecution:
             return SearchResult(query=query)
 
         run_batch(path, tmp_path / "out.json", search_fn=fake_search)
-        assert calls == [("one", list(DEFAULT_SOURCES), {"limit": 10, "timeout": 60.0})]
+        assert calls == [("one", list(DEFAULT_SOURCES), {"limit": 10, "timeout": 35.0})]
 
     def test_exception_marks_one_error_and_continues(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", ["one", "two", "three"])

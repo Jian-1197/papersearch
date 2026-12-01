@@ -60,6 +60,31 @@ EMAIL_FALLBACK_ENVS: frozenset[str] = frozenset({
     "OPENALEX_EMAIL",
 })
 
+_SECRET_KEY_SUFFIXES = ("_key", "_token", "_secret", "_password")
+
+
+def is_secret_key(key: str) -> bool:
+    """True when 'key' names a sensitive credential such as an API key or token."""
+    normalized = (key or "").strip().lower().replace("-", "_")
+    return any(normalized.endswith(suffix) for suffix in _SECRET_KEY_SUFFIXES)
+
+
+def mask_secret(value: Any) -> Any:
+    """Mask a secret string so logs and terminals do not leak credentials."""
+    if value is None or value == "":
+        return value
+    if not isinstance(value, str) or len(value) <= 8:
+        return "****"
+    return f"{value[:4]}\u2026{value[-4:]}"
+
+
+def redact_values(values: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of config values with secret keys masked."""
+    return {
+        k: (mask_secret(v) if is_secret_key(k) else v)
+        for k, v in values.items()
+    }
+
 
 def config_path(settings: Optional[Settings] = None) -> Path:
     """Location of the user config file."""

@@ -118,16 +118,21 @@ class CORESearcher(BaseSource):
         """Fetch /search/works, retrying the statuses CORE documents as transient."""
         last_error: Optional[Exception] = None
         for attempt in range(self.MAX_ATTEMPTS):
+            if self._is_cancelled():
+                break
             try:
                 response = self._get("/search/works", params=params)
             except requests.Timeout as exc:
                 last_error = exc
+                if self._is_cancelled():
+                    break
                 if attempt < self.MAX_ATTEMPTS - 1:
-                    self.sleep(
+                    if not self._sleep_with_budget(
                         backoff_delay(
                             attempt, initial=self.BACKOFF_INITIAL, maximum=self.BACKOFF_MAXIMUM
                         )
-                    )
+                    ):
+                        break
                 continue
             except requests.RequestException as exc:
                 raise exc
@@ -145,14 +150,15 @@ class CORESearcher(BaseSource):
                     self._describe_failure(response), response=response
                 )
                 if attempt < self.MAX_ATTEMPTS - 1:
-                    self.sleep(
+                    if not self._sleep_with_budget(
                         backoff_delay(
                             attempt,
                             initial=self.BACKOFF_INITIAL,
                             maximum=self.BACKOFF_MAXIMUM,
                             jitter=self.BACKOFF_JITTER,
                         )
-                    )
+                    ):
+                        break
                 continue
 
             if response.status_code in {401, 403} and self.api_key:
@@ -175,6 +181,8 @@ class CORESearcher(BaseSource):
             self._raise_for_status(response)
             return response.json()
 
+        if self._is_cancelled():
+            raise requests.Timeout(f"{self.name} exceeded search timeout budget") from last_error
         if last_error is not None:
             raise last_error
         raise requests.RequestException("CORE search failed after repeated attempts")

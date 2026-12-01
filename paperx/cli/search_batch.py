@@ -29,7 +29,7 @@ from ..sources import (
 
 SCHEMA_VERSION = 1
 DEFAULT_LIMIT = 10
-DEFAULT_TIMEOUT = 60.0
+DEFAULT_TIMEOUT = 35.0
 
 SearchFunction = Callable[..., SearchResult]
 

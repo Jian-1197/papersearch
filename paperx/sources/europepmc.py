@@ -35,6 +35,7 @@ class EuropePMCSearcher(BaseSource):
     name = "europepmc"
     BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
     ACCEPT = "application/json"
+    DEFAULT_TIMEOUT: float = 15.0
 
     #: Europe PMC honours pageSize up to 1000; this endpoint's documented
     #: default is 25, so the clamp is what makes 'limit' mean anything.

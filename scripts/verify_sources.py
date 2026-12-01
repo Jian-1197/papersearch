@@ -653,17 +653,22 @@ def test_arxiv() -> None:
     # -- query construction
     eq("bare word is prefixed", ArxivSearcher._build_search_query("transformer"), "all:transformer")
     eq(
-        "multi-word prose is AND-ed per term",
+        "multi-word prose combines phrase and ANDed terms",
         ArxivSearcher._build_search_query("graph neural nets"),
-        "all:graph AND all:neural AND all:nets",
+        'all:"graph neural nets" OR (all:graph AND all:neural AND all:nets)',
     )
     eq("field prefix passes through", ArxivSearcher._build_search_query("ti:attention"), "ti:attention")
     eq("boolean passes through", ArxivSearcher._build_search_query("foo AND bar"), "foo AND bar")
     eq("quoted query passes through", ArxivSearcher._build_search_query('"exact phrase"'), '"exact phrase"')
     eq(
         "whitespace is normalised",
-        ArxivSearcher._build_search_query("  a   b  "),
-        "all:a AND all:b",
+        ArxivSearcher._build_search_query("  foo   bar  "),
+        'all:"foo bar" OR (all:foo AND all:bar)',
+    )
+    eq(
+        "stopwords are stripped from natural language queries",
+        ArxivSearcher._build_search_query("a survey of graph neural networks"),
+        'all:"a survey of graph neural networks" OR (all:survey AND all:graph AND all:neural AND all:networks)',
     )
 
     # -- soft rate limit: HTTP 200 whose body says "Rate exceeded."

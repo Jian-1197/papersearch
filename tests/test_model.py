@@ -438,3 +438,165 @@ class TestDedupe:
         merged = dedupe([epmc, cr_biorxiv])
         assert len(merged) == 1
         assert merged[0].doi == "10.1101/2024.01.01.123456"
+
+    def test_reordered_authors_merge_on_same_title(self):
+        openreview = Paper(
+            title="Neighborhood Attention Transformer",
+            source="openreview",
+            paper_id="or123",
+            authors=["Ali Hassani", "Steven Walton", "Humphrey Shi"],
+            venue="CVPR 2023",
+        )
+        core = Paper(
+            title="Neighborhood Attention Transformer",
+            source="core",
+            paper_id="core456",
+            authors=["Humphrey Shi", "Ali Hassani"],
+            citations=42,
+        )
+        merged = dedupe([openreview, core])
+        assert len(merged) == 1
+        assert merged[0].source == "openreview"
+        assert merged[0].citations == 42
+        assert merged[0].extra["sources"] == ["openreview", "core"]
+
+    def test_specific_title_merges_when_one_side_lacks_authors_in_either_order(self):
+        or_rec = Paper(
+            title="A Transformer with Stack Attention",
+            source="openreview",
+            paper_id="or1",
+            authors=["Jane Doe", "John Smith"],
+            venue="ICLR 2024",
+        )
+        core_no_authors = Paper(
+            title="A Transformer with Stack Attention",
+            source="core",
+            paper_id="core1",
+            authors=[],
+            citations=15,
+        )
+        merged_or_first = dedupe([or_rec, core_no_authors])
+        assert len(merged_or_first) == 1
+        assert merged_or_first[0].authors == ["Jane Doe", "John Smith"]
+        assert merged_or_first[0].citations == 15
+
+        merged_core_first = dedupe([core_no_authors, or_rec])
+        assert len(merged_core_first) == 1
+        assert merged_core_first[0].authors == ["Jane Doe", "John Smith"]
+        assert merged_core_first[0].venue == "ICLR 2024"
+
+    def test_short_generic_title_with_missing_authors_does_not_merge(self):
+        a = Paper(title="Introduction", source="openreview", authors=["Alice Wang"])
+        b = Paper(title="Introduction", source="core", authors=[])
+        assert len(dedupe([a, b])) == 2
+
+    def test_disjoint_authors_same_title_stay_separate_and_block_authorless_copy(self):
+        a = Paper(title="Robust Optimization Methods", source="openreview", authors=["Alice Wang"])
+        b = Paper(title="Robust Optimization Methods", source="core", authors=["Bob Miller"])
+        c = Paper(title="Robust Optimization Methods", source="europepmc", authors=[])
+        merged = dedupe([a, b, c])
+        assert len(merged) == 3
+
+        # Even if authorless came first, once two disjoint-authored papers appear,
+        # the third disjoint one stays separate (and after ambiguity no further authorless merges).
+        merged_rev = dedupe([c, a, b])
+        assert len(merged_rev) == 2
+        assert {p.source for p in merged_rev} == {"europepmc", "core"}
+
+    def test_single_shared_non_first_surname_across_years_or_venues_does_not_merge(self):
+        miccai = Paper(
+            title="Self-Supervised Medical Image Registration",
+            source="openreview",
+            paper_id="or-2018",
+            authors=["Alice Chen", "Ming Li", "Wei Zhang"],
+            venue="MICCAI 2018",
+            published_date=date(2018, 9, 1),
+        )
+        tmi = Paper(
+            title="Self-Supervised Medical Image Registration",
+            source="core",
+            paper_id="core-2024",
+            authors=["Bob Wang", "Ming Li", "Hong Liu"],
+            venue="IEEE TMI 2024",
+            published_date=date(2024, 3, 15),
+        )
+        authorless = Paper(
+            title="Self-Supervised Medical Image Registration",
+            source="europepmc",
+            paper_id="epmc-1",
+            authors=[],
+        )
+        assert len(dedupe([miccai, tmi, authorless])) == 3
+
+        # Even without years and with only 2 authors each, 1 shared non-first
+        # surname is insufficient to merge two papers with distinct first authors.
+        two_a = Paper(
+            title="Self-Supervised Medical Image Registration",
+            source="openreview",
+            authors=["Alice Chen", "Ming Li"],
+        )
+        two_b = Paper(
+            title="Self-Supervised Medical Image Registration",
+            source="core",
+            authors=["Bob Wang", "Ming Li"],
+        )
+        assert len(dedupe([two_a, two_b])) == 2
+
+    def test_short_generic_title_sharing_surname_does_not_merge(self):
+        a = Paper(
+            title="Deep Learning",
+            source="openreview",
+            authors=["Alice Chen", "Ming Li"],
+        )
+        b = Paper(
+            title="Deep Learning",
+            source="core",
+            authors=["Bob Wang", "Ming Li"],
+        )
+        c = Paper(
+            title="Deep Learning",
+            source="zenodo",
+            authors=["Ming Li", "Alice Chen"],
+        )
+        assert len(dedupe([a, b])) == 2
+        assert len(dedupe([a, c])) == 2
+
+    def test_reordered_authors_respect_year_proximity(self):
+        preprint_2022 = Paper(
+            title="Neighborhood Attention Transformer",
+            source="openreview",
+            paper_id="or-22",
+            authors=["Ali Hassani", "Steven Walton", "Humphrey Shi"],
+            published_date=date(2022, 4, 1),
+        )
+        journal_2023 = Paper(
+            title="Neighborhood Attention Transformer",
+            source="core",
+            paper_id="core-23",
+            authors=["Humphrey Shi", "Ali Hassani"],
+            published_date=date(2023, 6, 1),
+        )
+        unrelated_2026 = Paper(
+            title="Neighborhood Attention Transformer",
+            source="core",
+            paper_id="core-26",
+            authors=["Humphrey Shi", "Ali Hassani"],
+            published_date=date(2026, 1, 1),
+        )
+        assert len(dedupe([preprint_2022, journal_2023])) == 1
+        assert len(dedupe([preprint_2022, unrelated_2026])) == 2
+
+    def test_authorless_fallback_respects_year_proximity(self):
+        old = Paper(
+            title="A Transformer with Stack Attention",
+            source="openreview",
+            authors=["Jane Doe", "John Smith"],
+            venue="ICLR 2018",
+        )
+        later_authorless = Paper(
+            title="A Transformer with Stack Attention",
+            source="core",
+            authors=[],
+            published_date=date(2024, 5, 1),
+        )
+        assert len(dedupe([old, later_authorless])) == 2

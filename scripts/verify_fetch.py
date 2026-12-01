@@ -49,8 +49,11 @@ from paperx.fetch import (  # noqa: E402
     fetch_pdf,
     looks_like_pdf,
     normalize_title,
+    resolve_core,
+    resolve_europepmc,
     resolve_openaire,
     resolve_unpaywall,
+    resolver_chain,
     title_similarity,
     titles_match,
     verify_pdf_title,
@@ -638,29 +641,101 @@ def test_resolvers() -> None:
 
     eq("a dead resolver yields nothing", resolve_openaire(Boom(), doi), [])
 
-    # -- a DOI with no derivable URL is routed through the resolvers.
-    # OpenAIRE is consulted first and yields nothing here; Unpaywall then
+    # -- resolve_core and resolve_europepmc
+    eq("resolver chain order", resolver_chain(), ("unpaywall", "core", "europepmc", "openaire"))
+    core_blob = {
+        "results": [
+            {
+                "doi": "10.1038/nature12373",
+                "downloadUrl": "https://core.ac.uk/download/123.pdf",
+                "sourceFulltextUrls": ["https://repo.example.org/alt.pdf"],
+            }
+        ]
+    }
+    session = FakeSession(FakeResponse(200, json_data=core_blob))
+    found_core = resolve_core(session, doi, api_key="secret-key")
+    eq("core extracts downloadUrl and sourceFulltextUrls", [c.url for c in found_core], ["https://core.ac.uk/download/123.pdf", "https://repo.example.org/alt.pdf"])
+    eq("core sends Bearer header", session.calls[0]["headers"]["Authorization"], "Bearer secret-key")
+
+    epmc_blob = {
+        "resultList": {
+            "result": [
+                {
+                    "doi": "10.1038/nature12373",
+                    "pmcid": "PMC1817752",
+                    "fullTextUrlList": {
+                        "fullTextUrl": [
+                            {"documentStyle": "html", "url": "https://europepmc.org/article/1"},
+                            {"documentStyle": "pdf", "url": "https://europepmc.org/backend/ptpmcrender.fcgi?accid=PMC1817752&blobtype=pdf"},
+                        ]
+                    },
+                }
+            ]
+        }
+    }
+    session = FakeSession(FakeResponse(200, json_data=epmc_blob))
+    found_epmc = resolve_europepmc(session, doi)
+    eq(
+        "europepmc extracts pdf fulltext and pmcid render",
+        [c.url for c in found_epmc],
+        [
+            "https://europepmc.org/backend/ptpmcrender.fcgi?accid=PMC1817752&blobtype=pdf",
+            "https://europepmc.org/articles/PMC1817752?pdf=render",
+        ],
+    )
+
+    # -- a DOI with no derivable URL is routed through the lazy 4-stage resolvers.
+    # Unpaywall, CORE, and Europe PMC yield nothing here; OpenAIRE then
     # supplies the link. The email must be configured or Unpaywall is skipped
     # entirely, which is itself part of the contract.
     store, tmp = temp_store()
     try:
         import os as _os
 
+        previous_email = _os.environ.get("UNPAYWALL_EMAIL")
         _os.environ["UNPAYWALL_EMAIL"] = "tester@example.org"
         try:
             session = FakeSession(
-                FakeResponse(200, json_data={}),  # openaire: nothing
-                FakeResponse(200, json_data={"best_oa_location": {"url_for_pdf": "https://repo/found.pdf"}}),
+                FakeResponse(200, json_data={}),  # unpaywall: nothing
+                FakeResponse(200, json_data={}),  # core: nothing
+                FakeResponse(200, json_data={}),  # europepmc: nothing
+                FakeResponse(200, json_data=blob),  # openaire: found
                 FakeResponse(200, [MINIMAL_PDF]),
             )
             report = fetch_pdf(doi, store=store, session=session, allow_title_check=False)
             check("a doi is resolved through the oa chain", report.ok, report.reason)
-            eq("the resolved candidate is attributed", report.attempts[0].origin, "unpaywall")
-            eq("both resolvers were consulted", len([c for c in session.calls if "pdf" not in c["url"]]), 2)
+            eq("the resolved candidate is attributed", report.attempts[0].origin, "openaire")
+            eq("all four resolvers were consulted", len([c for c in session.calls if "pdf" not in c["url"]]), 4)
         finally:
-            _os.environ.pop("UNPAYWALL_EMAIL", None)
+            if previous_email is None:
+                _os.environ.pop("UNPAYWALL_EMAIL", None)
+            else:
+                _os.environ["UNPAYWALL_EMAIL"] = previous_email
     finally:
         tmp.cleanup()
+
+    # -- lazy short-circuit: if unpaywall succeeds, later resolvers are not called
+    store_lazy, tmp_lazy = temp_store()
+    try:
+        import os as _os
+
+        previous_email_lazy = _os.environ.get("UNPAYWALL_EMAIL")
+        _os.environ["UNPAYWALL_EMAIL"] = "tester@example.org"
+        try:
+            session_lazy = FakeSession(
+                FakeResponse(200, json_data={"best_oa_location": {"url_for_pdf": "https://repo/found.pdf"}}),
+                FakeResponse(200, [MINIMAL_PDF]),
+            )
+            report_lazy = fetch_pdf(doi, store=store_lazy, session=session_lazy, allow_title_check=False)
+            check("lazy resolver succeeds on first hit", report_lazy.ok, report_lazy.reason)
+            eq("lazy resolver stops after unpaywall", len(session_lazy.calls), 2)
+        finally:
+            if previous_email_lazy is None:
+                _os.environ.pop("UNPAYWALL_EMAIL", None)
+            else:
+                _os.environ["UNPAYWALL_EMAIL"] = previous_email_lazy
+    finally:
+        tmp_lazy.cleanup()
 
     # -- without a contact email, Unpaywall is skipped rather than failing.
     # PAPERX_HOME is redirected to an empty directory because get_env also
@@ -674,12 +749,18 @@ def test_resolvers() -> None:
     _os.environ["PAPERX_HOME"] = empty_home.name
     store_noemail, tmp_noemail = temp_store()
     try:
-        session = FakeSession(FakeResponse(200, json_data={}))
+        session = FakeSession(FakeResponse(200, json_data={}), repeat_last=True)
         report = fetch_pdf(doi, store=store_noemail, session=session, allow_title_check=False)
         check("a doi with no resolver configured reports nothing", not report.ok)
         check(
             "openaire was still tried",
             any("openaire" in c["url"] for c in session.calls),
+            str([c["url"][:40] for c in session.calls]),
+        )
+        check(
+            "core and europepmc were still tried",
+            any("core.ac.uk" in c["url"] for c in session.calls)
+            and any("ebi.ac.uk" in c["url"] for c in session.calls),
             str([c["url"][:40] for c in session.calls]),
         )
         check(
@@ -707,7 +788,7 @@ def test_resolvers() -> None:
     try:
         class NoLookup(FakeSession):
             def get(self, url: str, **kwargs: Any):
-                if "unpaywall" in url or "openaire" in url:
+                if any(host in url for host in ("unpaywall", "openaire", "core.ac.uk", "ebi.ac.uk")):
                     raise AssertionError("resolver must not be consulted for an arXiv id")
                 return super().get(url, **kwargs)
 
@@ -849,8 +930,8 @@ def test_missing_email_is_explained() -> None:
         try:
             store, store_tmp = temp_store()
             try:
-                # Both resolvers answer with nothing.
-                session = FakeSession(FakeResponse(200, json_data={}))
+                # CORE, Europe PMC, OpenAIRE answer with nothing; Unpaywall skipped.
+                session = FakeSession(FakeResponse(200, json_data={}), repeat_last=True)
                 report = fetch_pdf(
                     parse_id("10.1234/does-not-exist"), store=store, session=session,
                     allow_title_check=False,
@@ -883,7 +964,7 @@ def test_missing_email_is_explained() -> None:
             try:
                 session = FakeSession(
                     FakeResponse(200, json_data={}),
-                    FakeResponse(200, json_data={}),
+                    repeat_last=True,
                 )
                 report = fetch_pdf(
                     parse_id("10.1234/does-not-exist"), store=store, session=session,

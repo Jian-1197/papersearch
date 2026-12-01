@@ -114,7 +114,7 @@ def _add_search(subparsers, parent) -> None:
         help="native upstream filter for a single source only (openalex, crossref, acm)",
     )
     parser.add_argument(
-        "--timeout", type=float, default=60.0, help="per-source timeout in seconds"
+        "--timeout", type=float, default=35.0, help="per-source timeout in seconds"
     )
     # 'default=SUPPRESS' is load-bearing: without it argparse writes this
     # subparser's default into the namespace and clobbers the global '--json'
@@ -154,7 +154,7 @@ def _add_search_batch(subparsers, parent) -> None:
         help="default minimum post-dedupe citations",
     )
     parser.add_argument(
-        "--timeout", type=float, default=60.0, help="per-source timeout"
+        "--timeout", type=float, default=35.0, help="per-source timeout"
     )
     parser.add_argument(
         "--fresh", action="store_true", help="ignore successful cached queries"
@@ -312,7 +312,7 @@ def _add_watch(subparsers, parent) -> None:
     check = actions.add_parser("check", help="search saved topics for new papers", parents=[parent])
     check.add_argument("topic", nargs="?", help="only this topic")
     check.add_argument("-n", "--limit", type=int, default=5, help="results per topic")
-    check.add_argument("--timeout", type=float, default=60.0)
+    check.add_argument("--timeout", type=float, default=35.0)
 
     parser.set_defaults(handler=commands.cmd_watch)
 
@@ -325,11 +325,21 @@ def _add_config(subparsers, parent) -> None:
         "config", help="read or write the user config", parents=[parent]
     )
     actions = parser.add_subparsers(dest="action", metavar="<action>", required=True)
-    actions.add_parser("list", help="show every configured value", parents=[parent])
+    list_cmd = actions.add_parser("list", help="show every configured value", parents=[parent])
+    list_cmd.add_argument(
+        "--reveal",
+        action="store_true",
+        help="show unmasked secret values",
+    )
     actions.add_parser("path", help="print the config file location", parents=[parent])
 
     get = actions.add_parser("get", help="print one value", parents=[parent])
     get.add_argument("key")
+    get.add_argument(
+        "--reveal",
+        action="store_true",
+        help="show unmasked secret value",
+    )
 
     setter = actions.add_parser("set", help="store one value", parents=[parent])
     setter.add_argument("key")
@@ -447,10 +457,15 @@ def render(outcome: Any, output: Output) -> None:
 def _render_search(payload: dict, output: Output) -> None:
     papers = payload.get("papers", [])
     fields = tuple(payload.get("_fields") or ())
+    errors = payload.get("errors") or {}
     output.write(f"{payload.get('count', 0)} papers for {payload.get('query', '')!r}")
     if payload.get("per_source"):
-        counts = ", ".join(f"{name}:{count}" for name, count in payload["per_source"].items())
-        output.write(f"  {counts}")
+        counts = ", ".join(
+            f"{name}:ERR" if name in errors else f"{name}:{count}"
+            for name, count in payload["per_source"].items()
+        )
+        suffix = f"  ({len(errors)} failed)" if errors else ""
+        output.write(f"  {counts}{suffix}")
     for warning in payload.get("warnings", []):
         output.warn(warning)
     if not papers:

@@ -109,7 +109,7 @@ arXiv 的 LaTeXML 渲染补足了纯 LaTeX 源码难以低成本表达的三类�
 
 - **区分瞬时限速与额度耗尽**：收到 429 时检查 `X-RateLimit-Reset` 或超长 `Retry-After`；确认为额度耗尽时抛出 `QuotaExhausted` 立即失败并说明恢复时间，避免无意义重试加剧封禁；瞬时限速才执行指数退避重试。
 - **20% 向下抖动（jitter）**：避免多线程同时触发 429 后在同一时刻集体重试造成惊群。
-- **CORE 匿名档特判**：无 `CORE_API_KEY` 时每分钟配额极低，遇 429 直接返回带配置提示的错误，不连撞三次。
+- **CORE 429 退避与配额提示**：遇 429/5xx 时按退避策略最多重试 3 次（含 20% 抖动并受总预算控制）；失败时结合是否配置 `CORE_API_KEY` 给出配额提示，遇 401/403 则自动剥离失效 key 降级匿名重试一次。
 - **守护线程超时**：`search_all` 使用私有 daemon 线程池执行同步连接器，单源超时不会拖住进程退出；单源失败默认进入 `errors`/`warnings`（退出码 `0`），脚本需要严格模式时显式传 `--fail-on-source-error`（退出码 `3`）。
 
 ---
@@ -124,7 +124,7 @@ arXiv 的 LaTeXML 渲染补足了纯 LaTeX 源码难以低成本表达的三类�
 
 ### PDF 候选链与防错检（`fetch/fallback.py`、`fetch/verify.py`）
 
-- 候选顺序：标识符原生直链（arXiv / PMCID）→ 元数据 `pdf_url` → OpenAIRE → Unpaywall（需配置 `email`）。
+- 候选顺序：标识符原生直链（arXiv / PMCID）→ 元数据 `pdf_url` → 按阶段懒解析 OA 回退链（Unpaywall（需配置 `email`）→ CORE → Europe PMC → OpenAIRE，单阶段查询超时 8.0s）；即使直链或 `paper.pdf_url` 下载失败（如 403/503），对带有 DOI 的条目（含 `10.48550/arXiv.*`）仍会继续回退到 OA 解析链，并在任一阶段命中有效 PDF 即停止。
 - **魔数校验**：拦截返回 HTTP 200 却是 HTML 登录/付费墙页的伪 PDF；同时 `fetch --json` 的 `format` 字段以实际字节魔数判定（纠正 arXiv 对部分早期论文 `/e-print/` 直接返回 PDF 却被标作 latex 的现象）。
 - **非对称标题相似度校验**：包含度按参考标题（左侧）token 计分，既容忍仓储元数据追加副标题，又防止单向片段误判；`--force` 重取时自动回填索引中记录的旧标题做防篡改比对。
 
