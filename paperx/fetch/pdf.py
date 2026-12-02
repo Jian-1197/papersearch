@@ -26,11 +26,13 @@ import requests
 
 from ..core.env import get_env
 from ..core.ids import DOI, PaperId, canonicalize_arxiv_alias, parse_doi, parse_id
+from ..core.quota import QuotaCache
 from ..core.store import HTML, LATEX, PDF, Artifact, Store
-from .download import DownloadResult, download_to_tempfile
-from .errors import FetchError, FetchFailed, TitleMismatch
+from .download import DownloadResult, create_session, download_to_tempfile
+from .errors import FetchError, FetchFailed, NotAPdf, NotAvailable, TitleMismatch
 from .fallback import (
     Candidate,
+    ResolverIssue,
     candidates_for,
     resolve_core,
     resolve_europepmc,
@@ -42,6 +44,8 @@ from .verify import verify_pdf_title
 
 logger = logging.getLogger(__name__)
 
+_CORPUS_MISS_KINDS = frozenset({"not_available", "not_a_pdf", "title_mismatch"})
+
 
 @dataclass(slots=True)
 class Attempt:
@@ -52,6 +56,8 @@ class Attempt:
     ok: bool
     reason: str = ""
     size: int = 0
+    error_kind: str = ""
+    status: Optional[int] = None
 
 
 @dataclass(slots=True)
@@ -68,10 +74,52 @@ class FetchReport:
     #: Extra context when no candidate could even be built (as opposed to
     #: candidates that were tried and rejected).
     notes: list[str] = field(default_factory=list)
+    issues: list[ResolverIssue] = field(default_factory=list)
+    queried_resolvers: int = 0
 
     @property
     def ok(self) -> bool:
         return self.artifact is not None
+
+    @property
+    def error_kind(self) -> str:
+        """Classify a failed PDF fetch into ``not_available`` vs upstream failure kinds."""
+        if self.artifact is not None:
+            return ""
+        if self.issues:
+            return self.issues[0].kind or "unknown"
+
+        confirmed_no_oa = self.queried_resolvers > 0 and not self.issues
+        for attempt in self.attempts:
+            if attempt.ok:
+                continue
+            kind = attempt.error_kind or "unknown"
+            if kind in _CORPUS_MISS_KINDS:
+                continue
+            # Non-arXiv publisher 401/403 with clean OA resolver confirmation is
+            # a confirmed paywall (not_available); arXiv 403 or unconfirmed
+            # publisher 403 remains an upstream block (http_4xx).
+            if (
+                kind == "http_4xx"
+                and attempt.status in {401, 403}
+                and attempt.origin != "arxiv"
+                and confirmed_no_oa
+            ):
+                continue
+            return kind
+        return "not_available"
+
+    @property
+    def error_status(self) -> Optional[int]:
+        if self.artifact is not None:
+            return None
+        for issue in self.issues:
+            if issue.status_code is not None:
+                return issue.status_code
+        for attempt in self.attempts:
+            if not attempt.ok and attempt.status is not None:
+                return attempt.status
+        return None
 
     @property
     def reason(self) -> str:
@@ -130,7 +178,9 @@ def fetch_pdf(
             report.cached = True
             return report
 
-    session = session or requests.Session()
+    own_session = session is None
+    session = session or create_session()
+    quota_cache = QuotaCache() if own_session else None
     candidates = _candidates(identifier, paper, extra_urls)
     title = (getattr(paper, "title", "") or "") if paper is not None else ""
     if not title and allow_title_check:
@@ -163,9 +213,25 @@ def fetch_pdf(
                     sleep=sleep,
                     registry=registry,
                 )
+            except NotAvailable as exc:
+                attempt.reason = str(exc)
+                attempt.error_kind = exc.kind or "not_available"
+                attempt.status = exc.status
+                logger.debug("candidate %s not available: %s", candidate.url, exc)
+                continue
+            except (NotAPdf, TitleMismatch) as exc:
+                attempt.reason = str(exc)
+                attempt.error_kind = exc.kind or (
+                    "not_a_pdf" if isinstance(exc, NotAPdf) else "title_mismatch"
+                )
+                attempt.status = exc.status
+                logger.debug("candidate %s rejected: %s", candidate.url, exc)
+                continue
             except (FetchFailed, FetchError) as exc:
                 attempt.reason = str(exc)
-                logger.debug("candidate %s rejected: %s", candidate.url, exc)
+                attempt.error_kind = exc.kind or "unknown"
+                attempt.status = exc.status
+                logger.debug("candidate %s failed: %s", candidate.url, exc)
                 continue
 
             attempt.ok = True
@@ -187,10 +253,11 @@ def fetch_pdf(
         email = get_env("UNPAYWALL_EMAIL", "")
         core_api_key = get_env("CORE_API_KEY", "")
         any_resolver_candidate = False
-        stage_errors: list[str] = []
+        stage_issues: list[ResolverIssue] = []
         for stage in resolver_chain(deep=deep):
             if stage == "unpaywall" and not email:
                 continue
+            report.queried_resolvers += 1
             stage_candidates = _resolve_for_stage(
                 stage,
                 session,
@@ -198,7 +265,9 @@ def fetch_pdf(
                 email=email,
                 core_api_key=core_api_key,
                 registry=registry,
-                errors=stage_errors,
+                issues=stage_issues,
+                sleep=sleep,
+                quota_cache=quota_cache,
             )
             if stage_candidates:
                 any_resolver_candidate = True
@@ -215,10 +284,11 @@ def fetch_pdf(
             if stage_candidates and try_candidates(stage_candidates, seen_urls) is not None:
                 return report
 
-        if stage_errors:
-            report.notes.extend(stage_errors)
+        if stage_issues:
+            report.issues.extend(stage_issues)
+            report.notes.extend(issue.format() for issue in stage_issues)
 
-        if not any_resolver_candidate and not stage_errors:
+        if not any_resolver_candidate and not stage_issues:
             # 'no retrievable copy' and 'we never asked the one service that
             # might have had it' are very different answers, and the second is
             # fixable by the user. Saying nothing here made a missing contact
@@ -247,7 +317,7 @@ def fetch_pdf(
             if not report.attempts:
                 logger.info("no PDF candidates for %s", identifier)
             return report
-        if not email and stage_errors:
+        if not email and stage_issues:
             report.notes.append(
                 "Unpaywall was not queried because no contact address is "
                 "configured; set one with 'paperx config set email you@example.org'"
@@ -289,16 +359,38 @@ def _resolve_for_stage(
     email: str,
     core_api_key: str = "",
     registry=None,
-    errors: Optional[list[str]] = None,
+    issues: Optional[list[ResolverIssue]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    quota_cache: Optional[QuotaCache] = None,
 ) -> list[Candidate]:
     if stage == "openaire":
-        return resolve_openaire(session, identifier, registry=registry, errors=errors)
+        return resolve_openaire(
+            session, identifier, registry=registry, issues=issues, sleep=sleep, quota_cache=quota_cache
+        )
     if stage == "core":
-        return resolve_core(session, identifier, api_key=core_api_key, registry=registry, errors=errors)
+        return resolve_core(
+            session,
+            identifier,
+            api_key=core_api_key,
+            registry=registry,
+            issues=issues,
+            sleep=sleep,
+            quota_cache=quota_cache,
+        )
     if stage == "europepmc":
-        return resolve_europepmc(session, identifier, registry=registry, errors=errors)
+        return resolve_europepmc(
+            session, identifier, registry=registry, issues=issues, sleep=sleep, quota_cache=quota_cache
+        )
     if stage == "unpaywall":
-        return resolve_unpaywall(session, identifier, email=email, registry=registry, errors=errors)
+        return resolve_unpaywall(
+            session,
+            identifier,
+            email=email,
+            registry=registry,
+            issues=issues,
+            sleep=sleep,
+            quota_cache=quota_cache,
+        )
     return []
 
 
@@ -393,9 +485,8 @@ def _candidates(
 
     if paper is not None and getattr(paper, "pdf_url", ""):
         # OpenAlex marks an 'oa_url' that is frequently a landing page; the
-        # search layer records that as extra["pdf_is_direct"] = False.
-        extra = getattr(paper, "extra", {}) or {}
-        if extra.get("pdf_is_direct", True):
+        # search layer records that as paper.pdf_is_direct = False.
+        if getattr(paper, "pdf_is_direct", True):
             add(
                 Candidate(
                     url=paper.pdf_url,

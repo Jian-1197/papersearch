@@ -18,7 +18,8 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from .. import __version__
-from ..core.model import Paper
+from ..core.dates import parse_date_parts
+from ..core.model import AuthorName, BiblioMeta, Paper, PreprintInfo, clean_markup_text
 from .base import BaseSource, get_env, parse_year_range
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,11 @@ class CrossRefSearcher(BaseSource):
 
     #: Crossref's max is 1000 rows; nobody wants 1000 by default.
     MAX_ROWS = 1000
+    #: Crossref returns many 'component' / 'peer-review' hits near the top of
+    #: academic queries; over-fetch in a single request so client-side filtering
+    #: does not silently truncate small limits to zero.
+    OVERFETCH_FACTOR = 4
+    MIN_OVERFETCH_ROWS = 12
 
     def search(self, query: str, *, limit: int = 10, **kwargs: Any) -> list[Paper]:
         """Search Crossref works.
@@ -91,7 +97,8 @@ class CrossRefSearcher(BaseSource):
             requests.RequestException: on transport failure or a non-2xx
                 response. An empty list means Crossref answered with no hits.
         """
-        rows = max(1, min(int(limit), self.MAX_ROWS))
+        wanted = self._clamp_limit(limit, self.MAX_ROWS)
+        rows = min(max(wanted * self.OVERFETCH_FACTOR, self.MIN_OVERFETCH_ROWS), self.MAX_ROWS)
         params: dict[str, Any] = {
             "query": query,
             "rows": rows,
@@ -126,7 +133,7 @@ class CrossRefSearcher(BaseSource):
                 continue
             if paper is not None:
                 papers.append(paper)
-            if len(papers) >= limit:
+            if len(papers) >= wanted:
                 break
         return papers
 
@@ -142,21 +149,8 @@ class CrossRefSearcher(BaseSource):
         if response.status_code == 404:
             logger.info("DOI not found in Crossref: %s", doi)
             return None
-        response.raise_for_status()
+        self._raise_for_status(response)
         return self._parse_crossref_item(response.json().get("message", {}))
-
-    def get_bibtex_by_doi(self, doi: str) -> Optional[str]:
-        """Fetch Crossref's native BibTeX representation for a DOI, if available."""
-        response = self._get_retrying(
-            f"/works/{quote(doi.strip(), safe='/')}/transform/application/x-bibtex",
-            params={"mailto": self.email},
-            headers={"Accept": "application/x-bibtex"},
-        )
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        text = (response.text or "").strip()
-        return text if text.startswith("@") else None
 
     # -- parsing ----------------------------------------------------------
 
@@ -172,17 +166,20 @@ class CrossRefSearcher(BaseSource):
             return None
 
         doi = item.get("DOI", "") or ""
-        title = self._extract_title(item)
+        title = clean_markup_text(self._extract_title(item))
         if not title:
             return None
-        authors = self._extract_authors(item)
-        abstract = item.get("abstract", "") or ""
+        authors, structured_authors = self._extract_authors_with_structure(item)
+        abstract = clean_markup_text(item.get("abstract", "") or "")
 
-        published_date = (
-            self._extract_date(item, "published")
-            or self._extract_date(item, "issued")
-            or self._extract_date(item, "created")
-        )
+        published_date = None
+        published_date_str = ""
+        for date_field in ("published", "issued", "created"):
+            dt, raw_str = self._extract_date_info(item, date_field)
+            if dt is not None:
+                published_date = dt
+                published_date_str = raw_str
+                break
         # Upstream defaulted a missing date to 1970-01-01, which is a lie that
         # sorts as a real year. None is the honest value.
         url = item.get("URL", "") or (f"https://doi.org/{doi}" if doi else "")
@@ -194,33 +191,22 @@ class CrossRefSearcher(BaseSource):
         if isinstance(citations, bool) or not isinstance(citations, int):
             citations = 0
 
-        container_title = self._extract_container_title(item)
+        raw_ref_count = item.get("reference-count")
+        if isinstance(raw_ref_count, bool) or not isinstance(raw_ref_count, int):
+            raw_ref_count = item.get("references-count")
+        reference_count = (
+            max(0, raw_ref_count)
+            if isinstance(raw_ref_count, int) and not isinstance(raw_ref_count, bool)
+            else None
+        )
+
+        container_title = clean_markup_text(self._extract_container_title(item))
         event = item.get("event")
         event_name = str(event.get("name", "")).strip() if isinstance(event, dict) else ""
         article_number = str(item.get("article-number") or "").strip()
         relations = self._extract_relations(item)
         pub_type = _CROSSREF_PUB_TYPES.get(item_type, "misc")
         venue = container_title or event_name
-
-        extra: dict[str, Any] = {
-            "publisher": item.get("publisher", ""),
-            "container_title": container_title,
-            "volume": item.get("volume", ""),
-            "issue": item.get("issue", ""),
-            "page": item.get("page", ""),
-            "issn": item.get("ISSN", []),
-            "isbn": item.get("ISBN", []),
-            "crossref_type": item.get("type", ""),
-            "pub_type": pub_type,
-            "member": item.get("member", ""),
-            "prefix": item.get("prefix", ""),
-        }
-        if event_name:
-            extra["event"] = event_name
-        if article_number:
-            extra["article_number"] = article_number
-        if relations:
-            extra["relations"] = relations
 
         return Paper(
             paper_id=doi,
@@ -236,7 +222,27 @@ class CrossRefSearcher(BaseSource):
             categories=[item.get("type", "")] if item.get("type") else [],
             keywords=keywords,
             citations=citations,
-            extra=extra,
+            reference_count=reference_count,
+            structured_authors=structured_authors,
+            biblio=BiblioMeta(
+                publisher=item.get("publisher", ""),
+                container_title=container_title,
+                volume=item.get("volume", ""),
+                issue=item.get("issue", ""),
+                pages=item.get("page", ""),
+                issn=item.get("ISSN", []),
+                isbn=item.get("ISBN", []),
+                crossref_type=item.get("type", ""),
+                pub_type=pub_type,
+                published_date_str=published_date_str,
+                event=event_name,
+                article_number=article_number,
+            ),
+            preprint=PreprintInfo(relations=relations),
+            extra={
+                "member": item.get("member", ""),
+                "prefix": item.get("prefix", ""),
+            },
         )
 
     @staticmethod
@@ -246,37 +252,46 @@ class CrossRefSearcher(BaseSource):
             return str(titles[0]).strip()
         return str(titles).strip() if titles else ""
 
-    @staticmethod
-    def _extract_authors(item: dict[str, Any]) -> list[str]:
-        authors: list[str] = []
-        for author in item.get("author", []) or []:
-            if not isinstance(author, dict):
-                continue
-            given = author.get("given", "")
-            family = author.get("family", "")
-            if given and family:
-                authors.append(f"{given} {family}")
-            elif family:
-                authors.append(family)
-            elif given:
-                authors.append(given)
+    @classmethod
+    def _extract_authors(cls, item: dict[str, Any]) -> list[str]:
+        authors, _structured = cls._extract_authors_with_structure(item)
         return authors
 
     @staticmethod
-    def _extract_date(item: dict[str, Any], date_field: str) -> Optional[datetime]:
+    def _extract_authors_with_structure(
+        item: dict[str, Any],
+    ) -> tuple[list[str], list[AuthorName]]:
+        authors: list[str] = []
+        structured: list[AuthorName] = []
+        for author in item.get("author", []) or []:
+            if not isinstance(author, dict):
+                continue
+            given = str(author.get("given") or "").strip()
+            family = str(author.get("family") or "").strip()
+            org_name = str(author.get("name") or "").strip()
+            if given and family:
+                authors.append(f"{given} {family}")
+                structured.append(AuthorName(first_name=given, last_name=family))
+            elif family:
+                authors.append(family)
+                structured.append(AuthorName(last_name=family))
+            elif given:
+                authors.append(given)
+                structured.append(AuthorName(first_name=given))
+            elif org_name:
+                authors.append(org_name)
+                structured.append(AuthorName(name=org_name))
+        return authors, structured
+
+    @classmethod
+    def _extract_date(cls, item: dict[str, Any], date_field: str) -> Optional[datetime]:
+        dt, _raw = cls._extract_date_info(item, date_field)
+        return dt
+
+    @staticmethod
+    def _extract_date_info(item: dict[str, Any], date_field: str) -> tuple[Optional[datetime], str]:
         date_parts = (item.get(date_field) or {}).get("date-parts") or []
-        if not date_parts or not date_parts[0]:
-            return None
-        parts = date_parts[0]
-        try:
-            year = parts[0] if len(parts) > 0 and parts[0] is not None else None
-            if year is None:
-                return None
-            month = parts[1] if len(parts) > 1 and parts[1] is not None else 1
-            day = parts[2] if len(parts) > 2 and parts[2] is not None else 1
-            return datetime(int(year), int(month), int(day))
-        except (TypeError, ValueError, IndexError):
-            return None
+        return parse_date_parts(date_parts)
 
     @staticmethod
     def _extract_container_title(item: dict[str, Any]) -> str:

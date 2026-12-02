@@ -9,7 +9,7 @@ import pytest
 
 import paperx.cli.watch as watch_mod
 from paperx.cli.watch import WatchStore, _trim_seen
-from paperx.core.model import Paper
+from paperx.core.model import ExternalIds, Paper
 from paperx.sources import SearchResult
 
 
@@ -18,7 +18,7 @@ def _fake_search(rounds: list[list[Paper]]):
 
     def _search_all_sync(query, sources=None, **kwargs):
         papers = next(iterator)
-        return SearchResult(papers=papers, per_source={}, errors={}, query=query)
+        return SearchResult(papers=papers, query=query)
 
     return _search_all_sync
 
@@ -26,9 +26,9 @@ def _fake_search(rounds: list[list[Paper]]):
 class TestWatchCRUD:
     def test_add_list_remove_and_unknown_check(self, tmp_path: Path):
         store = WatchStore(tmp_path / "watch.json")
-        created = store.add("speculative decoding", sources=["arxiv", "acm"])
+        created = store.add("speculative decoding", sources=["arxiv", "crossref"])
         assert created["topic"] == "speculative decoding"
-        assert created["sources"] == ["arxiv", "acm"]
+        assert created["sources"] == ["arxiv", "crossref"]
         assert created["seen"] == 0
 
         listed = store.list()
@@ -60,7 +60,7 @@ class TestWatchStabilityAndEviction:
                 paper_id="10.5555/3295222.3295349",
                 authors=["Vaswani, Ashish"],
                 doi="10.5555/3295222.3295349",
-                extra={"arxiv_id": "1706.03762"},
+                external_ids=ExternalIds(arxiv_id="1706.03762"),
             )
         ]
         monkeypatch.setattr("paperx.sources.search_all_sync", _fake_search([round1, round2]))
@@ -145,7 +145,7 @@ class TestWatchStabilityAndEviction:
                             "sources": [],
                             "last_checked": "2026-01-01T00:00:00+00:00",
                             "created": "2026-01-01T00:00:00+00:00",
-                            "seen": ["title:attention is all you need|first:ashish vaswani"],
+                            "seen": ["ntitle:attention is all you need|surname:vaswani"],
                         }
                     ],
                 }

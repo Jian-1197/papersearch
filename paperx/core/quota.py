@@ -11,14 +11,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
-import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .config import Settings
+from .io import atomic_write_json
 
 QUOTA_FILENAME = "quota.json"
 #: Safety cap so a malformed or unexpected server reset header can never
@@ -95,22 +94,14 @@ class QuotaCache:
                 except OSError:
                     pass
             return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, staging = tempfile.mkstemp(
-            dir=target.parent, prefix=".quota.", suffix=".part"
+        atomic_write_json(
+            target,
+            data,
+            indent=2,
+            sort_keys=True,
+            prefix=".quota.",
+            suffix=".part",
         )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, ensure_ascii=False, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(staging, target)
-        except BaseException:
-            try:
-                os.unlink(staging)
-            except OSError:
-                pass
-            raise
 
     @staticmethod
     def _active_remaining(entry: dict[str, Any], now: float) -> Optional[float]:

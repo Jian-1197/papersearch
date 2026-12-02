@@ -19,6 +19,19 @@ from __future__ import annotations
 class FetchError(RuntimeError):
     """Base class for every fetch-layer failure."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        status: int | None = None,
+        url: str = "",
+        kind: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.url = url
+        self.kind = kind
+
 
 class NotAvailable(FetchError):
     """No copy of this work could be retrieved from any configured source.
@@ -30,11 +43,6 @@ class NotAvailable(FetchError):
 
 class FetchFailed(FetchError):
     """A transfer was attempted and failed for a technical reason."""
-
-    def __init__(self, message: str, *, status: int | None = None, url: str = "") -> None:
-        super().__init__(message)
-        self.status = status
-        self.url = url
 
 
 class NotAPdf(FetchFailed):

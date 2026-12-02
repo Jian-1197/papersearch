@@ -25,13 +25,43 @@ needs in order to act.
 from __future__ import annotations
 
 import logging
-from collections.abc import MutableMapping
 from dataclasses import dataclass, field
+import time
+from typing import Any, Callable, Optional
 from urllib.parse import quote, urlsplit
 
+import requests
+
+from ..core.http import (
+    DEFAULT_COOLDOWN_4XX_STATUSES,
+    DEFAULT_RETRYABLE_STATUS_CODES,
+    QuotaExhausted,
+    RetryPolicy,
+    classify_source_error,
+    http_status_kind,
+    retry_after,
+    run_retrying_request,
+    without_session_auth,
+)
 from ..core.ids import ARXIV, DOI, PMCID, PaperId, parse_doi
+from ..core.quota import QuotaCache, format_quota_wait, scope_fingerprint
+from ..core.ratelimit import GateTimeout
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolverIssue:
+    """Structured failure reported by an OA resolver stage."""
+
+    origin: str
+    kind: str
+    message: str
+    status_code: Optional[int] = None
+    retry_after: Optional[int] = None
+
+    def format(self) -> str:
+        return f"{self.origin}: {self.message}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,22 +165,204 @@ def _is_plausible_pdf_url(url: str) -> bool:
     return True
 
 
-def _paced_get(
-    session,
+def _record_issue(
+    issues: Optional[list[ResolverIssue]],
+    origin: str,
+    kind: str,
+    message: str,
+    *,
+    status_code: Optional[int] = None,
+    retry_after_s: Optional[float] = None,
+) -> None:
+    if issues is None:
+        return
+    ra = (
+        max(1, int(round(retry_after_s)))
+        if retry_after_s is not None and retry_after_s > 0
+        else None
+    )
+    issues.append(
+        ResolverIssue(
+            origin=origin,
+            kind=kind,
+            message=message,
+            status_code=status_code,
+            retry_after=ra,
+        )
+    )
+
+
+def _resolve_get(
+    session: Any,
+    origin: str,
     url: str,
     *,
     params: dict[str, str | int] | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
-    registry=None,
-):
-    kwargs = {"params": params, "timeout": timeout}
+    registry: Any = None,
+    issues: Optional[list[ResolverIssue]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    quota_cache: Optional[QuotaCache] = None,
+    scope: str = "",
+    max_attempts: int = 2,
+) -> Any:
+    """Rate-limited, retrying GET shared by all OA fallback resolvers."""
+    if quota_cache is not None:
+        active = quota_cache.active_cooldown(origin, scope=scope)
+        if active is not None:
+            remaining = float(active["remaining"])
+            if active.get("kind") == "http_4xx":
+                code = active.get("status_code")
+                label = f"HTTP {code}" if code else "HTTP 4xx"
+                _record_issue(
+                    issues,
+                    origin,
+                    "http_4xx",
+                    f"skipped: {label} cooling down for {format_quota_wait(remaining)}",
+                    status_code=code,
+                    retry_after_s=remaining,
+                )
+            else:
+                _record_issue(
+                    issues,
+                    origin,
+                    "quota",
+                    f"skipped: quota resets in {format_quota_wait(remaining)}",
+                    status_code=429,
+                    retry_after_s=remaining,
+                )
+            return None
+
+    sleep_fn = sleep if sleep is not None else time.sleep
+    limiter = registry.for_url(url) if registry is not None else None
+    req_kwargs: dict[str, Any] = {"params": params, "timeout": timeout}
     if headers:
-        kwargs["headers"] = headers
-    if registry is None:
-        return session.get(url, **kwargs)
-    with registry.for_url(url).slot():
-        return session.get(url, **kwargs)
+        req_kwargs["headers"] = headers
+
+    def _send(_attempt: int) -> Any:
+        if limiter is None:
+            return session.get(url, **req_kwargs)
+        try:
+            with limiter.slot(timeout=timeout):
+                return session.get(url, **req_kwargs)
+        except GateTimeout as exc:
+            raise requests.Timeout(str(exc)) from exc
+
+    def _classify(response: Any, attempt: int) -> tuple[str, Optional[float], Optional[Exception]]:
+        code = getattr(response, "status_code", 0)
+        if 200 <= code < 400:
+            return ("ok", None, None)
+        if code in DEFAULT_RETRYABLE_STATUS_CODES:
+            return ("retry", retry_after(response), None)
+        return ("done", None, None)
+
+    policy = RetryPolicy(
+        max_attempts=max_attempts,
+        backoff_initial=0.5,
+        backoff_maximum=min(2.0, max(0.5, float(timeout))),
+        backoff_jitter=0.2,
+    )
+
+    def _backoff(attempt: int, _response: Any, delay_override: Optional[float]) -> float:
+        return policy.backoff_for(attempt, delay_override)
+
+    def _sleep(seconds: float) -> bool:
+        sleep_fn(max(0.0, float(seconds)))
+        return True
+
+    def _on_quota(quota: QuotaExhausted) -> None:
+        if quota_cache is not None:
+            quota_cache.record(origin, quota.reset_in, reason=str(quota), scope=scope)
+
+    def _on_success(_response: Any) -> None:
+        if quota_cache is not None:
+            quota_cache.record_http_success(origin, scope=scope)
+
+    try:
+        response = run_retrying_request(
+            _send,
+            max_attempts=max_attempts,
+            retryable_exceptions=(requests.RequestException, OSError),
+            classify_response=_classify,
+            backoff_for=_backoff,
+            sleep=_sleep,
+            on_quota=_on_quota,
+            on_success=_on_success,
+        )
+    except QuotaExhausted as exc:
+        _record_issue(
+            issues,
+            origin,
+            "quota",
+            str(exc),
+            status_code=429,
+            retry_after_s=exc.reset_in,
+        )
+        return None
+    except Exception as exc:
+        logger.debug("%s lookup failed for %s: %s", origin, url, exc)
+        info = classify_source_error(exc)
+        _record_issue(
+            issues,
+            origin,
+            str(info.get("kind") or "network"),
+            str(exc),
+            status_code=info.get("status_code"),
+        )
+        return None
+
+    status = getattr(response, "status_code", 0)
+    if status == 404:
+        return None
+    if status != 200:
+        if quota_cache is not None and status in DEFAULT_COOLDOWN_4XX_STATUSES:
+            quota_cache.record_http_failure(origin, status, scope=scope)
+        _record_issue(
+            issues,
+            origin,
+            http_status_kind(status),
+            f"HTTP {status}",
+            status_code=status,
+        )
+        return None
+    return response
+
+
+def _resolve_json(
+    session: Any,
+    origin: str,
+    url: str,
+    *,
+    params: dict[str, str | int] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    registry: Any = None,
+    issues: Optional[list[ResolverIssue]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    quota_cache: Optional[QuotaCache] = None,
+    scope: str = "",
+) -> Optional[dict[str, Any]]:
+    response = _resolve_get(
+        session,
+        origin,
+        url,
+        params=params,
+        headers=headers,
+        timeout=timeout,
+        registry=registry,
+        issues=issues,
+        sleep=sleep,
+        quota_cache=quota_cache,
+        scope=scope,
+    )
+    if response is None:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _normalise_doi_value(raw: str) -> str:
@@ -167,7 +379,9 @@ def resolve_openaire(
     *,
     timeout: float = DEFAULT_TIMEOUT,
     registry=None,
-    errors: Optional[list[str]] = None,
+    issues: Optional[list[ResolverIssue]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    quota_cache: Optional[QuotaCache] = None,
 ) -> list[Candidate]:
     """Ask OpenAIRE for repository copies of a DOI.
 
@@ -176,26 +390,18 @@ def resolve_openaire(
     """
     if identifier.kind != DOI:
         return []
-    try:
-        response = _paced_get(
-            session,
-            OPENAIRE_API,
-            params={"doi": identifier.value, "format": "json"},
-            timeout=timeout,
-            registry=registry,
-        )
-    except Exception as exc:
-        logger.debug("openaire lookup failed for %s: %s", identifier.value, exc)
-        if errors is not None:
-            errors.append(f"openaire: {exc}")
-        return []
-    if response.status_code != 200:
-        if errors is not None and response.status_code != 404:
-            errors.append(f"openaire: HTTP {response.status_code}")
-        return []
-    try:
-        payload = response.json()
-    except ValueError:
+    payload = _resolve_json(
+        session,
+        "openaire",
+        OPENAIRE_API,
+        params={"doi": identifier.value, "format": "json"},
+        timeout=timeout,
+        registry=registry,
+        issues=issues,
+        sleep=sleep,
+        quota_cache=quota_cache,
+    )
+    if payload is None:
         return []
     return _urls_from_blob(payload, identifier, "openaire")
 
@@ -207,7 +413,9 @@ def resolve_core(
     api_key: str = "",
     timeout: float = DEFAULT_TIMEOUT,
     registry=None,
-    errors: Optional[list[str]] = None,
+    issues: Optional[list[ResolverIssue]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    quota_cache: Optional[QuotaCache] = None,
 ) -> list[Candidate]:
     """Ask CORE v3 for OA repository copies of a DOI."""
     if identifier.kind != DOI:
@@ -215,41 +423,45 @@ def resolve_core(
     params: dict[str, str | int] = {"q": f'doi:"{identifier.value}"', "limit": 3}
     key = (api_key or "").strip()
     headers = {"Authorization": f"Bearer {key}"} if key else None
-    try:
-        response = _paced_get(
-            session,
-            CORE_API,
-            params=params,
-            headers=headers,
-            timeout=timeout,
-            registry=registry,
-        )
-        if response.status_code in (401, 403) and key:
-            session_headers = getattr(session, "headers", None)
-            removed = (
-                session_headers.pop("Authorization", None)
-                if isinstance(session_headers, MutableMapping)
-                else None
+    scope = scope_fingerprint(key)
+
+    stage_issues: Optional[list[ResolverIssue]] = [] if key else issues
+    response = _resolve_get(
+        session,
+        "core",
+        CORE_API,
+        params=params,
+        headers=headers,
+        timeout=timeout,
+        registry=registry,
+        issues=stage_issues,
+        sleep=sleep,
+        quota_cache=quota_cache if not key else None,
+        scope=scope,
+    )
+    if (
+        response is None
+        and key
+        and stage_issues
+        and stage_issues[-1].status_code in {401, 403}
+    ):
+        with without_session_auth(session):
+            response = _resolve_get(
+                session,
+                "core",
+                CORE_API,
+                params=params,
+                timeout=timeout,
+                registry=registry,
+                issues=issues,
+                sleep=sleep,
+                quota_cache=quota_cache,
+                scope=scope_fingerprint(""),
             )
-            try:
-                response = _paced_get(
-                    session,
-                    CORE_API,
-                    params=params,
-                    timeout=timeout,
-                    registry=registry,
-                )
-            finally:
-                if removed is not None and isinstance(session_headers, MutableMapping):
-                    session_headers["Authorization"] = removed
-    except Exception as exc:
-        logger.debug("core lookup failed for %s: %s", identifier.value, exc)
-        if errors is not None:
-            errors.append(f"core: {exc}")
-        return []
-    if response.status_code != 200:
-        if errors is not None and response.status_code != 404:
-            errors.append(f"core: HTTP {response.status_code}")
+    elif key and stage_issues and issues is not None:
+        issues.extend(stage_issues)
+
+    if response is None:
         return []
     try:
         payload = response.json()
@@ -296,7 +508,9 @@ def resolve_europepmc(
     *,
     timeout: float = DEFAULT_TIMEOUT,
     registry=None,
-    errors: Optional[list[str]] = None,
+    issues: Optional[list[ResolverIssue]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    quota_cache: Optional[QuotaCache] = None,
 ) -> list[Candidate]:
     """Ask Europe PMC for OA PDF links and PMCIDs matching a DOI."""
     if identifier.kind != DOI:
@@ -307,28 +521,18 @@ def resolve_europepmc(
         "resultType": "lite",
         "pageSize": 3,
     }
-    try:
-        response = _paced_get(
-            session,
-            EUROPEPMC_SEARCH,
-            params=params,
-            timeout=timeout,
-            registry=registry,
-        )
-    except Exception as exc:
-        logger.debug("europepmc lookup failed for %s: %s", identifier.value, exc)
-        if errors is not None:
-            errors.append(f"europepmc: {exc}")
-        return []
-    if response.status_code != 200:
-        if errors is not None and response.status_code != 404:
-            errors.append(f"europepmc: HTTP {response.status_code}")
-        return []
-    try:
-        payload = response.json()
-    except ValueError:
-        return []
-    if not isinstance(payload, dict):
+    payload = _resolve_json(
+        session,
+        "europepmc",
+        EUROPEPMC_SEARCH,
+        params=params,
+        timeout=timeout,
+        registry=registry,
+        issues=issues,
+        sleep=sleep,
+        quota_cache=quota_cache,
+    )
+    if payload is None:
         return []
 
     target_doi = _normalise_doi_value(identifier.value)
@@ -383,7 +587,9 @@ def resolve_unpaywall(
     email: str = "",
     timeout: float = DEFAULT_TIMEOUT,
     registry=None,
-    errors: Optional[list[str]] = None,
+    issues: Optional[list[ResolverIssue]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    quota_cache: Optional[QuotaCache] = None,
 ) -> list[Candidate]:
     """Ask Unpaywall for the best OA location of a DOI.
 
@@ -396,28 +602,19 @@ def resolve_unpaywall(
         logger.debug("unpaywall skipped: no contact email configured")
         return []
     url = f"{UNPAYWALL_API}/{quote(identifier.value, safe='')}"
-    try:
-        response = _paced_get(
-            session,
-            url,
-            params={"email": email},
-            timeout=timeout,
-            registry=registry,
-        )
-    except Exception as exc:
-        logger.debug("unpaywall lookup failed for %s: %s", identifier.value, exc)
-        if errors is not None:
-            errors.append(f"unpaywall: {exc}")
-        return []
-    if response.status_code != 200:
-        if errors is not None and response.status_code != 404:
-            errors.append(f"unpaywall: HTTP {response.status_code}")
-        return []
-    try:
-        payload = response.json()
-    except ValueError:
-        return []
-    if not isinstance(payload, dict):
+    payload = _resolve_json(
+        session,
+        "unpaywall",
+        url,
+        params={"email": email},
+        timeout=timeout,
+        registry=registry,
+        issues=issues,
+        sleep=sleep,
+        quota_cache=quota_cache,
+        scope=scope_fingerprint(email),
+    )
+    if payload is None:
         return []
 
     oa_locations = payload.get("oa_locations")

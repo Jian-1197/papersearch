@@ -10,14 +10,13 @@ Each handler returns 'Outcome(payload, exit_code)'.
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
-from ..core.config import DEFAULT_SOURCES
-from ..core.ids import ARXIV, DOI, OPENALEX, UNKNOWN, canonicalize_arxiv_alias, parse_id
-from ..core.model import SORT_CHOICES, postprocess_papers
+from ..core.ids import ARXIV, UNKNOWN, canonicalize_arxiv_alias, parse_id
+from ..core.io import DEFAULT_MAX_CHARS, chunk_text, detect_format, format_bytes
+from ..core.model import count_fuzzy_mergeable_duplicates, postprocess_papers
 from ..core.store import HTML, LATEX, PDF, Store
 from ..fetch import (
     PREFERRED_ORDER,
@@ -29,19 +28,17 @@ from ..sources import (
     SOURCES,
     SearchResult,
     available,
-    build,
-    parse_year_range,
+    normalize_graph_identifier,
     search_all_sync,
-    validate_source_filter,
 )
 from .output import (
-    EXIT_NOT_FOUND,
     EXIT_OK,
     EXIT_USAGE,
     parse_fields,
     project_many,
 )
 from .policy import exit_code_for
+from .search_options import parse_sources_value, validate_search_options
 
 
 @dataclass(slots=True)
@@ -70,57 +67,45 @@ def cmd_search(args: Any) -> Outcome:
     except ValueError as exc:
         raise SystemExit(_usage(str(exc)))
 
-    names = _parse_valid_sources(args.sources)
-
-    effective_sources = names or list(DEFAULT_SOURCES)
-    kwargs: dict[str, Any] = {}
-
-    year_raw = getattr(args, "year", None)
-    if year_raw is not None:
-        try:
-            year_range = parse_year_range(year_raw)
-        except ValueError as exc:
-            raise SystemExit(_usage(str(exc)))
-        if year_range is not None:
-            kwargs["year"] = year_range.canonical
-
-    sort = getattr(args, "sort", "relevance")
-    if sort not in SORT_CHOICES:
-        raise SystemExit(
-            _usage(f"unknown sort {sort!r}; expected one of: {', '.join(SORT_CHOICES)}")
+    try:
+        opts = validate_search_options(
+            sources=getattr(args, "sources", None),
+            limit=args.limit,
+            year=getattr(args, "year", None),
+            timeout=args.timeout,
+            sort=getattr(args, "sort", "relevance"),
+            min_citations=getattr(args, "min_citations", None),
+            filter_expr=getattr(args, "filter", None),
+            merge_fuzzy=bool(getattr(args, "merge_fuzzy", False)),
         )
+    except ValueError as exc:
+        raise SystemExit(_usage(str(exc)))
 
-    min_citations = getattr(args, "min_citations", None)
-    if min_citations is not None and (
-        isinstance(min_citations, bool)
-        or not isinstance(min_citations, int)
-        or min_citations < 0
-    ):
-        raise SystemExit(_usage("min-citations must be a non-negative integer"))
-
-    filter_expr = getattr(args, "filter", None)
-    if filter_expr is not None:
-        try:
-            kwargs["filter"] = validate_source_filter(effective_sources, filter_expr)
-        except ValueError as exc:
-            raise SystemExit(_usage(str(exc)))
-
-    if getattr(args, "merge_fuzzy", False):
-        kwargs["merge_fuzzy"] = True
+    search_kwargs = opts.to_search_kwargs()
+    if opts.sort != "relevance":
+        search_kwargs["sort"] = opts.sort
+    if opts.min_citations is not None:
+        search_kwargs["min_citations"] = opts.min_citations
 
     result: SearchResult = search_all_sync(
         args.query,
-        names or None,
-        limit=args.limit,
-        timeout=args.timeout,
-        **kwargs,
+        list(opts.sources),
+        **search_kwargs,
     )
 
-    papers = postprocess_papers(
-        result.papers,
-        sort=sort,
-        min_citations=min_citations,
-    )
+    if result.deduped_count is not None:
+        papers = list(result.papers)
+        deduped_count = result.deduped_count
+        filtered_out = result.filtered_out
+    else:
+        papers = postprocess_papers(
+            result.papers,
+            sort=opts.sort,
+            min_citations=opts.min_citations,
+        )
+        deduped_count = len(result.papers)
+        filtered_out = max(0, deduped_count - len(papers))
+
     records = [paper.to_dict() for paper in papers]
     payload = {
         "query": result.query,
@@ -130,12 +115,24 @@ def cmd_search(args: Any) -> Outcome:
         "errors": result.errors,
         "source_status": dict(result.source_status),
     }
+    if filtered_out > 0:
+        payload["deduped_count"] = deduped_count
+        payload["filtered_out"] = filtered_out
+        if opts.min_citations is not None:
+            payload["_min_citations"] = opts.min_citations
     if fields:
         # The renderer needs to know which columns to draw, but '_fields' is
         # stripped before output so the JSON stays clean.
         payload["_fields"] = fields
-    if sort == "citations" or min_citations is not None:
+    if opts.sort == "citations" or opts.min_citations is not None:
         payload["_show_citations"] = True
+    if not opts.merge_fuzzy and len(papers) > 1:
+        duplicate_rows = count_fuzzy_mergeable_duplicates(papers)
+        if duplicate_rows > 0:
+            payload["_duplicate_hint"] = duplicate_rows
+
+    for warning in result.warnings:
+        payload.setdefault("warnings", []).append(warning)
 
     # A source that failed is reported, but it does not fail the command: the
     # user asked for papers and got them. Scripts that *do* want failure
@@ -164,12 +161,14 @@ def cmd_search_batch(args: Any) -> Outcome:
         payload = run_batch(
             args.input,
             args.output,
-            sources=args.sources or None,
+            sources=getattr(args, "sources", None) or None,
             limit=args.limit,
             timeout=args.timeout,
             sort=getattr(args, "sort", "relevance"),
             min_citations=getattr(args, "min_citations", None),
+            merge_fuzzy=bool(getattr(args, "merge_fuzzy", False)),
             resume=not args.fresh,
+            trust_empty=bool(getattr(args, "trust_empty", False)),
         )
     except BatchInputError as exc:
         raise SystemExit(_usage(str(exc)))
@@ -184,15 +183,27 @@ def cmd_search_batch(args: Any) -> Outcome:
 
 
 def cmd_sources(args: Any) -> Outcome:
-    """List the registered sources and whether their credentials are set."""
+    """List the registered sources, their role, and whether keys are optional."""
+    from ..core.config import DEFAULT_SOURCES
+
+    default_set = set(DEFAULT_SOURCES)
     rows = []
     for name in available():
         factory = SOURCES[name]
+        if name in default_set:
+            role = "default-search"
+        elif name == "core":
+            role = "opt-in (fetch OA)"
+        elif name == "zenodo":
+            role = "opt-in (dataset/repo)"
+        else:
+            role = "opt-in"
         rows.append(
             {
                 "name": name,
+                "role": role,
                 "host": _host_of(factory.BASE_URL),
-                "key_optional": name in {"core", "openalex", "zenodo"},
+                "key_optional": bool(getattr(factory, "KEY_OPTIONAL", False)),
             }
         )
     return Outcome(payload={"sources": rows}, kind="sources")
@@ -223,7 +234,7 @@ def cmd_fetch(args: Any) -> Outcome:
                 "identifier": "not a recognised paper id (expected arXiv id, DOI, PMID or PMCID)"
             }},
             kind="fetch",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("fetch", found=False, error_kind="not_found"),
         )
 
     fetch_kwargs: dict[str, Any] = {"use_cache": not args.force}
@@ -237,7 +248,15 @@ def cmd_fetch(args: Any) -> Outcome:
         **fetch_kwargs,
     )
 
-    payload = {
+    result_errors = dict(getattr(result, "errors", {}) or {})
+    error_kind = getattr(result, "error_kind", "")
+    if not error_kind and not result.artifacts and result_errors:
+        error_kind = next(
+            (k for k in result_errors.values() if k and k not in {"not_available", "not_found"}),
+            "not_available",
+        )
+
+    payload: dict[str, Any] = {
         "identifier": str(identifier),
         "store": str(store.root),
         "artifacts": {
@@ -246,7 +265,13 @@ def cmd_fetch(args: Any) -> Outcome:
         },
         "notes": dict(result.notes),
     }
-    exit_code = exit_code_for("fetch", found=bool(result.artifacts))
+    if result_errors:
+        payload["errors"] = result_errors
+    exit_code = exit_code_for(
+        "fetch",
+        found=bool(result.artifacts),
+        error_kind=error_kind,
+    )
     return Outcome(payload=payload, kind="fetch", exit_code=exit_code)
 
 
@@ -275,7 +300,7 @@ def cmd_tex(args: Any) -> Outcome:
                 "error": "not a recognised paper id (expected arXiv id, DOI, PMID or PMCID)",
             },
             kind="tex",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind="not_found"),
         )
 
     # LaTeX source exists only for arXiv. Saying so plainly -- and naming the
@@ -291,21 +316,23 @@ def cmd_tex(args: Any) -> Outcome:
                         f"then read the file at payload.artifacts.pdf.path",
             },
             kind="tex",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
         )
 
     store = Store.from_settings()
     try:
         artifact = ensure(identifier, LATEX, store=store)
     except FetchFailed as exc:
+        err_kind = exc.kind or "unknown"
         return Outcome(
             payload={
                 "identifier": str(identifier),
                 "error": f"could not fetch the source package: {exc}",
+                "error_kind": err_kind,
                 "hint": f"paperx fetch {identifier} --pdf --json",
             },
             kind="tex",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind=err_kind),
         )
 
     if artifact is None:
@@ -317,7 +344,7 @@ def cmd_tex(args: Any) -> Outcome:
                         f"or  paperx fetch {identifier} --html --json",
             },
             kind="tex",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
         )
 
     artifact_info = _artifact_payload(artifact)
@@ -337,7 +364,7 @@ def cmd_tex(args: Any) -> Outcome:
                     "hint": _tex_fallback_hint(identifier),
                 },
                 kind="tex",
-                exit_code=EXIT_NOT_FOUND,
+                exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
             )
         return Outcome(
             payload={
@@ -368,7 +395,7 @@ def cmd_tex(args: Any) -> Outcome:
                     "hint": _tex_fallback_hint(identifier),
                 },
                 kind="tex",
-                exit_code=EXIT_NOT_FOUND,
+                exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
             )
 
         base = {
@@ -389,10 +416,10 @@ def cmd_tex(args: Any) -> Outcome:
         if getattr(args, "files", False):
             return Outcome(payload=base, kind="tex-files")
 
-        chunk, next_start = texsource.chunk_text(
+        chunk, next_start = chunk_text(
             document.text,
             start=getattr(args, "offset", 0),
-            max_chars=getattr(args, "max_chars", texsource.DEFAULT_MAX_CHARS),
+            max_chars=getattr(args, "max_chars", DEFAULT_MAX_CHARS),
         )
         base["chunk"] = {
             "start": getattr(args, "offset", 0),
@@ -418,7 +445,7 @@ def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: i
         return Outcome(
             payload={**base, "error": "no figures found in this package", "text": ""},
             kind="tex-render",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind="not_found"),
         )
     if index < 1 or index > len(figures):
         return Outcome(
@@ -428,7 +455,7 @@ def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: i
                 "figures": [figure.to_dict() for figure in figures],
             },
             kind="tex-render",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind="not_found"),
         )
 
     figure = figures[index - 1]
@@ -443,7 +470,7 @@ def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: i
                 "text": "",
             },
             kind="tex-render",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind="not_found"),
         )
 
     source = workdir / figure.path
@@ -471,13 +498,13 @@ def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: i
                     "text": "",
                 },
                 kind="tex-render",
-                exit_code=EXIT_NOT_FOUND,
+                exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
             )
         except (ValueError, OSError) as exc:
             return Outcome(
                 payload={**base, "figure": figure.to_dict(), "error": str(exc), "text": ""},
                 kind="tex-render",
-                exit_code=EXIT_NOT_FOUND,
+                exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
             )
         return Outcome(
             payload={**base, "figure": figure.to_dict(), "rendered": info, "text": ""},
@@ -501,13 +528,13 @@ def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: i
                 "text": "",
             },
             kind="tex-render",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
         )
     except (ValueError, OSError) as exc:
         return Outcome(
             payload={**base, "figure": figure.to_dict(), "error": str(exc), "text": ""},
             kind="tex-render",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
         )
 
     return Outcome(
@@ -518,10 +545,8 @@ def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: i
 
 def _artifact_payload(artifact) -> dict:
     """Shape an artifact for output, with its format sniffed from the bytes."""
-    from .. import texsource
-
     try:
-        fmt = texsource.detect_format(Path(artifact.path))
+        fmt = detect_format(Path(artifact.path))
     except Exception:  # pragma: no cover - the file is in our own store
         fmt = "unknown"
     return {
@@ -559,7 +584,7 @@ def cmd_html(args: Any) -> Outcome:
                 "error": "not a recognised paper id (expected arXiv id, DOI, PMID or PMCID)",
             },
             kind="html",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("html", found=False, error_kind="not_found"),
         )
 
     if identifier.kind != ARXIV:
@@ -572,21 +597,23 @@ def cmd_html(args: Any) -> Outcome:
                         f"then read the file at payload.artifacts.pdf.path",
             },
             kind="html",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("html", found=False, error_kind="not_available"),
         )
 
     store = Store.from_settings()
     try:
         artifact = ensure(identifier, HTML, store=store)
     except FetchFailed as exc:
+        err_kind = exc.kind or "unknown"
         return Outcome(
             payload={
                 "identifier": str(identifier),
                 "error": f"could not fetch the HTML rendering: {exc}",
+                "error_kind": err_kind,
                 "hint": f"paperx fetch {identifier} --pdf --json",
             },
             kind="html",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("html", found=False, error_kind=err_kind),
         )
 
     if artifact is None:
@@ -597,7 +624,7 @@ def cmd_html(args: Any) -> Outcome:
                 "hint": f"paperx tex {identifier}   (or fetch --pdf --json)",
             },
             kind="html",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("html", found=False, error_kind="not_available"),
         )
 
     artifact_info = _artifact_payload(artifact)
@@ -611,12 +638,12 @@ def cmd_html(args: Any) -> Outcome:
             return Outcome(
                 payload={"identifier": str(identifier), "error": str(exc)},
                 kind="html",
-                exit_code=EXIT_NOT_FOUND,
+                exit_code=exit_code_for("html", found=False, error_kind="not_available"),
             )
-        chunk, next_start = texsource_chunk(
+        chunk, next_start = chunk_text(
             text,
             start=getattr(args, "offset", 0),
-            max_chars=getattr(args, "max_chars", 12000),
+            max_chars=getattr(args, "max_chars", DEFAULT_MAX_CHARS),
         )
         return Outcome(
             payload={
@@ -646,7 +673,7 @@ def cmd_html(args: Any) -> Outcome:
                 "hint": f"paperx tex {identifier}",
             },
             kind="html",
-            exit_code=EXIT_NOT_FOUND,
+            exit_code=exit_code_for("html", found=False, error_kind="not_available"),
         )
 
     base = {"identifier": str(identifier), "artifact": artifact_info, **document.to_dict()}
@@ -667,7 +694,7 @@ def cmd_html(args: Any) -> Outcome:
                     ],
                 },
                 kind="html-table",
-                exit_code=EXIT_NOT_FOUND,
+                exit_code=exit_code_for("html", found=False, error_kind="not_found"),
             )
         return Outcome(
             payload={**base, "table": found.to_dict(), "text": ""},
@@ -677,10 +704,10 @@ def cmd_html(args: Any) -> Outcome:
     if getattr(args, "files", False):
         return Outcome(payload={**base, "text": ""}, kind="html-files")
 
-    chunk, next_start = texsource_chunk(
+    chunk, next_start = chunk_text(
         document.markdown,
         start=getattr(args, "offset", 0),
-        max_chars=getattr(args, "max_chars", 12000),
+        max_chars=getattr(args, "max_chars", DEFAULT_MAX_CHARS),
     )
     base["chunk"] = {
         "start": getattr(args, "offset", 0),
@@ -711,36 +738,55 @@ def _find_table(tables, wanted):
     return None
 
 
-def texsource_chunk(text: str, *, start: int = 0, max_chars: int = 12000):
-    """Paginate without importing the whole texsource module for one helper."""
-    from ..texsource import chunk_text
-
-    return chunk_text(text, start=start, max_chars=max_chars)
-
-# -- cite ------------------------------------------------------------------
+# -- resolve ---------------------------------------------------------------
 
 
-def cmd_cite(args: Any) -> Outcome:
-    """Emit a citation entry for one or more identifiers."""
-    from ..cite import cite_many
+def cmd_resolve(args: Any) -> Outcome:
+    """Resolve authoritative IDs and Zotero-ready metadata for one or more identifiers."""
+    from ..resolve import resolve_many
 
     store = Store.from_settings()
     prefer_published = not bool(getattr(args, "preprint", False))
     use_cache = not bool(getattr(args, "force", False))
-    results = cite_many(
+    results = resolve_many(
         args.identifiers,
-        fmt=args.format,
         store=store,
         prefer_published=prefer_published,
         use_cache=use_cache,
     )
     entries = [result.to_dict() for result in results]
-    missing = [entry for entry in entries if "error" in entry]
+    found = any(not result.error for result in results)
+    has_failed_entries = any(bool(result.error) for result in results)
+    succeeded = sum(1 for result in results if not result.error)
+    failed = len(results) - succeeded
+    stats = {
+        "total": len(results),
+        "succeeded": succeeded,
+        "failed": failed,
+        "cached": sum(1 for result in results if not result.error and result.cached),
+        "upgraded": sum(1 for result in results if not result.error and result.upgraded),
+        "needs_verification": sum(
+            1
+            for result in results
+            if not result.error and bool((result.verification or {}).get("needs_verification"))
+        ),
+    }
+    error_kind = ""
+    if not found:
+        kinds = [
+            result.error_kind or "not_found"
+            for result in results
+            if result.error
+        ]
+        error_kind = next((k for k in kinds if k != "not_found"), "not_found")
     return Outcome(
-        payload={"format": args.format, "entries": entries},
-        kind="cite",
+        payload={"stats": stats, "entries": entries},
+        kind="resolve",
         exit_code=exit_code_for(
-            "cite", found=not (missing and len(missing) == len(entries))
+            "resolve",
+            found=found,
+            has_failed_entries=has_failed_entries,
+            error_kind=error_kind,
         ),
     )
 
@@ -769,7 +815,7 @@ def cmd_graph(args: Any) -> Outcome:
     cited_by = bool(getattr(args, "cited_by", False))
     direction = "cited-by" if cited_by else "references"
     try:
-        identifier, note = _graph_identifier(raw)
+        identifier, note = normalize_graph_identifier(raw)
     except ValueError as exc:
         return Outcome(
             payload={"identifier": raw, "direction": direction, "error": str(exc)},
@@ -845,33 +891,6 @@ def cmd_graph(args: Any) -> Outcome:
     )
 
 
-def _graph_identifier(raw: str) -> tuple[str, str]:
-    """Translate a user-supplied identifier into one OpenAlex accepts.
-
-    Returns (identifier, note) where 'note' is empty unless a substitution was
-    made. Raises ValueError for input that cannot be resolved.
-    """
-    parsed = parse_id(raw)
-
-    if parsed.kind == ARXIV:
-        # arXiv assigns every paper a DataCite DOI of this shape, which is how
-        # OpenAlex indexes arXiv preprints.
-        doi = f"10.48550/arXiv.{parsed.value}"
-        return doi, f"arXiv id translated to its DataCite DOI: {doi}"
-
-    if parsed.kind == DOI:
-        return parsed.value, ""
-
-    if parsed.kind == OPENALEX:
-        return parsed.value, ""
-
-    raise ValueError(
-        "citation graphs need a DOI or an OpenAlex work ID "
-        f"(got {raw!r}); a title is ambiguous, and PMID/PMCID are not "
-        "indexed by OpenAlex"
-    )
-
-
 # -- watch -----------------------------------------------------------------
 
 
@@ -887,8 +906,29 @@ def cmd_watch(args: Any) -> Outcome:
     if args.action == "add":
         if not args.topic:
             raise SystemExit(_usage("watch add needs a topic"))
-        record = watches.add(args.topic, sources=_parse_valid_sources(args.sources) or None)
+        try:
+            selected_sources = list(
+                parse_sources_value(
+                    getattr(args, "sources", None) or None,
+                    default_to_all=False,
+                    allow_empty=True,
+                )
+            )
+        except ValueError as exc:
+            raise SystemExit(_usage(str(exc)))
+        record = watches.add(args.topic, sources=selected_sources or None)
         return Outcome(payload={"watch": record}, kind="watch-add")
+
+    if args.action == "remove":
+        if not args.topic:
+            raise SystemExit(_usage("watch remove needs a topic"))
+        if watches.remove(args.topic):
+            return Outcome(payload={"removed": args.topic}, kind="watch-remove")
+        return Outcome(
+            payload={"error": f"no watch for {args.topic!r}"},
+            kind="watch-remove",
+            exit_code=exit_code_for("watch-remove", found=False),
+        )
 
     if args.action == "check":
         try:
@@ -897,10 +937,21 @@ def cmd_watch(args: Any) -> Outcome:
             # A typo'd topic must not look like "no new papers" (exit 0).
             return Outcome(
                 payload={"topic": args.topic, "error": str(exc.args[0])},
-                kind="read",
-                exit_code=EXIT_NOT_FOUND,
+                kind="watch-check",
+                exit_code=exit_code_for("watch-check", found=False, error_kind="not_found"),
             )
-        return Outcome(payload={"results": results}, kind="watch-check")
+        has_source_errors = any(bool(item.get("errors")) for item in results)
+        found = any(int(item.get("total") or 0) > 0 for item in results)
+        return Outcome(
+            payload={"results": results},
+            kind="watch-check",
+            exit_code=exit_code_for(
+                "watch-check",
+                found=found,
+                has_source_errors=has_source_errors,
+                strict=bool(getattr(args, "fail_on_source_error", False)),
+            ),
+        )
 
     raise SystemExit(_usage(f"unknown watch action {args.action!r}"))
 
@@ -999,7 +1050,7 @@ def cmd_config(args: Any) -> Outcome:
             return Outcome(
                 payload={"key": key, "value": None},
                 kind="config-get",
-                exit_code=EXIT_NOT_FOUND,
+                exit_code=exit_code_for("config-get", found=False),
             )
         reveal = bool(getattr(args, "reveal", False))
         raw_value = values[key]
@@ -1011,18 +1062,10 @@ def cmd_config(args: Any) -> Outcome:
     raise SystemExit(_usage(f"unknown config action {args.action!r}"))
 
 
-_QUOTA_SOURCES_FOR_CONFIG_KEY: dict[str, tuple[str, ...]] = {
-    "email": ("openalex", "crossref", "acm"),
-    "openalex_email": ("openalex",),
-    "openalex_api_key": ("openalex",),
-    "crossref_email": ("crossref", "acm"),
-    "core_api_key": ("core",),
-    "zenodo_access_token": ("zenodo",),
-}
-
-
 def _invalidate_quota_for_config_key(key: str) -> None:
-    targets = _QUOTA_SOURCES_FOR_CONFIG_KEY.get(key)
+    from ..core.userconfig import quota_sources_for_key
+
+    targets = quota_sources_for_key(key)
     if not targets:
         return
     from ..core.quota import QuotaCache
@@ -1049,7 +1092,7 @@ def cmd_store(args: Any) -> Outcome:
                 "root": str(store.root),
                 "objects": stats["objects"],
                 "bytes": stats["bytes"],
-                "human": _human_bytes(stats["bytes"]),
+                "human": format_bytes(stats["bytes"]),
                 "by_kind": kinds,
             },
             kind="store-stats",
@@ -1057,54 +1100,11 @@ def cmd_store(args: Any) -> Outcome:
 
     if args.action == "gc":
         return Outcome(
-            payload=_collect_garbage(store, dry_run=not args.yes),
+            payload=store.gc(dry_run=not args.yes),
             kind="store-gc",
         )
 
     raise SystemExit(_usage(f"unknown store action {args.action!r}"))
-
-
-def _collect_garbage(store: Store, *, dry_run: bool) -> dict:
-    """Delete objects no index entry points at.
-
-    Every digest referenced by any index file is kept. Objects are removed only
-    when nothing points at them, which is the safe direction: an orphaned
-    object wastes space, a deleted live one breaks a cached paper.
-    """
-    referenced: set[str] = set()
-    for _kind, payload in store.iter_index():
-        digest = payload.get("digest")
-        if isinstance(digest, str):
-            referenced.add(digest)
-
-    orphans: list[tuple[str, int]] = []
-    objects_root = store.root / "objects"
-    for entry in sorted(objects_root.glob("*/*")) if objects_root.is_dir() else []:
-        if not entry.is_file() or entry.name.startswith("."):
-            continue
-        if entry.name not in referenced:
-            orphans.append((entry.name, entry.stat().st_size))
-
-    freed = sum(size for _, size in orphans)
-    removed = 0
-    if not dry_run:
-        for digest, _size in orphans:
-            target = objects_root / digest[:2] / digest
-            try:
-                target.unlink()
-                removed += 1
-            except OSError:
-                continue
-
-    return {
-        "root": str(store.root),
-        "dry_run": dry_run,
-        "referenced": len(referenced),
-        "orphans": len(orphans),
-        "removed": removed,
-        "bytes": freed,
-        "human": _human_bytes(freed),
-    }
 
 
 # -- helpers ---------------------------------------------------------------
@@ -1118,32 +1118,7 @@ def _usage(message: str) -> int:
     return EXIT_USAGE
 
 
-def _split_sources(value: Optional[str]) -> list[str]:
-    if not value:
-        return []
-    return [part.strip() for part in re.split(r"[,\s]+", value) if part.strip()]
-
-
-def _parse_valid_sources(value: Optional[str]) -> list[str]:
-    names = _split_sources(value)
-    unknown = [name for name in names if name not in SOURCES]
-    if unknown:
-        raise SystemExit(
-            _usage(f"unknown source(s): {', '.join(unknown)}; available: {', '.join(available())}")
-        )
-    return names
-
-
 def _host_of(url: str) -> str:
     from ..core.ratelimit import host_of
 
     return host_of(url)
-
-
-def _human_bytes(size: int) -> str:
-    value = float(size)
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{value:.1f} GB"

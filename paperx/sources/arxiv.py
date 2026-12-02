@@ -39,9 +39,10 @@ from xml.etree import ElementTree
 import feedparser
 import requests
 
-from ..core.http import classify_rate_limit
+from ..core.dates import parse_publication_date
 from ..core.ids import extract_doi, parse_arxiv
-from ..core.model import Paper
+from ..core.model import BiblioMeta, ExternalIds, Paper, PreprintInfo
+from ..core.ratelimit import backoff_delay
 from .base import BaseSource, YearRange, parse_year_range
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,14 @@ _ENTRY_ID_RE = re.compile(
 _FEED_ID_RE = re.compile(r"https?://arxiv\.org/api/[^\s]+")
 
 
+class ArxivRateLimitError(requests.RequestException):
+    """Structured exception for arXiv's HTTP-200 'Rate exceeded.' throttle."""
+
+    def __init__(self, message: str, *, kind: str = "http_4xx") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
 class ArxivSearcher(BaseSource):
     """Search arXiv through its Atom API."""
 
@@ -63,9 +72,7 @@ class ArxivSearcher(BaseSource):
 
     MAX_ATTEMPTS = 3
     RETRYABLE_STATUS_CODES = frozenset((429, 500, 502, 503, 504))
-    #: Seconds to wait before attempt n+1, and the longer pause arXiv asks for
-    #: when it says "Rate exceeded.".
-    RETRY_DELAY = 1.5
+    #: Seconds to wait when arXiv answers HTTP 200 with "Rate exceeded.".
     SOFT_LIMIT_DELAY = 5.0
     MAX_RESULTS_PER_REQUEST = 2000
 
@@ -102,7 +109,7 @@ class ArxivSearcher(BaseSource):
         if year_range is not None and year_range.end is not None and year_range.end < 1990:
             return []
 
-        wanted = max(1, int(limit))
+        wanted = self._clamp_limit(limit, self.MAX_RESULTS_PER_REQUEST)
         sort_by = kwargs.get("sort_by", "relevance")
         sort_order = kwargs.get("sort_order", "descending")
         papers: list[Paper] = []
@@ -149,7 +156,7 @@ class ArxivSearcher(BaseSource):
             "sortBy": sort_by,
             "sortOrder": sort_order,
         }
-        response = self._request_with_retries(params)
+        response = self._get_retrying(params=params, check_status=True)
 
         feed = feedparser.parse(response.content)
         papers: list[Paper] = []
@@ -172,7 +179,7 @@ class ArxivSearcher(BaseSource):
         parsed = parse_arxiv(arxiv_id)
         if parsed is None:
             return None
-        response = self._request_with_retries({"id_list": parsed.versioned})
+        response = self._get_retrying(params={"id_list": parsed.versioned}, check_status=True)
         feed = feedparser.parse(response.content)
         for entry in feed.entries:
             entry_id = str(entry.get("id") or "")
@@ -187,93 +194,60 @@ class ArxivSearcher(BaseSource):
                 return None
         return None
 
-    # -- request path -----------------------------------------------------
+    # -- request path hooks -----------------------------------------------
 
-    def _request_with_retries(self, params: dict[str, Any]) -> requests.Response:
-        """Issue one paced, retried arXiv request sequence.
+    def _classify_response(
+        self,
+        response: requests.Response,
+        attempt: int,
+    ) -> tuple[str, Optional[float], Optional[Exception]]:
+        code = response.status_code
+        if code == 200:
+            if not self._is_soft_rate_limit(response):
+                return ("ok", None, None)
+            delay = backoff_delay(
+                attempt,
+                initial=self.SOFT_LIMIT_DELAY,
+                maximum=30.0,
+                jitter=self.BACKOFF_JITTER,
+            )
+            err = ArxivRateLimitError(
+                "arxiv rate-limited: 'Rate exceeded.' body persisted "
+                f"across {self.MAX_ATTEMPTS} attempts",
+                kind="http_4xx",
+            )
+            return ("retry", delay, err)
 
-        Pacing is the shared host gate's job, so this method only decides
-        *when to try again* -- the sleeps happen outside the gate.
-        """
-        response: requests.Response | None = None
-        last_error: Optional[Exception] = None
-        saw_unusable_406 = False
-        last_406_response: requests.Response | None = None
-
-        for attempt in range(self.MAX_ATTEMPTS):
-            if self._is_cancelled():
-                break
-            try:
-                response = self._get(params=params)
-            except requests.RequestException as exc:
-                response = None
-                last_error = exc
-                logger.warning("arXiv request failed (attempt %s/%s): %s",
-                               attempt + 1, self.MAX_ATTEMPTS, exc)
-                if isinstance(exc, requests.Timeout) and self._is_cancelled():
-                    break
-                if attempt < self.MAX_ATTEMPTS - 1:
-                    if not self._sleep_with_budget((attempt + 1) * self.RETRY_DELAY):
-                        break
-                continue
-
-            if response.status_code == 200:
-                if not self._is_soft_rate_limit(response):
-                    self._record_http_success()
-                    return response
-                if attempt < self.MAX_ATTEMPTS - 1:
-                    if not self._sleep_with_budget((attempt + 1) * self.SOFT_LIMIT_DELAY):
-                        break
-                    continue
-                raise requests.RequestException(
-                    "arxiv rate-limited: 'Rate exceeded.' body persisted "
-                    f"across {self.MAX_ATTEMPTS} attempts"
-                )
-
-            if response.status_code == 406:
-                if self._is_usable_406_feed(response):
-                    self._record_http_success()
-                    return response
-                saw_unusable_406 = True
-                last_406_response = response
-                if attempt < self.MAX_ATTEMPTS - 1:
-                    if not self._sleep_with_budget((attempt + 1) * self.RETRY_DELAY):
-                        break
-                continue
-
-            if response.status_code in self.RETRYABLE_STATUS_CODES:
-                if response.status_code == 429:
-                    quota = classify_rate_limit(response)
-                    if quota is not None:
-                        self._record_quota(quota)
-                        raise quota from None
-                if attempt < self.MAX_ATTEMPTS - 1:
-                    if not self._sleep_with_budget((attempt + 1) * self.RETRY_DELAY):
-                        break
-                    continue
-                if response.status_code == 429:
-                    raise requests.HTTPError(
-                        "arxiv rate-limited: HTTP 429 persisted "
-                        f"across {self.MAX_ATTEMPTS} attempts",
-                        response=response,
-                    )
-            break
-
-        if saw_unusable_406:
-            self._record_http_failure(406)
-            raise requests.HTTPError(
+        if code == 406:
+            if self._is_usable_406_feed(response):
+                return ("ok", None, None)
+            err = requests.HTTPError(
                 "arxiv search failed: HTTP 406 without a usable arXiv Atom feed; "
                 f"no successful response within {self.MAX_ATTEMPTS} attempts",
-                response=response or last_406_response,
+                response=response,
             )
-        if response is None:
-            if self._is_cancelled():
-                raise requests.Timeout(f"{self.name} exceeded search timeout budget") from last_error
-            raise requests.RequestException(
-                f"arxiv search failed: no response after {self.MAX_ATTEMPTS} attempts"
-            ) from last_error
-        self._record_http_failure(response.status_code)
-        raise requests.HTTPError(
+            return ("retry", None, err)
+
+        if code == 429:
+            err = (
+                requests.HTTPError(
+                    f"arxiv rate-limited: HTTP 429 persisted across {self.MAX_ATTEMPTS} attempts",
+                    response=response,
+                )
+                if attempt == self.MAX_ATTEMPTS - 1
+                else None
+            )
+            return ("retry", self._retry_after(response), err)
+
+        if code in self.RETRYABLE_STATUS_CODES:
+            return ("retry", self._retry_after(response), None)
+
+        return ("done", None, None)
+
+    def _build_http_error(self, response: requests.Response) -> requests.HTTPError:
+        if response.status_code == 400:
+            return super()._build_http_error(response)
+        return requests.HTTPError(
             f"arxiv search failed: HTTP {response.status_code}",
             response=response,
         )
@@ -369,6 +343,7 @@ class ArxivSearcher(BaseSource):
         authors = [author.get("name", "") for author in entry.get("authors", []) if author.get("name")]
         published = datetime.strptime(entry["published"], "%Y-%m-%dT%H:%M:%SZ")
         updated = datetime.strptime(entry["updated"], "%Y-%m-%dT%H:%M:%SZ")
+        _, pub_date_str = parse_publication_date(published)
         pdf_url = next(
             (link.href for link in entry.get("links", []) if link.get("type") == "application/pdf"),
             "",
@@ -394,17 +369,6 @@ class ArxivSearcher(BaseSource):
         journal_ref = " ".join(str(entry.get("arxiv_journal_ref") or "").split())
         comment = " ".join(str(entry.get("arxiv_comment") or "").split())
 
-        extra: dict[str, Any] = {
-            "arxiv_id": parsed_id.value if parsed_id is not None else raw_id,
-            "pub_type": "preprint",
-        }
-        if primary_category:
-            extra["primary_category"] = primary_category
-        if journal_ref:
-            extra["journal_ref"] = journal_ref
-        if comment:
-            extra["comment"] = comment
-
         return Paper(
             # Legacy identifiers carry the category (hep-th/9901001); keeping
             # the slash here is correct -- flattening happens at write time via
@@ -422,5 +386,16 @@ class ArxivSearcher(BaseSource):
             categories=categories,
             keywords=[],
             doi=doi,
-            extra=extra,
+            biblio=BiblioMeta(
+                pub_type="preprint",
+                published_date_str=pub_date_str,
+            ),
+            external_ids=ExternalIds(
+                arxiv_id=parsed_id.value if parsed_id is not None else raw_id,
+            ),
+            preprint=PreprintInfo(
+                primary_category=primary_category,
+                journal_ref=journal_ref,
+                comment=comment,
+            ),
         )

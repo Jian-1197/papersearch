@@ -12,14 +12,13 @@ must not leave a file that fails to parse on the next run.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from ..core.config import Settings
+from ..core.io import atomic_write_json
 
 MAX_SEEN_KEYS = 2000
 
@@ -103,7 +102,6 @@ class WatchStore:
         return watches
 
     def _save(self, watches: dict[str, Watch]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 2,
             "watches": [
@@ -117,21 +115,7 @@ class WatchStore:
                 for watch in watches.values()
             ],
         }
-        descriptor, staging = tempfile.mkstemp(
-            dir=self.path.parent, prefix=".watch.", suffix=".part"
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, indent=2, ensure_ascii=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(staging, self.path)
-        except BaseException:
-            try:
-                os.unlink(staging)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(self.path, payload, prefix=".watch.", suffix=".part")
 
     # -- operations -------------------------------------------------------
 
@@ -198,7 +182,7 @@ class WatchStore:
             fresh = []
             for paper in outcome.papers:
                 id_keys = paper.identity_keys()
-                is_seen = any(k in watch.seen for k in id_keys) or (paper.key() in watch.seen)
+                is_seen = any(k in watch.seen for k in id_keys)
                 if not is_seen:
                     fresh.append(paper)
                 for k in id_keys:
@@ -212,6 +196,7 @@ class WatchStore:
                     "new": len(fresh),
                     "total": len(outcome.papers),
                     "errors": outcome.errors,
+                    "source_status": dict(outcome.source_status),
                     "papers": [paper.to_dict() for paper in fresh],
                 }
             )

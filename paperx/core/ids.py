@@ -7,8 +7,8 @@ problem and neither reused the other:
 * arxiv-mcp-server had 'arxiv_ids.py' -- thorough, but arXiv-only.
 
 This module is the single place that answers "what did the user point at?".
-It normalises arXiv / DOI / PMID / PMCID / OpenAlex IDs and keeps the
-provider-specific canonical form so callers never re-derive it.
+It normalises arXiv / DOI / PMID / PMCID / OpenAlex / OpenReview / Zenodo / CORE
+IDs and keeps the provider-specific canonical form so callers never re-derive it.
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ PMID = "pmid"
 PMCID = "pmcid"
 OPENALEX = "openalex"
 OPENREVIEW = "openreview"
+ZENODO = "zenodo"
+CORE = "core"
 UNKNOWN = "unknown"
 
 # --------------------------------------------------------------------------
@@ -91,6 +93,33 @@ _OPENREVIEW_URL_RE = re.compile(
 # preprint rather than a published conference/journal version.
 _ARXIV_DATACITE_DOI_RE = re.compile(
     r"^10\.48550/arxiv\.(.+)$",
+    re.IGNORECASE,
+)
+
+# Preprint DOI patterns (strictly scoped so Cold Spring Harbor *published*
+# journals under 10.1101/gad.* or 10.1101/gr.* are NOT misclassified).
+_PREPRINT_DOI_RES = (
+    re.compile(r"^10\.48550/arxiv\.", re.IGNORECASE),
+    re.compile(r"^10\.1101/(?:\d{4}\.\d{2}\.\d{2}\.\d+|\d{5,})$", re.IGNORECASE),
+    re.compile(r"^10\.2139/ssrn\.", re.IGNORECASE),
+    re.compile(r"^10\.21203/rs\.3\.", re.IGNORECASE),
+    re.compile(r"^10\.31219/osf\.io/", re.IGNORECASE),
+    re.compile(r"^10\.31234/osf\.io/", re.IGNORECASE),
+    re.compile(r"^10\.26434/chemrxiv", re.IGNORECASE),
+    re.compile(r"^10\.20944/preprints", re.IGNORECASE),
+)
+
+_ZENODO_DOI_PREFIX_RE = re.compile(r"^10\.5281/zenodo\.", re.IGNORECASE)
+_ZENODO_DOI_RE = re.compile(r"^10\.5281/zenodo\.(\d+)$", re.IGNORECASE)
+_ZENODO_PREFIX_RE = re.compile(r"^zenodo:\s*(\d{1,15})$", re.IGNORECASE)
+_ZENODO_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?zenodo\.org/records?/(\d{1,15})(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+
+_CORE_PREFIX_RE = re.compile(r"^core:\s*(\d{1,15})$", re.IGNORECASE)
+_CORE_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.|api\.)?core\.ac\.uk/(?:v3/)?(?:works|outputs|reader|display)/(\d{1,15})(?:[/?#].*)?$",
     re.IGNORECASE,
 )
 
@@ -256,6 +285,53 @@ def parse_openreview(raw: str) -> Optional[PaperId]:
     return PaperId(kind=OPENREVIEW, value=match.group(1), raw=raw.strip())
 
 
+def parse_zenodo(raw: str) -> Optional[PaperId]:
+    """Parse 'zenodo:<id>' or a zenodo.org record URL."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    url = _ZENODO_URL_RE.match(text)
+    if url:
+        return PaperId(kind=ZENODO, value=url.group(1), raw=text)
+    match = _ZENODO_PREFIX_RE.match(text)
+    if not match:
+        return None
+    return PaperId(kind=ZENODO, value=match.group(1), raw=text)
+
+
+def parse_zenodo_doi(doi: str) -> Optional[PaperId]:
+    """Return a ZENODO PaperId when ``doi`` is a 10.5281/zenodo.<id> DOI."""
+    if not isinstance(doi, str):
+        return None
+    text = doi.strip()
+    if not text:
+        return None
+    parsed_doi = parse_doi(text)
+    bare = parsed_doi.value if parsed_doi is not None else text
+    match = _ZENODO_DOI_RE.match(bare)
+    if not match:
+        return None
+    return PaperId(kind=ZENODO, value=match.group(1), raw=text)
+
+
+def parse_core(raw: str) -> Optional[PaperId]:
+    """Parse 'core:<id>' or a core.ac.uk works/outputs/reader URL."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    url = _CORE_URL_RE.match(text)
+    if url:
+        return PaperId(kind=CORE, value=url.group(1), raw=text)
+    match = _CORE_PREFIX_RE.match(text)
+    if not match:
+        return None
+    return PaperId(kind=CORE, value=match.group(1), raw=text)
+
+
 def parse_arxiv_doi(doi: str) -> Optional[PaperId]:
     """Return the arXiv PaperId when 'doi' is an arXiv DataCite DOI (10.48550/arXiv.*)."""
     if not isinstance(doi, str):
@@ -269,6 +345,29 @@ def parse_arxiv_doi(doi: str) -> Optional[PaperId]:
     if not match:
         return None
     return parse_arxiv(match.group(1))
+
+
+def normalise_bare_doi(raw: str) -> str:
+    """Return a bare lower-cased DOI without URL/prefix/trailing punctuation."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    parsed = parse_doi(text)
+    return (parsed.value if parsed is not None else text).strip().lower()
+
+
+def is_preprint_doi(doi: str) -> bool:
+    """True when ``doi`` belongs to a preprint server rather than a formal venue."""
+    cleaned = normalise_bare_doi(doi)
+    if not cleaned:
+        return False
+    return any(pattern.match(cleaned) for pattern in _PREPRINT_DOI_RES)
+
+
+def is_repository_doi(doi: str) -> bool:
+    """True when ``doi`` belongs to a general data/code repository (e.g. Zenodo)."""
+    cleaned = normalise_bare_doi(doi)
+    return bool(cleaned and _ZENODO_DOI_PREFIX_RE.match(cleaned))
 
 
 def is_arxiv_doi(doi: str) -> bool:
@@ -303,7 +402,16 @@ def parse_id(raw: str) -> PaperId:
     if not isinstance(raw, str):
         raise TypeError("identifier must be a string")
 
-    for parser in (parse_doi, parse_arxiv, parse_openreview, parse_pmcid, parse_openalex, parse_pmid):
+    for parser in (
+        parse_doi,
+        parse_arxiv,
+        parse_openreview,
+        parse_pmcid,
+        parse_openalex,
+        parse_zenodo,
+        parse_core,
+        parse_pmid,
+    ):
         parsed = parser(raw)
         if parsed is not None:
             return parsed

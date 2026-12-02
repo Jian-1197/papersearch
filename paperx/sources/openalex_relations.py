@@ -35,19 +35,37 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests
 
-from ..core.http import QuotaExhausted, SourceCooldown, classify_rate_limit, classify_source_error
+from ..core.http import (
+    QuotaExhausted,
+    SourceCooldown,
+    classify_rate_limit,
+    classify_source_error,
+    http_status_kind,
+)
+from ..core.ids import ARXIV, DOI, OPENALEX, parse_id
+from .base import BaseSource
 
 
 class OpenAlexRelationError(RuntimeError):
     """An upstream failure, distinct from a successful empty relationship set."""
 
-    def __init__(self, message: str, *, kind: str = "unknown") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "unknown",
+        status_code: Optional[int] = None,
+        retry_after: Optional[int] = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 def normalize_identifier(identifier: str) -> str:
@@ -76,6 +94,26 @@ def normalize_identifier(identifier: str) -> str:
     if re.fullmatch(r"10\.\d{4,9}/[^\s\x00-\x1f\x7f]+", value):
         return "doi:" + value.lower()
     raise ValueError("use a DOI or OpenAlex work ID; paper titles are ambiguous")
+
+
+def normalize_graph_identifier(raw: str) -> tuple[str, str]:
+    """Translate a user-supplied identifier into one OpenAlex accepts.
+
+    Returns ``(identifier, note)`` where ``note`` is empty unless an arXiv ID
+    was translated to its DataCite DOI. Raises ``ValueError`` for unsupported
+    inputs such as free text or PMID/PMCID.
+    """
+    parsed = parse_id(raw)
+    if parsed.kind == ARXIV:
+        doi = f"10.48550/arXiv.{parsed.value}"
+        return doi, f"arXiv id translated to its DataCite DOI: {doi}"
+    if parsed.kind in {DOI, OPENALEX}:
+        return parsed.value, ""
+    raise ValueError(
+        "citation graphs need a DOI or an OpenAlex work ID "
+        f"(got {raw!r}); a title is ambiguous, and PMID/PMCID are not "
+        "indexed by OpenAlex"
+    )
 
 
 def validate_options(max_results, max_pages, max_requests, timeout_seconds) -> None:
@@ -117,6 +155,55 @@ class _Budget:
             )
         return remaining
 
+    def _validate_redirect(self, url: str, location: str) -> str:
+        target = urljoin(url, location)
+        parts = urlsplit(target)
+        if (
+            parts.scheme != "https"
+            or parts.netloc != "api.openalex.org"
+            or not re.fullmatch(r"/works/W\d+", parts.path)
+            or parts.query
+            or parts.fragment
+        ):
+            raise OpenAlexRelationError(
+                "OpenAlex returned an unsafe or unsupported redirect",
+                kind="network",
+            )
+        return target
+
+    @staticmethod
+    def _raise_for_response_error(searcher: Any, response: requests.Response) -> None:
+        if response.status_code == 404:
+            raise OpenAlexRelationError(
+                "OpenAlex work was not found (HTTP 404)",
+                kind="not_found",
+                status_code=404,
+            )
+        if response.status_code == 429:
+            quota = classify_rate_limit(response)
+            if quota is not None:
+                if isinstance(searcher, BaseSource):
+                    searcher.record_quota(quota)
+                ra = (
+                    int(round(quota.reset_in))
+                    if quota.reset_in and quota.reset_in > 0
+                    else None
+                )
+                raise OpenAlexRelationError(
+                    f"OpenAlex {quota}",
+                    kind="quota",
+                    status_code=429,
+                    retry_after=ra,
+                )
+        if isinstance(searcher, BaseSource):
+            searcher.record_response_health(response)
+        raise OpenAlexRelationError(
+            f"OpenAlex lookup failed (HTTP {response.status_code}); "
+            "check API access, key, or rate/request budget",
+            kind=http_status_kind(response.status_code),
+            status_code=response.status_code,
+        )
+
     def request_json(self, searcher, url, params=None):
         while True:
             remaining = self.remaining()
@@ -127,76 +214,36 @@ class _Budget:
                 )
             self.requests_made += 1
             try:
-                # 'allow_redirects=False' on purpose: OpenAlex answers a DOI
-                # lookup with a 302 to the work URL, and the target is checked
-                # below before it is followed. Redirects count against the same
-                # budget, so a redirect loop cannot outlive it either.
                 response = searcher._get(
                     url,
                     params=params,
                     timeout=min(10.0, remaining),
                     allow_redirects=False,
                 )
-            except QuotaExhausted as exc:
-                raise OpenAlexRelationError(f"OpenAlex {exc}", kind="quota") from exc
-            except SourceCooldown as exc:
-                raise OpenAlexRelationError(f"OpenAlex {exc}", kind="http_4xx") from exc
+            except (QuotaExhausted, SourceCooldown) as exc:
+                info = classify_source_error(exc)
+                raise OpenAlexRelationError(
+                    f"OpenAlex {exc}",
+                    kind=str(info.get("kind") or "unknown"),
+                    status_code=429 if isinstance(exc, QuotaExhausted) else info.get("status_code"),
+                    retry_after=info.get("retry_after"),
+                ) from exc
             except requests.RequestException as exc:
-                kind = str(classify_source_error(exc).get("kind") or "network")
+                info = classify_source_error(exc)
                 raise OpenAlexRelationError(
                     "OpenAlex lookup failed: network/timeout error",
-                    kind=kind,
+                    kind=str(info.get("kind") or "network"),
+                    status_code=info.get("status_code"),
                 ) from exc
             try:
                 self.remaining()
                 if response.status_code in (301, 302, 307, 308):
-                    target = urljoin(url, response.headers.get("Location", ""))
-                    parts = urlsplit(target)
-                    if (
-                        parts.scheme != "https"
-                        or parts.netloc != "api.openalex.org"
-                        or not re.fullmatch(r"/works/W\d+", parts.path)
-                        or parts.query
-                        or parts.fragment
-                    ):
-                        raise OpenAlexRelationError(
-                            "OpenAlex returned an unsafe or unsupported redirect",
-                            kind="network",
-                        )
-                    url = target
+                    url = self._validate_redirect(url, response.headers.get("Location", ""))
                     continue
-                if response.status_code == 404:
-                    raise OpenAlexRelationError(
-                        "OpenAlex work was not found (HTTP 404)",
-                        kind="not_found",
-                    )
-                if response.status_code == 429:
-                    quota = classify_rate_limit(response)
-                    if quota is not None:
-                        record = getattr(searcher, "_record_quota", None)
-                        if callable(record):
-                            record(quota)
-                        raise OpenAlexRelationError(f"OpenAlex {quota}", kind="quota")
                 if response.status_code != 200:
-                    record_failure = getattr(searcher, "_record_http_failure", None)
-                    if callable(record_failure):
-                        record_failure(response.status_code)
-                    # Never echo response bodies or URLs: they can carry a key.
-                    http_kind = (
-                        "http_4xx"
-                        if 400 <= response.status_code < 500
-                        else "http_5xx"
-                        if 500 <= response.status_code < 600
-                        else "unknown"
-                    )
-                    raise OpenAlexRelationError(
-                        f"OpenAlex lookup failed (HTTP {response.status_code}); "
-                        "check API access, key, or rate/request budget",
-                        kind=http_kind,
-                    )
-                record_success = getattr(searcher, "_record_http_success", None)
-                if callable(record_success):
-                    record_success()
+                    self._raise_for_response_error(searcher, response)
+                if isinstance(searcher, BaseSource):
+                    searcher.record_response_health(response)
                 try:
                     data = response.json()
                 except ValueError as exc:

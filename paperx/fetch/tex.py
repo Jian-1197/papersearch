@@ -25,22 +25,21 @@ from typing import Optional
 import requests
 
 from ..core.ids import ARXIV, PaperId, canonicalize_arxiv_alias
+from ..core.io import is_unsafe_member
 from ..core.store import LATEX, Artifact, Store
-from .download import DownloadResult, download_to_tempfile
-from .errors import FetchFailed
+from .download import DownloadResult, create_session, download_to_tempfile
+from .errors import NotAvailable
 
 logger = logging.getLogger(__name__)
 
 ARXIV_EPRINT = "https://arxiv.org/e-print/{stem}"
-
-#: Members bigger than this are treated as suspicious for a source package.
-MAX_MEMBER_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(slots=True)
 class LatexReport:
     artifact: Optional[Artifact] = None
     files: list[str] = None  # type: ignore[assignment]
+    note: str = ""
 
     def __post_init__(self) -> None:
         if self.files is None:
@@ -58,6 +57,7 @@ def fetch_latex(
     session: Optional[requests.Session] = None,
     deadline: float = 120.0,
     use_cache: bool = True,
+    sleep=None,
     registry=None,
 ) -> LatexReport:
     """Download and store the arXiv source package as a tar archive.
@@ -71,6 +71,7 @@ def fetch_latex(
     identifier = canonicalize_arxiv_alias(identifier)
 
     if identifier.kind != ARXIV:
+        report.note = "LaTeX source is only available for arXiv identifiers"
         return report
 
     if use_cache:
@@ -80,24 +81,31 @@ def fetch_latex(
             report.files = list(store.lookup_metadata(identifier, LATEX).get("files", []))
             return report
 
-    session = session or requests.Session()
+    session = session or create_session()
     url = ARXIV_EPRINT.format(stem=identifier.versioned)
     # arxiv.org is the host the search layer already paces at 3s; sharing the
     # registry is what stops a batch of fetches from bypassing that gate.
     limiter = registry.for_url(url) if registry is not None else None
 
+    download_kwargs: dict = {
+        "dest_dir": store.root / "objects",
+        "deadline": deadline,
+        # arXiv serves a gzip stream here, not a PDF.
+        "expect_pdf": False,
+        "limiter": limiter,
+    }
+    if sleep is not None:
+        download_kwargs["sleep"] = sleep
+
     try:
         result: DownloadResult = download_to_tempfile(
             session,
             url,
-            dest_dir=store.root / "objects",
-            deadline=deadline,
-            # arXiv serves a gzip stream here, not a PDF.
-            expect_pdf=False,
-            limiter=limiter,
+            **download_kwargs,
         )
-    except FetchFailed as exc:
+    except NotAvailable as exc:
         logger.info("no LaTeX source for %s: %s", identifier, exc)
+        report.note = f"no LaTeX source: {exc}"
         return report
 
     try:
@@ -124,7 +132,7 @@ def _inspect_archive(path: Path) -> list[str]:
             for member in archive.getmembers():
                 if not member.isfile():
                     continue
-                if _is_unsafe_member(member.name):
+                if is_unsafe_member(member.name):
                     logger.warning("skipping unsafe archive member: %r", member.name)
                     continue
                 names.append(member.name)
@@ -140,55 +148,3 @@ def _inspect_archive(path: Path) -> list[str]:
         return [path.name]
     except (OSError, EOFError):
         return names
-
-
-def _is_unsafe_member(name: str) -> bool:
-    """Reject absolute paths, parent references and platform separators."""
-    if not name or name.startswith(("/", "\\")) or ".." in Path(name).parts:
-        return True
-    # Windows drive letters ('C:...') survive the checks above on posix.
-    return len(name) > 1 and name[1] == ":"
-
-
-def extract_archive(archive: Path, destination: Path) -> list[Path]:
-    """Extract a source package safely, returning the files written.
-
-    'tarfile.extractall' trusts member names by default, so every member is
-    resolved and re-checked against the destination before anything is written.
-    This is the same guard the store applies to index keys, for the same reason:
-    a textual check alone is easy to defeat.
-    """
-    destination = destination.resolve()
-    destination.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
-
-    try:
-        with tarfile.open(archive, "r:*") as source:
-            for member in source.getmembers():
-                if not member.isfile() or _is_unsafe_member(member.name):
-                    continue
-                if member.size > MAX_MEMBER_BYTES:
-                    logger.warning("skipping oversized archive member: %r", member.name)
-                    continue
-                target = (destination / member.name).resolve()
-                if not target.is_relative_to(destination):
-                    logger.warning("skipping escaping archive member: %r", member.name)
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                extracted = source.extractfile(member)
-                if extracted is None:
-                    continue
-                with extracted, open(target, "wb") as handle:
-                    handle.write(extracted.read())
-                written.append(target)
-    except tarfile.TarError:
-        # Single-file gzip fallback: decompress next to the archive.
-        target = destination / "main.tex"
-        try:
-            with gzip.open(archive, "rb") as source, open(target, "wb") as handle:
-                handle.write(source.read())
-            written.append(target)
-        except (OSError, EOFError):
-            pass
-
-    return written

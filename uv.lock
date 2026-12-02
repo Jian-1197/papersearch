@@ -466,7 +466,6 @@ wheels = [
 
 [[package]]
 name = "paperx"
-version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -492,7 +491,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "requests", specifier = ">=2.31" },
 ]
-provides-extras = ["search", "pdf", "dev"]
+provides-extras = ["dev", "pdf", "search"]
 
 [[package]]
 name = "pluggy"

@@ -33,6 +33,12 @@ def _valid_retry_after(value: Any) -> Optional[int]:
     return max(1, int(round(value)))
 
 
+def _valid_status_code(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 100 <= value <= 599 else None
+
+
 @dataclass(frozen=True, slots=True)
 class SourceHealth:
     """Immutable outcome for one source in a search operation."""
@@ -40,6 +46,7 @@ class SourceHealth:
     name: str
     kind: str = "ok"
     message: str = ""
+    status_code: Optional[int] = None
     retry_after: Optional[int] = None
     skipped: bool = False
     count: int = 0
@@ -60,6 +67,8 @@ class SourceHealth:
         if self.is_ok:
             return {"kind": "ok", "count": self.count}
         entry: dict[str, Any] = {"kind": self.kind, "message": self.message}
+        if self.status_code is not None:
+            entry["status_code"] = int(self.status_code)
         if self.retry_after is not None and self.retry_after > 0:
             entry["retry_after"] = int(self.retry_after)
         if self.skipped:
@@ -90,6 +99,7 @@ class SourceHealth:
             name=name,
             kind=str(info.get("kind") or "unknown"),
             message=str(info.get("message") or text),
+            status_code=_valid_status_code(info.get("status_code")),
             retry_after=_valid_retry_after(info.get("retry_after")),
             skipped=bool(info.get("skipped", False)),
             count=max(0, int(count)),
@@ -123,6 +133,7 @@ class SourceHealth:
             name=name,
             kind=kind,
             message=msg,
+            status_code=_valid_status_code(status.get("status_code")),
             retry_after=_valid_retry_after(status.get("retry_after")),
             skipped=bool(status.get("skipped", False)),
             count=max(0, int(count)),

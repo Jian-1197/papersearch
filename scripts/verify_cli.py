@@ -83,7 +83,7 @@ def test_parser() -> None:
         "sources": ["sources"],
         "fetch": ["fetch", "2406.13155"],
         "tex": ["tex", "2406.13155"],
-        "cite": ["cite", "2406.13155"],
+        "resolve": ["resolve", "2406.13155"],
         "graph": ["graph", "2406.13155"],
         "watch": ["watch", "list"],
         "store": ["store", "stats"],
@@ -115,9 +115,9 @@ def test_parser() -> None:
     eq("tex --entry parsed", args.entry, "ms.tex")
     eq("tex --render parsed", args.render, 2)
 
-    args = parser.parse_args(["cite", "1706.03762", "--preprint", "-f"])
-    eq("cite --preprint parsed", args.preprint, True)
-    eq("cite --force parsed", args.force, True)
+    args = parser.parse_args(["resolve", "1706.03762", "--preprint", "-f"])
+    eq("resolve --preprint parsed", args.preprint, True)
+    eq("resolve --force parsed", args.force, True)
 
     args = parser.parse_args(["--json", "sources"])
     eq("global json flag", args.json_output, True)
@@ -177,7 +177,7 @@ def test_exit_codes() -> None:
 
         code, _out, err = run(["search", "q", "--filter", "is_oa:true"], home)
         eq("filter with multi-source exits 1", code, EXIT_USAGE)
-        check("filter multi-source names supported", "openalex" in err and "crossref" in err and "acm" in err, err)
+        check("filter multi-source names supported", "openalex" in err and "crossref" in err, err)
 
         code, _out, err = run(["search", "q", "-s", "arxiv", "--filter", "is_oa:true"], home)
         eq("filter on unsupported source exits 1", code, EXIT_USAGE)
@@ -214,7 +214,7 @@ def test_json() -> None:
         check("json sources is an object", isinstance(payload, dict))
         check("json sources has a list", isinstance(payload.get("sources"), list))
         check("json source entries have a name", all("name" in e for e in payload["sources"]))
-        eq("json lists every source", len(payload["sources"]), 8)
+        eq("json lists every source", len(payload["sources"]), 7)
 
         code, out, _err = run(["--json", "store", "stats"], home)
         eq("json store stats exits 0", code, EXIT_OK)
@@ -597,23 +597,23 @@ def test_graph() -> None:
     network call itself is covered by the sources suite. What matters here is
     that a bad identifier never becomes a request.
     """
-    from paperx.cli.commands import _graph_identifier
+    from paperx.sources import normalize_graph_identifier
 
     # -- an arXiv id is translated, because OpenAlex does not know it
-    identifier, note = _graph_identifier("1706.03762")
+    identifier, note = normalize_graph_identifier("1706.03762")
     eq("arxiv id becomes a datacite doi", identifier, "10.48550/arXiv.1706.03762")
     check("the substitution is explained", "arXiv" in note, note)
 
-    versioned, note = _graph_identifier("1706.03762v7")
+    versioned, note = normalize_graph_identifier("1706.03762v7")
     eq("a version suffix is dropped", versioned, "10.48550/arXiv.1706.03762")
     check("the substitution is still explained", bool(note))
 
-    legacy, _ = _graph_identifier("hep-th/9901001")
+    legacy, _ = normalize_graph_identifier("hep-th/9901001")
     eq("legacy arxiv ids translate too", legacy, "10.48550/arXiv.hep-th/9901001")
 
     # -- a DOI and a W-id pass through untouched
-    eq("a doi passes through", _graph_identifier("10.1038/nature12373"), ("10.1038/nature12373", ""))
-    eq("a W-id passes through", _graph_identifier("W2741809807"), ("W2741809807", ""))
+    eq("a doi passes through", normalize_graph_identifier("10.1038/nature12373"), ("10.1038/nature12373", ""))
+    eq("a W-id passes through", normalize_graph_identifier("W2741809807"), ("W2741809807", ""))
 
     # -- everything else is refused before any request
     for bad, why in [
@@ -622,7 +622,7 @@ def test_graph() -> None:
         ("PMC7654321", "a PMCID"),
     ]:
         try:
-            _graph_identifier(bad)
+            normalize_graph_identifier(bad)
         except ValueError as exc:
             check(f"graph refuses {why}", "DOI" in str(exc), str(exc))
         else:
@@ -662,7 +662,7 @@ def test_graph() -> None:
         # The heading must name the relation as a sentence about the seed.
         # "references of X" is a bare noun phrase that reads the same either
         # way round, which is exactly the confusion this command cannot afford.
-        from paperx.cli.app import _render_graph
+        from paperx.cli.renderers import _render_graph
         from paperx.cli.output import Output
 
         def heading(direction: str) -> str:

@@ -22,8 +22,8 @@ import requests
 
 from ..core.ids import ARXIV, PaperId, canonicalize_arxiv_alias
 from ..core.store import HTML, Artifact, Store
-from .download import DownloadResult, download_to_tempfile
-from .errors import FetchFailed
+from .download import DownloadResult, create_session, download_to_tempfile
+from .errors import NotAvailable
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,7 @@ def fetch_html(
     session: Optional[requests.Session] = None,
     deadline: float = 60.0,
     use_cache: bool = True,
+    sleep=None,
     registry=None,
 ) -> HtmlReport:
     """Download the arXiv HTML rendering, if one exists."""
@@ -67,20 +68,26 @@ def fetch_html(
             report.artifact = cached
             return report
 
-    session = session or requests.Session()
+    session = session or create_session()
     url = ARXIV_HTML.format(stem=identifier.value, version=identifier.version or "")
     limiter = registry.for_url(url) if registry is not None else None
+
+    download_kwargs: dict = {
+        "dest_dir": store.root / "objects",
+        "deadline": deadline,
+        "expect_pdf": False,
+        "limiter": limiter,
+    }
+    if sleep is not None:
+        download_kwargs["sleep"] = sleep
 
     try:
         result: DownloadResult = download_to_tempfile(
             session,
             url,
-            dest_dir=store.root / "objects",
-            deadline=deadline,
-            expect_pdf=False,
-            limiter=limiter,
+            **download_kwargs,
         )
-    except FetchFailed as exc:
+    except NotAvailable as exc:
         report.note = f"no HTML rendering: {exc}"
         return report
 

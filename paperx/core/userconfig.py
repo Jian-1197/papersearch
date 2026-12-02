@@ -20,37 +20,80 @@ writing TOML would mean another dependency for no benefit at this size.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
+from .io import atomic_write_json
 
 CONFIG_FILENAME = "config.json"
 
+
+@dataclass(frozen=True, slots=True)
+class ConfigKeySpec:
+    """Single source of truth for a user config key, its env var, and quota scope."""
+
+    description: str
+    env_var: str
+    quota_sources: tuple[str, ...] = ()
+
+
+CONFIG_KEYS: dict[str, ConfigKeySpec] = {
+    "email": ConfigKeySpec(
+        description="default contact email (reused by Unpaywall, Crossref and OpenAlex)",
+        env_var="EMAIL",
+        quota_sources=("openalex", "crossref", "unpaywall"),
+    ),
+    "unpaywall_email": ConfigKeySpec(
+        description="Unpaywall contact email (overrides 'email')",
+        env_var="UNPAYWALL_EMAIL",
+        quota_sources=("unpaywall",),
+    ),
+    "crossref_email": ConfigKeySpec(
+        description="Crossref contact email (overrides 'email')",
+        env_var="CROSSREF_EMAIL",
+        quota_sources=("crossref",),
+    ),
+    "openalex_email": ConfigKeySpec(
+        description="OpenAlex contact email (overrides 'email')",
+        env_var="OPENALEX_EMAIL",
+        quota_sources=("openalex",),
+    ),
+    "core_api_key": ConfigKeySpec(
+        description="CORE API key (raises the anonymous rate limit)",
+        env_var="CORE_API_KEY",
+        quota_sources=("core",),
+    ),
+    "openalex_api_key": ConfigKeySpec(
+        description="OpenAlex key (raises the rate limit)",
+        env_var="OPENALEX_API_KEY",
+        quota_sources=("openalex",),
+    ),
+    "zenodo_access_token": ConfigKeySpec(
+        description="Zenodo token for restricted records",
+        env_var="ZENODO_ACCESS_TOKEN",
+        quota_sources=("zenodo",),
+    ),
+}
+
 #: Keys paperx understands, with a human description used by 'paperx config'.
 KNOWN_KEYS: dict[str, str] = {
-    "email": "default contact email (reused by Unpaywall, Crossref and OpenAlex)",
-    "unpaywall_email": "Unpaywall contact email (overrides 'email')",
-    "crossref_email": "Crossref/ACM contact email (overrides 'email')",
-    "openalex_email": "OpenAlex contact email (overrides 'email')",
-    "core_api_key": "CORE API key (raises the anonymous rate limit)",
-    "openalex_api_key": "OpenAlex key (raises the rate limit)",
-    "zenodo_access_token": "Zenodo token for restricted records",
+    key: spec.description for key, spec in CONFIG_KEYS.items()
 }
 
 #: Config keys map onto the environment variable names the layers read.
 _KEY_TO_ENV: dict[str, str] = {
-    "email": "EMAIL",
-    "unpaywall_email": "UNPAYWALL_EMAIL",
-    "crossref_email": "CROSSREF_EMAIL",
-    "openalex_email": "OPENALEX_EMAIL",
-    "core_api_key": "CORE_API_KEY",
-    "openalex_api_key": "OPENALEX_API_KEY",
-    "zenodo_access_token": "ZENODO_ACCESS_TOKEN",
+    key: spec.env_var for key, spec in CONFIG_KEYS.items()
 }
+
+
+def quota_sources_for_key(key: str) -> tuple[str, ...]:
+    """Return source/resolver names whose cached quota scope depends on ``key``."""
+    normalized = (key or "").strip().lower().replace("-", "_")
+    spec = CONFIG_KEYS.get(normalized)
+    return spec.quota_sources if spec is not None else ()
 
 #: Provider-specific email variables that inherit the shared 'email' default
 #: when they are not set explicitly.
@@ -111,21 +154,13 @@ def load(settings: Optional[Settings] = None) -> dict[str, Any]:
 def save(values: dict[str, Any], settings: Optional[Settings] = None) -> Path:
     """Write the config atomically. Returns the path written."""
     path = config_path(settings)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, staging = tempfile.mkstemp(dir=path.parent, prefix=".config.", suffix=".part")
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(values, handle, indent=2, ensure_ascii=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(staging, path)
-    except BaseException:
-        try:
-            os.unlink(staging)
-        except OSError:
-            pass
-        raise
-    return path
+    return atomic_write_json(
+        path,
+        values,
+        indent=2,
+        prefix=".config.",
+        suffix=".part",
+    )
 
 
 def set_value(key: str, value: str, settings: Optional[Settings] = None) -> Path:

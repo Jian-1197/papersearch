@@ -40,6 +40,7 @@ from .fallback import (
     OPENAIRE_API,
     UNPAYWALL_API,
     Candidate,
+    ResolverIssue,
     candidates_for,
     resolve_core,
     resolve_europepmc,
@@ -49,11 +50,10 @@ from .fallback import (
 )
 from .html import HtmlReport, fetch_html
 from .pdf import Attempt, FetchReport, fetch_pdf
-from .tex import LatexReport, extract_archive, fetch_latex
+from .tex import LatexReport, fetch_latex
 from .verify import (
     TITLE_SIMILARITY_THRESHOLD,
     looks_like_pdf,
-    normalize_title,
     pdf_support_available,
     title_similarity,
     titles_match,
@@ -75,6 +75,7 @@ class EnsureResult:
     identifier: PaperId
     artifacts: dict[str, Artifact] = field(default_factory=dict)
     notes: dict[str, str] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
 
     def __getitem__(self, kind: str) -> Optional[Artifact]:
         return self.artifacts.get(kind)
@@ -93,6 +94,16 @@ class EnsureResult:
     @property
     def kinds(self) -> tuple[str, ...]:
         return tuple(self.artifacts)
+
+    @property
+    def error_kind(self) -> str:
+        """Return a representative failure kind when no artifact was collected."""
+        if self.artifacts:
+            return ""
+        for kind in self.errors.values():
+            if kind and kind not in {"not_available", "not_found"}:
+                return kind
+        return "not_available" if self.errors else ""
 
 
 def _resolve_fetch_id(identifier: str | PaperId) -> PaperId:
@@ -155,6 +166,14 @@ def ensure(
             registry=resolved_registry,
             **_filter_kwargs(kwargs, PDF_KWARGS),
         )
+        if report.artifact is None:
+            err_kind = report.error_kind
+            if err_kind and err_kind not in {"not_available", "not_found"}:
+                raise FetchFailed(
+                    report.reason,
+                    status=report.error_status,
+                    kind=err_kind,
+                )
         return report.artifact
 
     if kind == LATEX:
@@ -180,8 +199,8 @@ def ensure(
 #: what lets 'ensure_all' take a single kwargs dict without silently dropping
 #: or mis-routing an option.
 PDF_KWARGS = frozenset({"extra_urls", "deadline", "allow_title_check", "use_cache", "deep", "sleep"})
-LATEX_KWARGS = frozenset({"deadline", "use_cache"})
-HTML_KWARGS = frozenset({"deadline", "use_cache"})
+LATEX_KWARGS = frozenset({"deadline", "use_cache", "sleep"})
+HTML_KWARGS = frozenset({"deadline", "use_cache", "sleep"})
 
 
 def _filter_kwargs(kwargs: dict[str, Any], allowed: frozenset[str]) -> dict[str, Any]:
@@ -207,6 +226,7 @@ def ensure_all(
     from ..core.ratelimit import default_registry as _default_registry
 
     resolved_registry = registry if registry is not None else _default_registry()
+    resolved_store = store or Store.from_settings()
     result = EnsureResult(identifier=paper_id)
 
     for kind in kinds:
@@ -218,41 +238,76 @@ def ensure_all(
             try:
                 report = fetch_pdf(
                     paper_id,
-                    store=store or Store.from_settings(),
+                    store=resolved_store,
                     session=session,
                     paper=paper,
                     registry=resolved_registry,
                     **_filter_kwargs(kwargs, PDF_KWARGS),
                 )
+            except NotAvailable as exc:
+                result.notes[kind] = str(exc)
+                result.errors[kind] = exc.kind or "not_available"
+                continue
             except (FetchFailed, FetchError) as exc:
                 result.notes[kind] = f"failed: {exc}"
+                result.errors[kind] = exc.kind or "unknown"
                 continue
             if report.artifact is not None:
                 result.artifacts[kind] = report.artifact
             else:
                 result.notes[kind] = report.reason
+                result.errors[kind] = report.error_kind or "not_available"
             continue
 
         try:
-            artifact = ensure(
-                paper_id,
-                kind,
-                store=store,
-                session=session,
-                paper=paper,
-                registry=resolved_registry,
-                **kwargs,
-            )
+            if kind == LATEX:
+                latex = fetch_latex(
+                    paper_id,
+                    store=resolved_store,
+                    session=session,
+                    registry=resolved_registry,
+                    **_filter_kwargs(kwargs, LATEX_KWARGS),
+                )
+                artifact = latex.artifact
+                note = latex.note
+            elif kind == HTML:
+                html = fetch_html(
+                    paper_id,
+                    store=resolved_store,
+                    session=session,
+                    registry=resolved_registry,
+                    **_filter_kwargs(kwargs, HTML_KWARGS),
+                )
+                artifact = html.artifact
+                note = html.note
+            else:
+                artifact = ensure(
+                    paper_id,
+                    kind,
+                    store=resolved_store,
+                    session=session,
+                    paper=paper,
+                    registry=resolved_registry,
+                    **kwargs,
+                )
+                note = ""
+        except NotAvailable as exc:
+            result.notes[kind] = str(exc) or "not available"
+            result.errors[kind] = exc.kind or "not_available"
+            continue
         except FetchFailed as exc:
             result.notes[kind] = f"failed: {exc}"
+            result.errors[kind] = exc.kind or "unknown"
             continue
         except FetchError as exc:
             result.notes[kind] = str(exc)
+            result.errors[kind] = exc.kind or "unknown"
             continue
         if artifact is not None:
             result.artifacts[kind] = artifact
         else:
-            result.notes.setdefault(kind, "not available")
+            result.notes[kind] = note or "not available"
+            result.errors[kind] = "not_available"
 
     return result
 
@@ -300,6 +355,7 @@ __all__ = [
     "NotAvailable",
     "OPENAIRE_API",
     "PREFERRED_ORDER",
+    "ResolverIssue",
     "TITLE_SIMILARITY_THRESHOLD",
     "TitleMismatch",
     "UNPAYWALL_API",
@@ -308,13 +364,11 @@ __all__ = [
     "download_to_tempfile",
     "ensure",
     "ensure_all",
-    "extract_archive",
     "fetch_html",
     "fetch_latex",
     "fetch_pdf",
     "fetch_report",
     "looks_like_pdf",
-    "normalize_title",
     "pdf_support_available",
     "resolve_core",
     "resolve_europepmc",

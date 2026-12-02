@@ -27,9 +27,11 @@ from paperx.core import (  # noqa: E402
     DEFAULT_SOURCES,
     DOI,
     OPENALEX,
+    OPT_IN_SOURCES,
     PMCID,
     PDF,
     PMID,
+    REGISTERED_SOURCES,
     UNKNOWN,
     GateTimeout,
     Paper,
@@ -122,13 +124,21 @@ def test_ids() -> None:
 # ---------------------------------------------------------------- model
 
 def test_model() -> None:
-    eq("doi key normalised", Paper(title="T", source="s", doi="10.1/X").key(), "doi:10.1/x")
+    eq(
+        "doi key normalised",
+        Paper(title="T", source="s", doi="10.1/X").identity_keys(include_title=False),
+        ("doi:10.1/x",),
+    )
     eq(
         "title key uses first author only",
-        Paper(title="Deep  Learning", source="a", authors=["Smith, J", "Doe, A"]).key(),
-        Paper(title="deep learning", source="b", authors=["Smith, J"]).key(),
+        Paper(title="Deep  Learning", source="a", authors=["Smith, J", "Doe, A"]).identity_keys(),
+        Paper(title="deep learning", source="b", authors=["Smith, J"]).identity_keys(),
     )
-    eq("id fallback", Paper(title="", source="zenodo", paper_id="ABC").key(), "id:zenodo:abc")
+    eq(
+        "id fallback",
+        Paper(title="", source="zenodo", paper_id="ABC").identity_keys(),
+        ("id:zenodo:abc",),
+    )
 
     eq(
         "author string split",
@@ -331,14 +341,20 @@ def test_config() -> None:
         eq("bare host interval", settings.interval_for("export.arxiv.org"), 3.0)
         eq("unknown interval", settings.interval_for("https://nope.invalid/x"), 1.0)
 
-    eq("eight sources", len(DEFAULT_SOURCES), 8)
+    eq("five default sources", len(DEFAULT_SOURCES), 5)
     eq(
-        "source set",
+        "default source set",
         set(DEFAULT_SOURCES),
-        {"arxiv", "openreview", "acm", "europepmc", "openalex", "crossref", "core", "zenodo"},
+        {"arxiv", "openreview", "europepmc", "openalex", "crossref"},
     )
-    for dropped in ("dblp", "hal", "ssrn", "doaj", "base", "citeseerx", "openaire", "google_scholar"):
-        check(f"{dropped} dropped", dropped not in DEFAULT_SOURCES)
+    eq("two opt-in sources", set(OPT_IN_SOURCES), {"core", "zenodo"})
+    eq(
+        "seven registered sources",
+        set(REGISTERED_SOURCES),
+        {"arxiv", "openreview", "europepmc", "openalex", "crossref", "core", "zenodo"},
+    )
+    for dropped in ("acm", "dblp", "hal", "ssrn", "doaj", "base", "citeseerx", "openaire", "google_scholar"):
+        check(f"{dropped} dropped", dropped not in REGISTERED_SOURCES)
 
 
 def main() -> int:

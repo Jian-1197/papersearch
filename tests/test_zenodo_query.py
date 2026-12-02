@@ -72,3 +72,20 @@ def test_zenodo_year_filter_and_explicit_sort_override():
         == "(attention AND is AND all AND you AND need) AND publication_date:[2024-01-01 TO 2024-12-31]"
     )
     assert params["sort"] == "mostrecent"
+
+
+def test_zenodo_clamps_limit_by_token_tier():
+    anon_session = _FakeSession()
+    anon = ZenodoSearcher(registry=_zero_registry(), session=anon_session)
+    anon.search("graphene", limit=26)
+    assert anon_session.calls[0]["params"]["size"] == 25
+
+    anon_large_session = _FakeSession()
+    anon_large = ZenodoSearcher(registry=_zero_registry(), session=anon_large_session)
+    anon_large.search("graphene", limit=200)
+    assert anon_large_session.calls[0]["params"]["size"] == 25
+
+    auth_session = _FakeSession()
+    auth = ZenodoSearcher(access_token="tok", registry=_zero_registry(), session=auth_session)
+    auth.search("graphene", limit=150)
+    assert auth_session.calls[0]["params"]["size"] == 100

@@ -1,22 +1,4 @@
-"""Shared plumbing for the nine connectors.
-
-Upstream paper-search-mcp gave every connector its own requests session, its own
-copy of the User-Agent string, and -- for arXiv -- its own lock-based pacer. The
-pacer is why this module exists: a per-connector lock cannot see that 'acm' and
-'crossref' both call api.crossref.org, so searching both at once sent two
-requests where the host allows one. Pacing now lives in core.ratelimit, keyed by
-host; a connector only asks for a slot.
-
-Three smaller things are unified here too:
-
-* 'get_env' reads credentials the same way everywhere, and never *requires* one
-  -- six of the nine sources work without a key.
-* 'sleep' is an attribute rather than a bare 'time.sleep' call, so the retry
-  paths can be exercised without real waits.
-* there is no 'download_pdf' / 'read_paper'. Fetching bytes and parsing them are
-  different layers with different failure modes; a search layer that can write
-  to disk is exactly the coupling this project dropped on purpose.
-"""
+"""Shared plumbing for the seven registered search connectors."""
 
 from __future__ import annotations
 
@@ -31,7 +13,19 @@ import requests
 
 from .. import __version__
 from ..core.env import get_env
-from ..core.http import QuotaExhausted, SourceCooldown, classify_rate_limit, extract_error_detail, retry_after
+from ..core.http import (
+    DEFAULT_COOLDOWN_4XX_STATUSES,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRYABLE_STATUS_CODES,
+    QuotaExhausted,
+    RetryPolicy,
+    SourceCooldown,
+    classify_rate_limit,
+    configure_session,
+    extract_error_detail,
+    retry_after,
+    run_retrying_request,
+)
 from ..core.model import Paper
 from ..core.quota import QuotaCache, format_quota_wait, scope_fingerprint
 from ..core.ratelimit import (
@@ -104,13 +98,13 @@ class BaseSource:
     USER_AGENT: str = f"paperx/{__version__}"
     ACCEPT: str = "application/json"
     DEFAULT_TIMEOUT: float = 30.0
+    KEY_OPTIONAL: bool = False
 
-    #: Retry policy shared by every connector that does not need a bespoke one.
-    #: arXiv overrides the numbers because its API signals throttling in its own
-    #: way; CORE overrides because it also has a key-fallback branch.
-    MAX_ATTEMPTS: int = 3
-    RETRYABLE_STATUS_CODES: frozenset[int] = frozenset((429, 500, 502, 503, 504))
-    COOLDOWN_4XX_STATUSES: frozenset[int] = frozenset((401, 403, 406))
+    #: Retry policy shared by every connector; subclasses override hooks rather
+    #: than reimplementing the retry loop.
+    MAX_ATTEMPTS: int = DEFAULT_MAX_ATTEMPTS
+    RETRYABLE_STATUS_CODES: frozenset[int] = DEFAULT_RETRYABLE_STATUS_CODES
+    COOLDOWN_4XX_STATUSES: frozenset[int] = DEFAULT_COOLDOWN_4XX_STATUSES
     BACKOFF_INITIAL: float = 1.0
     BACKOFF_MAXIMUM: float = 8.0
     #: Downward jitter fraction for retry delays (0.2 = -20% .. 0).  Without
@@ -141,9 +135,22 @@ class BaseSource:
     # -- construction -----------------------------------------------------
 
     def _new_session(self) -> requests.Session:
-        session = requests.Session()
-        session.headers.update({"User-Agent": self.USER_AGENT, "Accept": self.ACCEPT})
-        return session
+        return configure_session(
+            requests.Session(),
+            user_agent=self.USER_AGENT,
+            accept=self.ACCEPT,
+        )
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        return RetryPolicy(
+            max_attempts=self.MAX_ATTEMPTS,
+            retryable_statuses=self.RETRYABLE_STATUS_CODES,
+            cooldown_statuses=self.COOLDOWN_4XX_STATUSES,
+            backoff_initial=self.BACKOFF_INITIAL,
+            backoff_maximum=self.BACKOFF_MAXIMUM,
+            backoff_jitter=self.BACKOFF_JITTER,
+        )
 
     # -- budget & cancellation --------------------------------------------
 
@@ -236,6 +243,19 @@ class BaseSource:
             skipped=True,
         )
 
+    def record_quota(self, quota: QuotaExhausted) -> None:
+        self._record_quota(quota)
+
+    def record_response_health(self, response: Any) -> None:
+        """Update local cooldown/success state from a final HTTP response."""
+        status_code = getattr(response, "status_code", None)
+        if not isinstance(status_code, int) or isinstance(status_code, bool):
+            return
+        if 200 <= status_code < 400:
+            self._record_http_success()
+        elif status_code in self.COOLDOWN_4XX_STATUSES:
+            self._record_http_failure(status_code)
+
     def _record_quota(self, quota: QuotaExhausted) -> None:
         if self._quota_cache is None or not self.name or getattr(quota, "skipped", False):
             return
@@ -319,89 +339,128 @@ class BaseSource:
             return url
         return f"{self.BASE_URL.rstrip('/')}/{url.lstrip('/')}"
 
+    def _classify_response(
+        self,
+        response: requests.Response,
+        attempt: int,
+    ) -> tuple[str, Optional[float], Optional[Exception]]:
+        """Hook deciding how '_get_retrying' treats a response.
+
+        Returns ``(action, delay_override, error)`` where ``action`` is
+        ``"ok"``, ``"retry"``, or ``"done"``.
+        """
+        code = response.status_code
+        if 200 <= code < 400:
+            return ("ok", None, None)
+        if code in self.RETRYABLE_STATUS_CODES:
+            return ("retry", self._retry_after(response), None)
+        return ("done", None, None)
+
+    def _build_http_error(self, response: requests.Response) -> requests.HTTPError:
+        """Build an HTTPError for a failed response; subclasses may add guidance."""
+        if response.status_code == 400:
+            detail = extract_error_detail(response)
+            if detail:
+                return requests.HTTPError(
+                    f"{self.name} rejected request (HTTP 400): {detail}",
+                    response=response,
+                )
+        return requests.HTTPError(
+            f"{self.name} returned HTTP {response.status_code}",
+            response=response,
+        )
+
     def _get_retrying(
         self,
         url: Optional[str] = None,
         *,
         params: Optional[dict[str, Any]] = None,
+        check_status: bool = False,
         **kwargs: Any,
     ) -> requests.Response:
-        """GET, retrying the statuses every one of these APIs documents as
-        transient.
+        """GET with bounded, jittered backoff and unified health tracking."""
+        classified_ok = False
 
-        Upstream left this to each connector and only a few of them bothered
-        (of the connectors kept here: arXiv and CORE). The others failed outright on a single
-        503, which in a concurrent search shows up as one column silently
-        disappearing from the results. Europe PMC was observed returning a
-        transient 5xx in live testing; that is the concrete case this fixes.
+        def _send(_attempt: int) -> requests.Response:
+            return self._get(url, params=params, **kwargs)
 
-        Retries are bounded and backed off, and the sleep happens outside the
-        host gate -- a gate held across a backoff would block every other
-        caller of the same host.
+        def _classify(
+            response: requests.Response, attempt: int
+        ) -> tuple[str, Optional[float], Optional[Exception]]:
+            nonlocal classified_ok
+            action, delay_override, err = self._classify_response(response, attempt)
+            if action == "ok":
+                classified_ok = True
+            elif action == "retry" and err is None and attempt < self.MAX_ATTEMPTS - 1:
+                err = self._build_http_error(response)
+            return action, delay_override, err
 
-        The final attempt returns the response *even if it is still a retryable
-        status*: callers keep using raise_for_status(), so a real outage still
-        surfaces as an exception with the upstream body attached.
-        """
-        last_error: Optional[Exception] = None
-        for attempt in range(self.MAX_ATTEMPTS):
-            if self._is_cancelled():
-                break
-            try:
-                response = self._get(url, params=params, **kwargs)
-            except requests.RequestException as exc:
-                last_error = exc
-                if isinstance(exc, requests.Timeout) and self._is_cancelled():
-                    break
-                if attempt < self.MAX_ATTEMPTS - 1:
-                    if not self._sleep_with_budget(self._backoff_for(attempt)):
-                        break
-                continue
+        def _backoff(
+            attempt: int, response: Optional[requests.Response], delay_override: Optional[float]
+        ) -> float:
+            if delay_override is not None and response is not None and response.status_code == 200:
+                return float(delay_override)
+            ra = delay_override if delay_override is not None else (
+                self._retry_after(response) if response is not None else None
+            )
+            return self._backoff_for(attempt, ra)
 
-            if response.status_code in self.RETRYABLE_STATUS_CODES:
-                # A 429 with quota-reset evidence is not worth a retry inside
-                # the window -- fail fast with a message that says when to
-                # come back.  A bare 429 stays a transient throttle.
-                if response.status_code == 429:
-                    quota = classify_rate_limit(response)
-                    if quota is not None:
-                        self._record_quota(quota)
-                        raise quota from None
-                if attempt < self.MAX_ATTEMPTS - 1:
-                    last_error = requests.HTTPError(
-                        f"{self.name} returned HTTP {response.status_code}", response=response
-                    )
-                    if not self._sleep_with_budget(
-                        self._backoff_for(attempt, self._retry_after(response))
-                    ):
-                        break
-                    continue
-            if 200 <= response.status_code < 400:
-                self._record_http_success()
-            return response
+        def _on_cancelled(_last_error: Optional[Exception]) -> BaseException:
+            return requests.Timeout(f"{self.name} exceeded search timeout budget")
 
-        if last_error is not None:
-            raise last_error
-        if self._is_cancelled():
-            raise requests.Timeout(f"{self.name} exceeded search timeout budget")
-        raise requests.RequestException(f"{self.name} request failed")
+        def _on_exhausted(
+            last_error: Optional[Exception], _last_response: Optional[requests.Response]
+        ) -> BaseException:
+            if last_error is not None:
+                return last_error
+            return requests.RequestException(f"{self.name} request failed")
+
+        try:
+            response = run_retrying_request(
+                _send,
+                max_attempts=self.MAX_ATTEMPTS,
+                retryable_exceptions=(requests.RequestException,),
+                classify_response=_classify,
+                backoff_for=_backoff,
+                sleep=self._sleep_with_budget,
+                is_cancelled=self._is_cancelled,
+                on_quota=self._record_quota,
+                on_success=lambda _resp: self._record_http_success(),
+                on_cancelled=_on_cancelled,
+                on_exhausted=_on_exhausted,
+            )
+        except requests.HTTPError as exc:
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                self.record_response_health(resp)
+            raise
+        if check_status and not classified_ok:
+            self._raise_for_status(response)
+        return response
 
     def _backoff_for(self, attempt: int, retry_after: Optional[float] = None) -> float:
-        return backoff_delay(
-            attempt,
-            initial=self.BACKOFF_INITIAL,
-            maximum=self.BACKOFF_MAXIMUM,
-            retry_after=retry_after,
-            jitter=self.BACKOFF_JITTER,
-        )
+        return self.retry_policy.backoff_for(attempt, retry_after)
 
     @staticmethod
     def _retry_after(response: requests.Response) -> Optional[float]:
         """Parse a Retry-After header, if the server sent a sane one."""
         return retry_after(response)
 
+    @staticmethod
+    def _clamp_limit(limit: Any, max_limit: int) -> int:
+        """Validate a positive per-source limit and clamp it to [1, max_limit]."""
+        if isinstance(limit, bool):
+            raise ValueError("limit must be a positive integer")
+        try:
+            value = int(limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit must be a positive integer") from exc
+        if value <= 0:
+            raise ValueError("limit must be a positive integer")
+        return min(value, max_limit)
+
     def _raise_for_status(self, response: requests.Response) -> None:
-        """Raise HTTPError, surfacing readable upstream details on HTTP 400."""
+        """Raise HTTPError, recording health and surfacing readable details."""
         if response.status_code < 400:
             return
         self._record_http_failure(response.status_code)
@@ -412,13 +471,16 @@ class BaseSource:
                     f"{self.name} rejected request (HTTP 400): {detail}",
                     response=response,
                 )
+        err = self._build_http_error(response)
+        if str(err) != f"{self.name} returned HTTP {response.status_code}":
+            raise err
         response.raise_for_status()
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"<{type(self).__name__} name={self.name!r}>"
 
 
-FILTER_SUPPORTED_SOURCES: tuple[str, ...] = ("openalex", "crossref", "acm")
+FILTER_SUPPORTED_SOURCES: tuple[str, ...] = ("openalex", "crossref")
 
 _YEAR_SINGLE_RE = re.compile(r"^(\d{4})$")
 _YEAR_CLOSED_RE = re.compile(r"^(\d{4})-(\d{4})$")

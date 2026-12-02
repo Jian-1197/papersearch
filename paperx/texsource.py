@@ -43,11 +43,18 @@ from __future__ import annotations
 
 import logging
 import re
-import tarfile
-import gzip
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+from .core.io import (
+    DEFAULT_MAX_CHARS,
+    MAX_ARCHIVE_MEMBER_BYTES as MAX_MEMBER_BYTES,
+    ArchiveError,
+    chunk_text,
+    detect_format as _core_detect_format,
+    safe_extract_archive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -146,9 +153,6 @@ MAX_INCLUDE_DEPTH = 20
 #: Cap on the spliced document; a runaway include loop must not hang.
 MAX_FLATTENED_CHARS = 4 * 1024 * 1024
 
-#: A single archive member larger than this is treated as suspicious.
-MAX_MEMBER_BYTES = 64 * 1024 * 1024
-
 #: Extensions LaTeX will pick up for a bare '\\includegraphics{name}'.
 RASTER_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff")
 VECTOR_SUFFIXES = (".pdf", ".eps", ".svg")
@@ -160,103 +164,27 @@ class TexSourceError(RuntimeError):
 
 
 def detect_format(path: Path) -> str:
-    """Sniff an artifact's real format from its first bytes.
-
-    The store keeps bytes with no extension, and the index is not trustworthy
-    on this point: three cached 'latex' artifacts turned out to be bare PDFs,
-    because arXiv answers '/e-print/' with a PDF for some older submissions.
-    Trusting the label and calling 'tarfile.open' on one of those crashes, so
-    every consumer asks this instead.
-
-    Returns one of 'gzip' (tar.gz or a single gzipped .tex), 'pdf', 'html',
-    'zip', or 'unknown'.
-    """
+    """Sniff an artifact's real format from its first bytes."""
     try:
-        with open(path, "rb") as handle:
-            head = handle.read(512)
+        return _core_detect_format(path)
     except OSError as exc:
         raise TexSourceError(f"cannot read {path}: {exc}") from exc
-
-    if head.startswith(b"%PDF-"):
-        return "pdf"
-    if head.startswith(b"\x1f\x8b"):
-        return "gzip"
-    if head.startswith(b"PK\x03\x04"):
-        return "zip"
-    lowered = head.lstrip()[:200].lower()
-    if lowered.startswith(b"<!doctype html") or lowered.startswith(b"<html"):
-        return "html"
-    return "unknown"
 
 
 # -- unpacking -------------------------------------------------------------
 
 
-def _is_unsafe_member(name: str) -> bool:
-    """Reject absolute paths, parent references and platform separators."""
-    if not name or name.startswith(("/", "\\")) or ".." in Path(name).parts:
-        return True
-    # Windows drive letters ('C:...') survive the checks above on posix.
-    return len(name) > 1 and name[1] == ":"
-
-
 def unpack(archive: Path, destination: Path) -> list[str]:
-    """Extract a source package safely, returning the member names written.
-
-    A gzipped single file (a handful of submissions are just one .tex) is
-    written as 'main.tex' rather than treated as an error, because it is a
-    real and readable source, only a degenerate package.
-
-    Raises:
-        TexSourceError: when the artifact is not a source package at all --
-            most importantly when it is actually a PDF.
-    """
-    destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
-
-    kind = detect_format(archive)
-    if kind == "pdf":
-        raise TexSourceError(
-            f"{archive.name} is a PDF, not a LaTeX source package; "
-            "arXiv serves a PDF from /e-print/ for some older submissions"
+    """Extract a source package safely, returning the member names written."""
+    try:
+        return safe_extract_archive(
+            archive,
+            destination,
+            max_member_bytes=MAX_MEMBER_BYTES,
+            single_gzip_name="main.tex",
         )
-    if kind in {"html", "zip"}:
-        raise TexSourceError(f"{archive.name} is {kind}, not a LaTeX source package")
-
-    try:
-        with tarfile.open(archive, "r:*") as source:
-            for member in source.getmembers():
-                if not member.isfile() or _is_unsafe_member(member.name):
-                    continue
-                if member.size > MAX_MEMBER_BYTES:
-                    logger.warning("skipping oversized member: %r", member.name)
-                    continue
-                target = (destination / member.name).resolve()
-                if not target.is_relative_to(destination.resolve()):
-                    logger.warning("skipping escaping member: %r", member.name)
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                payload = source.extractfile(member)
-                if payload is None:
-                    continue
-                with payload, open(target, "wb") as handle:
-                    handle.write(payload.read())
-                written.append(member.name)
-        return written
-    except tarfile.TarError:
-        pass
-
-    # Degenerate package: one gzipped .tex file.
-    try:
-        with gzip.open(archive, "rb") as source:
-            data = source.read()
-    except (OSError, EOFError) as exc:
-        raise TexSourceError(f"{archive.name} is neither a tarball nor gzip: {exc}") from exc
-    target = destination / "main.tex"
-    target.write_bytes(data)
-    written.append("main.tex")
-    return written
+    except ArchiveError as exc:
+        raise TexSourceError(str(exc)) from exc
 
 
 def tex_files(root: Path) -> list[Path]:
@@ -1041,36 +969,6 @@ def _contributors(entry: Path, root: Path) -> list[str]:
     return order
 
 
-
-
-# -- pagination ------------------------------------------------------------
-
-
-def chunk_text(text: str, *, start: int = 0, max_chars: int = 12000) -> tuple[str, int]:
-    """Return (chunk, next_start) for paginated reading.
-
-    Cuts on a paragraph or sentence boundary when one is close, because a chunk
-    that ends mid-sentence is much harder to read and to feed to a model. For
-    LaTeX the first two separators matter most: a package's paragraphs are
-    blank-line separated, so '\\n\\n' almost always finds a clean cut.
-    """
-    if max_chars <= 0:
-        raise ValueError("max_chars must be positive")
-    begin = max(0, min(start, len(text)))
-    if begin >= len(text):
-        return "", len(text)
-
-    end = min(len(text), begin + max_chars)
-    if end < len(text):
-        for separator in ("\n\n", "\n", ". "):
-            cut = text.rfind(separator, begin, end)
-            if cut > begin:
-                end = cut + len(separator)
-                break
-    return text[begin:end], end
-
-
-DEFAULT_MAX_CHARS = 12000
 
 
 # -- rendering -------------------------------------------------------------

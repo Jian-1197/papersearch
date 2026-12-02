@@ -21,17 +21,16 @@ API v1-only records are outside this connector's scope.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import urlparse
 
 import requests
 
-from ..core.model import Paper
+from ..core.dates import extract_year_from_text, parse_epoch_ms
+from ..core.http import http_status_kind
+from ..core.model import REJECTED_VENUE_STATUSES, BiblioMeta, ExternalIds, Paper
 from .base import BaseSource, YearRange, parse_year_range
 
-_YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
-_REJECTED_STATUSES = frozenset({"rejected", "withdrawn", "desk_rejected"})
 _JOURNAL_VENUE_RE = re.compile(
     r"\b(?:tmlr|jmlr|transactions|journal)\b", re.IGNORECASE
 )
@@ -47,6 +46,19 @@ class _AnonymousAuth(requests.auth.AuthBase):
 
 class OpenReviewError(RuntimeError):
     """The public OpenReview service could not fulfill a request."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "unknown",
+        status_code: Optional[int] = None,
+        retry_after: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class OpenReviewSearcher(BaseSource):
@@ -74,21 +86,30 @@ class OpenReviewSearcher(BaseSource):
                 allow_redirects=False,
             )
         except requests.Timeout:
-            raise OpenReviewError("OpenReview request timed out") from None
+            raise OpenReviewError("OpenReview request timed out", kind="timeout") from None
         except requests.RequestException:
-            raise OpenReviewError("OpenReview network request failed") from None
+            raise OpenReviewError("OpenReview network request failed", kind="network") from None
         if response.status_code in {401, 403}:
-            self._record_http_failure(response.status_code)
+            self.record_response_health(response)
             body = getattr(response, "text", "") or ""
             if "ChallengeRequiredError" in body:
                 raise OpenReviewError(
-                    "OpenReview requires interactive challenge verification on this endpoint"
+                    "OpenReview requires interactive challenge verification on this endpoint",
+                    kind="http_4xx",
+                    status_code=response.status_code,
                 )
             raise OpenReviewError(
-                "OpenReview denied anonymous access; private/authenticated content is not supported"
+                "OpenReview denied anonymous access; private/authenticated content is not supported",
+                kind="http_4xx",
+                status_code=response.status_code,
             )
         if response.status_code != 200:
-            raise OpenReviewError(f"OpenReview API returned HTTP {response.status_code}")
+            self.record_response_health(response)
+            raise OpenReviewError(
+                f"OpenReview API returned HTTP {response.status_code}",
+                kind=http_status_kind(response.status_code),
+                status_code=response.status_code,
+            )
         try:
             data = response.json()
         except (ValueError, TypeError):
@@ -106,12 +127,7 @@ class OpenReviewSearcher(BaseSource):
 
     @staticmethod
     def _date(value: Any) -> Any:
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return None
-        try:
-            return datetime.fromtimestamp(value / 1000, timezone.utc)
-        except (ValueError, OverflowError, OSError):
-            return None
+        return parse_epoch_ms(value)
 
     @staticmethod
     def _classify_venue(venue: str, venue_id: str) -> tuple[str, str]:
@@ -140,12 +156,12 @@ class OpenReviewSearcher(BaseSource):
     def _paper_year(paper: Paper) -> Optional[int]:
         for text in (
             paper.venue,
-            str((paper.extra or {}).get("venue") or ""),
-            str((paper.extra or {}).get("venue_id") or ""),
+            paper.biblio.raw_venue,
+            paper.biblio.venue_id,
         ):
-            match = _YEAR_RE.search(text)
-            if match:
-                return int(match.group(1))
+            year = extract_year_from_text(text)
+            if year is not None:
+                return year
         if paper.published_date is not None:
             return getattr(paper.published_date, "year", None)
         return None
@@ -207,15 +223,8 @@ class OpenReviewSearcher(BaseSource):
         bibtex_str = raw_bibtex.strip() if isinstance(raw_bibtex, str) else ""
 
         venue_status, pub_type = self._classify_venue(venue_str, venue_id_str)
-        extra: dict[str, Any] = {
-            "venue": venue_str,
-            "venue_id": venue_id_str,
-            "venue_status": venue_status,
-            "pub_type": pub_type,
-            "api_version": 2,
-        }
-        if bibtex_str:
-            extra["bibtex"] = bibtex_str
+        published_dt = self._date(note.get("pdate") or note.get("cdate") or note.get("tcdate"))
+        pub_date_str = published_dt.strftime("%Y-%m-%d") if published_dt is not None else ""
 
         return Paper(
             paper_id=note_id,
@@ -223,14 +232,23 @@ class OpenReviewSearcher(BaseSource):
             authors=[a for a in authors if isinstance(a, str)] if isinstance(authors, list) else [],
             abstract=abstract if isinstance(abstract, str) else "",
             doi=doi if isinstance(doi, str) else "",
-            published_date=self._date(note.get("pdate") or note.get("cdate") or note.get("tcdate")),
+            published_date=published_dt,
             updated_date=self._date(note.get("mdate") or note.get("tmdate")),
             pdf_url=pdf_url,
             url=f"https://openreview.net/forum?id={note_id}",
             venue=venue_str if venue_status == "accepted" else "",
             source=self.name,
             keywords=[k for k in keywords if isinstance(k, str)] if isinstance(keywords, list) else [],
-            extra=extra,
+            biblio=BiblioMeta(
+                raw_venue=venue_str,
+                venue_id=venue_id_str,
+                venue_status=venue_status,
+                pub_type=pub_type,
+                bibtex=bibtex_str,
+                published_date_str=pub_date_str,
+            ),
+            external_ids=ExternalIds(openreview_id=note_id),
+            extra={"api_version": 2},
         )
 
     def get_paper_by_id(self, forum_id: str) -> Optional[Paper]:
@@ -257,14 +275,11 @@ class OpenReviewSearcher(BaseSource):
         only accepted venues.
 
         Raises:
-            ValueError: for an out-of-range limit or an empty query.
+            ValueError: for an invalid limit or an empty query.
             OpenReviewError: on HTTP failure, malformed payloads, pagination
                 that does not advance, or hitting the scan cap.
         """
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit <= self.MAX_RESULTS:
-            raise ValueError("OpenReview limit must be an integer from 0 to 1000")
-        if not limit:
-            return []
+        target = self._clamp_limit(limit, self.MAX_RESULTS)
         if not isinstance(query, str) or not query.strip():
             raise ValueError("OpenReview query must not be empty")
 
@@ -283,7 +298,7 @@ class OpenReviewSearcher(BaseSource):
         scan_cap = 250 if strict_filter else self.MAX_RESULTS
         skipped_by_filter = 0
         while offset < scan_cap:
-            remaining = limit - len(papers)
+            remaining = target - len(papers)
             if strict_filter or skipped_by_filter > 0:
                 wanted = max(remaining, 50)
             else:
@@ -312,8 +327,8 @@ class OpenReviewSearcher(BaseSource):
                     continue
                 seen.add(paper.paper_id)
 
-                status = str((paper.extra or {}).get("venue_status") or "")
-                if not include_rejected and status in _REJECTED_STATUSES:
+                status = paper.biblio.venue_status
+                if not include_rejected and status in REJECTED_VENUE_STATUSES:
                     skipped_by_filter += 1
                     continue
                 if accepted_only and status != "accepted":
@@ -324,7 +339,7 @@ class OpenReviewSearcher(BaseSource):
                     continue
 
                 papers.append(paper)
-                if len(papers) == limit:
+                if len(papers) == target:
                     return papers
             if not notes or len(notes) < page_size:
                 return papers

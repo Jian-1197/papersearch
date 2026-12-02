@@ -33,6 +33,7 @@ from typing import Any, BinaryIO, Iterator, Optional
 
 from .config import Settings
 from .ids import PaperId
+from .io import atomic_write_bytes, atomic_write_json, format_bytes
 
 #: Kinds of artifact the pipeline can produce.
 PDF = "pdf"
@@ -126,22 +127,12 @@ class Store:
         digest = hashlib.sha256(data).hexdigest()
         target = self._object_path(digest)
         if not target.exists():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            descriptor, staging_name = tempfile.mkstemp(
-                dir=target.parent, prefix=f".{digest}.", suffix=".part"
+            atomic_write_bytes(
+                target,
+                data,
+                prefix=f".{digest}.",
+                suffix=".part",
             )
-            try:
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(staging_name, target)
-            except BaseException:
-                try:
-                    os.unlink(staging_name)
-                except OSError:
-                    pass
-                raise
         return Artifact(digest=digest, path=target, size=len(data), kind=kind)
 
     def put_stream(self, stream: BinaryIO, *, kind: str) -> Artifact:
@@ -206,7 +197,6 @@ class Store:
     def bind(self, identifier: PaperId, kind: str, artifact: Artifact, **metadata: Any) -> None:
         """Associate an identifier + artifact kind with a stored object."""
         path = self._index_path(kind, identifier.filesystem_stem)
-        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "id_kind": identifier.kind,
             "id_value": identifier.value,
@@ -216,9 +206,13 @@ class Store:
             "size": artifact.size,
             "metadata": metadata,
         }
-        staging = path.with_suffix(".json.part")
-        staging.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(staging, path)
+        atomic_write_json(
+            path,
+            payload,
+            indent=2,
+            prefix=f".{path.stem}.",
+            suffix=".part",
+        )
 
     def lookup(self, identifier: PaperId, kind: str) -> Optional[Artifact]:
         path = self._index_path(kind, identifier.filesystem_stem)
@@ -279,3 +273,39 @@ class Store:
                 except (OSError, ValueError):
                     continue
                 yield kind_name, payload
+
+    def gc(self, *, dry_run: bool = True) -> dict[str, Any]:
+        """Delete objects no index entry points at, or report reclaimable space."""
+        referenced: set[str] = set()
+        for _kind, payload in self.iter_index():
+            digest = payload.get("digest")
+            if isinstance(digest, str):
+                referenced.add(digest)
+
+        orphans: list[tuple[Path, int]] = []
+        objects_root = self.root / "objects"
+        for entry in sorted(objects_root.glob("*/*")) if objects_root.is_dir() else []:
+            if not entry.is_file() or entry.name.startswith("."):
+                continue
+            if entry.name not in referenced:
+                orphans.append((entry, entry.stat().st_size))
+
+        freed = sum(size for _, size in orphans)
+        removed = 0
+        if not dry_run:
+            for target, _size in orphans:
+                try:
+                    target.unlink()
+                    removed += 1
+                except OSError:
+                    continue
+
+        return {
+            "root": str(self.root),
+            "dry_run": dry_run,
+            "referenced": len(referenced),
+            "orphans": len(orphans),
+            "removed": removed,
+            "bytes": freed,
+            "human": format_bytes(freed),
+        }

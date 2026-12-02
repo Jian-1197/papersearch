@@ -20,11 +20,11 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
 from typing import Any, Optional
 
+from ..core.dates import parse_ymd
 from ..core.ids import extract_doi
-from ..core.model import Paper
+from ..core.model import AuthorName, BiblioMeta, ExternalIds, Paper
 from .base import BaseSource, parse_year_range
 
 logger = logging.getLogger(__name__)
@@ -70,7 +70,7 @@ class EuropePMCSearcher(BaseSource):
         Raises:
             requests.RequestException: on transport failure or non-2xx.
         """
-        wanted = max(1, min(int(limit), self.MAX_PAGE_SIZE))
+        wanted = self._clamp_limit(limit, self.MAX_PAGE_SIZE)
         base_query = (query or "").strip()
         year_range = parse_year_range(kwargs.get("year"))
         effective_query = base_query
@@ -156,37 +156,49 @@ class EuropePMCSearcher(BaseSource):
             return None
 
         authors: list[str] = []
+        structured_authors: list[AuthorName] = []
+        authors_abbreviated = False
         author_list = (item.get("authorList") or {}).get("author", [])
         if isinstance(author_list, list):
             for author in author_list:
                 if isinstance(author, dict):
-                    full_name = author.get("fullName", "")
+                    full_name = str(author.get("fullName") or "").strip()
+                    first_name = str(author.get("firstName") or "").strip()
+                    last_name = str(author.get("lastName") or "").strip()
+                    collective = str(author.get("collectiveName") or "").strip()
                     if full_name:
                         authors.append(full_name)
-                elif isinstance(author, str):
-                    authors.append(author)
-        elif isinstance(author_list, str):
-            authors = [author_list]
+                    elif first_name and last_name:
+                        authors.append(f"{first_name} {last_name}")
+                    elif last_name:
+                        authors.append(last_name)
+                    elif collective:
+                        authors.append(collective)
+
+                    if first_name and last_name:
+                        structured_authors.append(AuthorName(first_name=first_name, last_name=last_name))
+                    elif last_name:
+                        structured_authors.append(AuthorName(last_name=last_name))
+                    elif collective:
+                        structured_authors.append(AuthorName(name=collective))
+                elif isinstance(author, str) and author.strip():
+                    authors.append(author.strip())
+        elif isinstance(author_list, str) and author_list.strip():
+            authors = [author_list.strip()]
         if not authors and item.get("authorString"):
             authors = _parse_author_string(str(item["authorString"]))
+            authors_abbreviated = bool(authors)
 
         abstract = item.get("abstractText", "") or ""
         doi = item.get("doi", "") or item.get("doiId", "")
         if not doi and abstract:
             doi = extract_doi(abstract)
 
-        pub_date = None
-        pub_year = item.get("pubYear")
-        if pub_year:
-            pub_month = str(item.get("pubMonth", "1")).zfill(2)
-            pub_day = str(item.get("pubDay", "1")).zfill(2)
-            try:
-                pub_date = datetime.strptime(f"{pub_year}-{pub_month}-{pub_day}", "%Y-%m-%d")
-            except ValueError:
-                try:
-                    pub_date = datetime.strptime(str(pub_year), "%Y")
-                except ValueError:
-                    pub_date = None
+        pub_date, pub_date_str = parse_ymd(
+            item.get("pubYear"),
+            item.get("pubMonth"),
+            item.get("pubDay"),
+        )
 
         landing_url = ""
         pdf_url = ""
@@ -229,21 +241,17 @@ class EuropePMCSearcher(BaseSource):
             keywords = [keyword_list]
 
         journal_title = item.get("journalTitle", "")
-        extra: dict[str, Any] = {
-            "journal": journal_title,
-            "pub_type": "article",
-            "issn": item.get("journalISSN") or item.get("journalIssn") or "",
-            "is_open_access": item.get("isOpenAccess", "N") == "Y",
-            "open_access_licence": item.get("openAccessLicence", ""),
-            "pmid": item.get("pmid", ""),
-            "pmcid": item.get("pmcid", ""),
-        }
-        if item.get("journalVolume"):
-            extra["volume"] = str(item["journalVolume"]).strip()
-        if item.get("issue"):
-            extra["issue"] = str(item["issue"]).strip()
-        if item.get("pageInfo"):
-            extra["pages"] = str(item["pageInfo"]).strip()
+        raw_pub_types = (item.get("pubTypeList") or {}).get("pubType", [])
+        if isinstance(raw_pub_types, str):
+            pub_type_values = [raw_pub_types.lower()]
+        elif isinstance(raw_pub_types, list):
+            pub_type_values = [str(pt).lower() for pt in raw_pub_types if isinstance(pt, str)]
+        else:
+            pub_type_values = []
+        is_preprint = id_type == "PPR" or "preprint" in pub_type_values
+        book_details = item.get("bookOrReportDetails") if isinstance(item.get("bookOrReportDetails"), dict) else {}
+        preprint_repo = str((book_details or {}).get("publisher") or "").strip() if is_preprint else ""
+        venue = journal_title or preprint_repo
 
         return Paper(
             paper_id=paper_id,
@@ -252,12 +260,29 @@ class EuropePMCSearcher(BaseSource):
             abstract=abstract,
             url=landing_url,
             pdf_url=pdf_url,
-            venue=journal_title,
+            venue=venue,
             published_date=pub_date,
             source=self.name,
             categories=[journal_title] if journal_title else [],
             keywords=keywords[:10],
             doi=doi,
             citations=item.get("citedByCount", 0),
-            extra=extra,
+            structured_authors=structured_authors,
+            authors_abbreviated=authors_abbreviated,
+            is_open_access=item.get("isOpenAccess", "N") == "Y",
+            open_access_licence=item.get("openAccessLicence", ""),
+            repository=preprint_repo,
+            biblio=BiblioMeta(
+                journal=journal_title,
+                pub_type="preprint" if is_preprint else "article",
+                issn=item.get("journalISSN") or item.get("journalIssn") or "",
+                published_date_str=pub_date_str,
+                volume=str(item.get("journalVolume") or ""),
+                issue=str(item.get("issue") or ""),
+                pages=str(item.get("pageInfo") or ""),
+            ),
+            external_ids=ExternalIds(
+                pmid=str(item.get("pmid") or ""),
+                pmcid=str(item.get("pmcid") or ""),
+            ),
         )

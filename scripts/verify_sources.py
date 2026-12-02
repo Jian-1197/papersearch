@@ -70,7 +70,14 @@ for _var in (
 
 import requests  # noqa: E402  (needed once paperx.sources is imported)
 
-from paperx.core import DEFAULT_SOURCES, Paper, RateLimiterRegistry, dedupe  # noqa: E402
+from paperx.core import (  # noqa: E402
+    DEFAULT_SOURCES,
+    OPT_IN_SOURCES,
+    REGISTERED_SOURCES,
+    Paper,
+    RateLimiterRegistry,
+    dedupe,
+)
 from paperx.core.ratelimit import DEFAULT_INTERVAL, host_of  # noqa: E402
 from paperx.sources import (  # noqa: E402
     SOURCES,
@@ -82,7 +89,6 @@ from paperx.sources import (  # noqa: E402
     search_all,
     search_all_sync,
 )
-from paperx.sources.acm import ACMSearcher  # noqa: E402
 from paperx.sources.arxiv import ArxivSearcher  # noqa: E402
 from paperx.sources.core import CORESearcher  # noqa: E402
 from paperx.sources.crossref import CrossRefSearcher  # noqa: E402
@@ -435,9 +441,11 @@ ZENODO_JSON = {
 
 
 def test_registry() -> None:
-    eq("eight sources registered", len(SOURCES), 8)
-    eq("registry order matches policy", available(), DEFAULT_SOURCES)
-    eq("DEFAULT_SOURCES length", len(DEFAULT_SOURCES), 8)
+    eq("seven sources registered", len(SOURCES), 7)
+    eq("registry order matches policy", available(), REGISTERED_SOURCES)
+    eq("DEFAULT_SOURCES length", len(DEFAULT_SOURCES), 5)
+    eq("OPT_IN_SOURCES length", len(OPT_IN_SOURCES), 2)
+    eq("REGISTERED_SOURCES length", len(REGISTERED_SOURCES), 7)
 
     for name, factory in SOURCES.items():
         connector = factory(registry=SpyRegistry(), session=FakeSession())
@@ -463,10 +471,6 @@ def test_registry() -> None:
     real = RateLimiterRegistry()
     eq("arxiv host interval", real.for_url("https://export.arxiv.org/api/query").interval, 3.0)
     eq("crossref host interval", real.for_url("https://api.crossref.org/works").interval, 1.0)
-    check(
-        "acm and crossref share one limiter",
-        real.for_url(ACMSearcher.BASE_URL) is real.for_url(CrossRefSearcher.BASE_URL),
-    )
     eq("unknown host falls back", real.for_url("https://example.invalid").interval, DEFAULT_INTERVAL)
     check("default_registry is a singleton", default_registry() is default_registry())
 
@@ -711,10 +715,10 @@ def test_arxiv() -> None:
     eq("arxiv empty feed returns no papers", connector.search("q", limit=5), [])
 
 
-# ---------------------------------------------------------------- crossref / acm
+# ---------------------------------------------------------------- crossref
 
 
-def test_crossref_and_acm() -> None:
+def test_crossref() -> None:
     connector, registry, session = wire(CrossRefSearcher, FakeResponse(200, json_data=CROSSREF_JSON))
     papers = connector.search("crossref paper", limit=10)
     eq("crossref drops non-paper types", len(papers), 2)
@@ -729,35 +733,10 @@ def test_crossref_and_acm() -> None:
     eq("crossref polite mailto", session.calls[0]["params"]["mailto"], "paperx@example.org")
     eq("crossref slot host", next(iter(registry.limiters)), "api.crossref.org")
 
-    # -- ACM injects its DOI prefix and rewrites the URLs
-    connector, registry, session = wire(ACMSearcher, FakeResponse(200, json_data=CROSSREF_JSON))
-    papers = connector.search("acm paper", limit=10)
-    eq("acm prefix filter", session.calls[0]["params"]["filter"], "prefix:10.1145")
-    eq("acm source rewrite", papers[0].source, "acm")
-    eq("acm page url", papers[0].url, "https://dl.acm.org/doi/10.1145/3708319")
-    eq("acm pdf url", papers[0].pdf_url, "https://dl.acm.org/doi/pdf/10.1145/3708319")
-
-    connector, _, session = wire(ACMSearcher, FakeResponse(200, json_data=CROSSREF_JSON))
-    connector.search("acm", limit=5, filter="type:journal-article")
-    eq("acm preserves caller filters", session.calls[0]["params"]["filter"], "prefix:10.1145,type:journal-article")
-
-    eq("acm doi normalisation", ACMSearcher._validate_acm_doi("doi:10.1145/3708319"), "10.1145/3708319")
-    eq("acm doi url normalisation", ACMSearcher._validate_acm_doi("https://doi.org/10.1145/3708319"), "10.1145/3708319")
-    try:
-        ACMSearcher._validate_acm_doi("10.1038/nature12373")
-    except ValueError:
-        check("acm rejects a foreign DOI", True)
-    else:
-        check("acm rejects a foreign DOI", False, "no exception")
-
-    # -- ACM and Crossref genuinely share one gate at runtime
-    registry = SpyRegistry()
-    acm = ACMSearcher(registry=registry, session=FakeSession(FakeResponse(200, json_data=CROSSREF_JSON)))
-    crossref = CrossRefSearcher(registry=registry, session=FakeSession(FakeResponse(200, json_data=CROSSREF_JSON)))
-    acm.search("x", limit=1)
-    crossref.search("y", limit=1)
-    eq("acm and crossref share one spy limiter", len(registry.limiters), 1)
-    eq("shared gate saw both requests", slots(registry), 2)
+    # -- Crossref supports prefix:10.1145 directly for ACM queries
+    connector, _, session = wire(CrossRefSearcher, FakeResponse(200, json_data=CROSSREF_JSON))
+    connector.search("acm", limit=5, filter="prefix:10.1145,type:proceedings-article")
+    eq("crossref preserves prefix filter", session.calls[0]["params"]["filter"], "prefix:10.1145,type:proceedings-article")
 
 
 # ---------------------------------------------------------------- openreview
@@ -789,7 +768,7 @@ def test_openreview() -> None:
     eq("openreview id", paper.paper_id, "abcDEF123")
     eq("openreview pdf url", paper.pdf_url, "https://openreview.net/pdf?id=abcDEF123")
     eq("openreview forum url", paper.url, "https://openreview.net/forum?id=abcDEF123")
-    eq("openreview venue", paper.extra["venue"], "ICLR 2024")
+    eq("openreview venue", paper.biblio.raw_venue, "ICLR 2024")
     eq("openreview slot host", next(iter(registry.limiters)), "api2.openreview.net")
     check("openreview uses the anonymous auth object", type(connector.session.auth).__name__ == "_AnonymousAuth")
 
@@ -840,7 +819,7 @@ def test_openalex() -> None:
     eq("openalex doi stripped", first.doi, "10.1234/oa.1")
     eq("openalex authors survive a null", first.authors, ["Grace Hopper"])
     eq("openalex best_oa pdf wins", first.pdf_url, "https://example.org/oa.pdf")
-    eq("openalex pdf_is_direct", first.extra["pdf_is_direct"], True)
+    eq("openalex pdf_is_direct", first.pdf_is_direct, True)
     eq("openalex citations", first.citations, 5)
     eq("openalex references are bare ids", first.references, ["W123"])
     eq("openalex concepts", first.categories, ["Computer Science"])
@@ -848,7 +827,7 @@ def test_openalex() -> None:
 
     landing = papers[1]
     eq("openalex oa_url used as last resort", landing.pdf_url, "https://example.org/landing")
-    eq("openalex flags a non-file url", landing.extra["pdf_is_direct"], False)
+    eq("openalex flags a non-file url", landing.pdf_is_direct, False)
 
     eq("openalex inverted index", OpenAlexSearcher._reconstruct_abstract({"b": [1], "a": [0]}), "a b")
     eq("openalex empty index", OpenAlexSearcher._reconstruct_abstract(None), "")
@@ -899,11 +878,11 @@ def test_core() -> None:
     eq("core retries after 429", len(papers), 1)
     eq("core took two slots", slots(registry), 2)
     paper = papers[0]
-    eq("core id", paper.paper_id, "42")
+    eq("core id", paper.paper_id, "core:42")
     eq("core authors from mixed shapes", paper.authors, ["Ada Lovelace", "Alan Turing"])
     eq("core doi mined from abstract", paper.doi, "10.5555/core.1")
     eq("core pdf url", paper.pdf_url, "https://core.ac.uk/download/42.pdf")
-    eq("core repository", paper.extra["repository"], "arXiv")
+    eq("core repository", paper.repository, "arXiv")
     check("core parses an ISO timestamp", paper.published_date.year == 2020)
 
     # -- a rejected key falls back to anonymous, then restores the header
@@ -1239,7 +1218,6 @@ def test_end_to_end_wiring() -> None:
     # Give each connector a response of the shape it expects at the top level.
     sessions["arxiv"] = FakeSession(FakeResponse(200, ATOM_FEED))
     sessions["crossref"] = FakeSession(FakeResponse(200, json_data=CROSSREF_JSON))
-    sessions["acm"] = FakeSession(FakeResponse(200, json_data=CROSSREF_JSON))
     sessions["openalex"] = FakeSession(FakeResponse(200, json_data=OPENALEX_JSON))
     sessions["europepmc"] = FakeSession(FakeResponse(200, json_data=EUROPEPMC_JSON))
     sessions["core"] = FakeSession(FakeResponse(200, json_data=CORE_JSON))
@@ -1283,7 +1261,7 @@ SECTIONS = [
     ("url resolution", test_url_resolution),
     ("shared retry", test_shared_retry),
     ("arxiv", test_arxiv),
-    ("crossref / acm", test_crossref_and_acm),
+    ("crossref", test_crossref),
     ("openreview", test_openreview),
     ("openalex", test_openalex),
     ("relations", test_relations),

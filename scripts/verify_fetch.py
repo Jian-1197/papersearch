@@ -34,6 +34,8 @@ import requests  # noqa: E402
 
 from paperx.core import PDF, HTML, LATEX, Paper, Store, parse_id  # noqa: E402
 from paperx.core.ids import ARXIV, DOI, PMCID  # noqa: E402
+from paperx.core.io import safe_extract_archive  # noqa: E402
+from paperx.core.model import normalize_title_key  # noqa: E402
 from paperx.fetch import (  # noqa: E402
     FetchFailed,
     NotAPdf,
@@ -43,12 +45,10 @@ from paperx.fetch import (  # noqa: E402
     download_to_tempfile,
     ensure,
     ensure_all,
-    extract_archive,
     fetch_html,
     fetch_latex,
     fetch_pdf,
     looks_like_pdf,
-    normalize_title,
     resolve_core,
     resolve_europepmc,
     resolve_openaire,
@@ -225,7 +225,7 @@ def test_title_similarity() -> None:
         not titles_match("Attention is all you need", "Protein folding with cryo-EM"),
     )
     eq("empty against anything", title_similarity("", "something"), 0.0)
-    eq("normalisation strips punctuation", normalize_title("A/B: C-D!"), "a b c d")
+    eq("normalisation strips punctuation", normalize_title_key("A/B: C-D!"), "a b c d")
 
     # Containment is deliberate: a repository title with an extra subtitle must
     # pass, which Jaccard would fail.
@@ -398,7 +398,7 @@ def test_downloader() -> None:
         session = FakeSession(FakeResponse(404, []))
         try:
             download_to_tempfile(session, "https://example.org/missing.pdf", dest_dir=tmp.name)
-        except FetchFailed as exc:
+        except NotAvailable as exc:
             eq("404 is reported", exc.status, 404)
         else:
             check("404 is reported", False)
@@ -567,8 +567,8 @@ def test_latex() -> None:
         check("safe members survive", "ok.tex" in report.files)
 
         out = Path(tmp3.name) / "extracted"
-        written = extract_archive(report.artifact.path, out)
-        names = sorted(p.name for p in written)
+        written = safe_extract_archive(report.artifact.path, out)
+        names = sorted(written)
         eq("extraction writes only safe members", names, ["ok.tex"])
         check("nothing escaped the destination", not (Path(tmp3.name) / ".." / ".." / "etc").exists())
     finally:

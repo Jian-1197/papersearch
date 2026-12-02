@@ -18,16 +18,18 @@ download_pdf / read_paper / _get_paper_details are gone.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
-from datetime import datetime
-from typing import Any, Optional
+import threading
+from typing import Any, Iterator, Optional
 
 import requests
 
-from ..core.http import classify_rate_limit
-from ..core.ids import extract_doi
-from ..core.model import Paper
-from ..core.ratelimit import backoff_delay
+from ..core.dates import parse_publication_date
+from ..core.http import without_session_auth
+from ..core.ids import extract_doi, parse_core
+from ..core.model import ExternalIds, Paper
+from ..core.quota import scope_fingerprint
 from .base import BaseSource, get_env, parse_year_range
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,7 @@ class CORESearcher(BaseSource):
     name = "core"
     BASE_URL = "https://api.core.ac.uk/v3"
     ACCEPT = "application/json"
+    KEY_OPTIONAL = True
 
     MAX_LIMIT = 100
     MAX_ATTEMPTS = 3
@@ -54,11 +57,27 @@ class CORESearcher(BaseSource):
         session: Any = None,
     ) -> None:
         self.api_key = (api_key if api_key is not None else get_env("CORE_API_KEY", "")).strip()
+        self._anon_local = threading.local()
         super().__init__(registry=registry, session=session)
         if self.api_key:
             self.session.headers.update({"Authorization": f"Bearer {self.api_key}"})
         else:
             logger.debug("No CORE API key; using the reduced-quota anonymous tier.")
+
+    def _quota_scope(self) -> str:
+        if getattr(self._anon_local, "active", False):
+            return scope_fingerprint("")
+        return super()._quota_scope()
+
+    @contextmanager
+    def _anonymous_override(self) -> Iterator[None]:
+        prev_active = getattr(self._anon_local, "active", False)
+        self._anon_local.active = True
+        try:
+            with without_session_auth(self.session):
+                yield
+        finally:
+            self._anon_local.active = prev_active
 
     # -- search -----------------------------------------------------------
 
@@ -74,7 +93,7 @@ class CORESearcher(BaseSource):
         Raises:
             requests.RequestException: when every attempt failed.
         """
-        wanted = max(1, min(int(limit), self.MAX_LIMIT))
+        wanted = self._clamp_limit(limit, self.MAX_LIMIT)
         base_query = (query or "").strip()
         year_range = parse_year_range(kwargs.get("year"))
         effective_query = base_query
@@ -115,85 +134,56 @@ class CORESearcher(BaseSource):
                 break
         return papers
 
+    def get_paper_by_id(self, identifier: str) -> Optional[Paper]:
+        """Look up a single CORE work by 'core:<id>', URL, or numeric ID."""
+        raw = (identifier or "").strip()
+        if not raw:
+            return None
+        parsed = parse_core(raw)
+        core_id = parsed.value if parsed is not None else (raw if raw.isdigit() else "")
+        if not core_id:
+            return None
+        data = self._request_json(f"/works/{core_id}", allow_404=True)
+        if not isinstance(data, dict) or not data:
+            return None
+        return self._parse_item(data)
+
+    def _build_http_error(self, response: requests.Response) -> requests.HTTPError:
+        if response.status_code == 400:
+            return super()._build_http_error(response)
+        return requests.HTTPError(self._describe_failure(response), response=response)
+
+    def _request_json(
+        self,
+        path: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        allow_404: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Fetch a CORE JSON endpoint with retries and anonymous fallback on 401/403."""
+        response = self._get_retrying(path, params=params)
+        if allow_404 and response.status_code == 404:
+            return None
+        if response.status_code in {401, 403} and self.api_key:
+            # A rejected key must not turn a working anonymous search into a
+            # hard failure, so fall back once without it. Authorization must
+            # leave session.headers for the duration of the anonymous retry.
+            logger.warning(
+                "CORE rejected the API key (status=%s); retrying anonymously once.",
+                response.status_code,
+            )
+            with self._anonymous_override():
+                response = self._get_retrying(path, params=params)
+                if allow_404 and response.status_code == 404:
+                    return None
+                self._raise_for_status(response)
+                return response.json()
+        self._raise_for_status(response)
+        return response.json()
+
     def _request_works(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Fetch /search/works, retrying the statuses CORE documents as transient."""
-        last_error: Optional[Exception] = None
-        for attempt in range(self.MAX_ATTEMPTS):
-            if self._is_cancelled():
-                break
-            try:
-                response = self._get("/search/works", params=params)
-            except requests.RequestException as exc:
-                last_error = exc
-                if self._is_cancelled():
-                    break
-                if attempt < self.MAX_ATTEMPTS - 1:
-                    if not self._sleep_with_budget(
-                        backoff_delay(
-                            attempt,
-                            initial=self.BACKOFF_INITIAL,
-                            maximum=self.BACKOFF_MAXIMUM,
-                            jitter=self.BACKOFF_JITTER,
-                        )
-                    ):
-                        break
-                continue
-
-            if response.status_code in self.RETRYABLE_STATUS_CODES:
-                if response.status_code == 429:
-                    quota = classify_rate_limit(response)
-                    if quota is not None:
-                        self._record_quota(quota)
-                        raise quota from None
-                # CORE's anonymous tier allows roughly 3-4 requests per
-                # minute and answers excess traffic with a bare 429 (no
-                # Retry-After), so the backoff below is usually too short to
-                # succeed. Retrying once is still kept -- a burst that clears
-                # within a couple of seconds is a real case, and the
-                # alternative (failing the whole source on the first 429)
-                # costs the caller a result column. The message explains the
-                # quota so the user knows why it may fail anyway.
-                last_error = requests.HTTPError(
-                    self._describe_failure(response), response=response
-                )
-                if attempt < self.MAX_ATTEMPTS - 1:
-                    if not self._sleep_with_budget(
-                        backoff_delay(
-                            attempt,
-                            initial=self.BACKOFF_INITIAL,
-                            maximum=self.BACKOFF_MAXIMUM,
-                            jitter=self.BACKOFF_JITTER,
-                        )
-                    ):
-                        break
-                continue
-
-            if response.status_code in {401, 403} and self.api_key:
-                # A rejected key must not turn a working anonymous search into
-                # a hard failure, so fall back once without it. A per-call
-                # 'headers=' argument cannot do this: requests merges session
-                # headers with per-call ones, so Authorization has to leave the
-                # session for the duration of the retry.
-                logger.warning(
-                    "CORE rejected the API key (status=%s); retrying anonymously once.",
-                    response.status_code,
-                )
-                rejected = self.session.headers.pop("Authorization", None)
-                try:
-                    response = self._get("/search/works", params=params)
-                finally:
-                    if rejected is not None:
-                        self.session.headers["Authorization"] = rejected
-
-            self._raise_for_status(response)
-            self._record_http_success()
-            return response.json()
-
-        if self._is_cancelled():
-            raise requests.Timeout(f"{self.name} exceeded search timeout budget") from last_error
-        if last_error is not None:
-            raise last_error
-        raise requests.RequestException("CORE search failed after repeated attempts")
+        """Fetch /search/works through BaseSource retries, with anonymous fallback on 401/403."""
+        return self._request_json("/search/works", params=params) or {}
 
     def _describe_failure(self, response: Any) -> str:
         """Explain a CORE failure in terms of what the caller can do about it.
@@ -205,7 +195,8 @@ class CORESearcher(BaseSource):
         """
         code = response.status_code
         if code == 429:
-            if self.api_key:
+            using_key = bool(self.api_key and not getattr(self._anon_local, "active", False))
+            if using_key:
                 return (
                     "CORE rate limit hit (HTTP 429) despite an API key; "
                     "lower the request rate or check the key's quota"
@@ -248,23 +239,10 @@ class CORESearcher(BaseSource):
         if not doi and abstract:
             doi = extract_doi(abstract)
 
-        pub_date = None
-        published_date = item.get("publishedDate")
-        if published_date:
-            published_date = str(published_date)
-            try:
-                if "T" in published_date:
-                    pub_date = datetime.fromisoformat(published_date.replace("Z", "+00:00"))
-                else:
-                    pub_date = datetime.strptime(published_date, "%Y-%m-%d")
-            except ValueError:
-                year = published_date[:4]
-                if year.isdigit():
-                    pub_date = datetime(int(year), 1, 1)
-        if pub_date is None:
-            year_pub = item.get("yearPublished")
-            if isinstance(year_pub, int) and not isinstance(year_pub, bool) and 1 <= year_pub <= 9999:
-                pub_date = datetime(year_pub, 1, 1)
+        pub_date, _ = parse_publication_date(
+            item.get("publishedDate"),
+            year_hint=item.get("yearPublished"),
+        )
 
         url = item.get("url", "")
         if not url and doi:
@@ -297,8 +275,9 @@ class CORESearcher(BaseSource):
         repository = item.get("repository", {})
         repository_name = repository.get("name", "") if isinstance(repository, dict) else ""
 
+        core_str = str(core_id)
         return Paper(
-            paper_id=str(core_id),
+            paper_id=f"core:{core_str}",
             title=title,
             authors=authors,
             abstract=abstract,
@@ -310,8 +289,9 @@ class CORESearcher(BaseSource):
             keywords=keywords[:10],
             doi=doi,
             citations=item.get("citationCount") or 0,
+            repository=repository_name,
+            external_ids=ExternalIds(core_id=core_str),
             extra={
-                "repository": repository_name,
                 "language": item.get("language", ""),
                 "download_count": item.get("downloadCount", 0),
             },

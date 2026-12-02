@@ -41,9 +41,9 @@ _shared_registry: Optional["RateLimiterRegistry"] = None
 def default_registry() -> "RateLimiterRegistry":
     """The process-wide limiter registry, created on first use.
 
-    It must be *shared*, not per caller: 'acm' and 'crossref' hit the same
-    host, and fetch's downloads hit arxiv.org while search's arXiv connector
-    does -- one process, one set of host gates.
+    It must be *shared*, not per caller: search and fetch talk to the same
+    hosts (e.g. arxiv.org and api.openalex.org) -- one process, one set of
+    host gates.
     """
     global _shared_registry
     with _registry_lock:

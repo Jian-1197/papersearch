@@ -12,6 +12,7 @@ import pytest
 from paperx.cli import search_batch
 from paperx.cli.search_batch import BatchInputError, load_queries, run_batch
 from paperx.core.config import DEFAULT_SOURCES
+from paperx.core.health import SourceHealth
 from paperx.core.model import Paper
 from paperx.sources import SearchResult
 
@@ -26,9 +27,9 @@ def write_input(path: Path, value: Any, *, jsonl: bool = False) -> Path:
 
 
 def result(query: str = "", title: str = "A paper", **kwargs: Any) -> SearchResult:
+    kwargs.setdefault("health", {"arxiv": SourceHealth.ok("arxiv", 1)})
     return SearchResult(
         papers=[Paper(title=title, source="arxiv")],
-        per_source={"arxiv": 1},
         query=query,
         **kwargs,
     )
@@ -166,8 +167,12 @@ class TestExecution:
         def fake_search(query, sources, **kwargs):
             return SearchResult(
                 papers=[Paper(title="partial", source="arxiv")],
-                per_source={"arxiv": 1, "crossref": 0},
-                errors={"crossref": "TimeoutError: timed out"},
+                health={
+                    "arxiv": SourceHealth.ok("arxiv", 1),
+                    "crossref": SourceHealth.from_error(
+                        "crossref", message="TimeoutError: timed out"
+                    ),
+                },
                 query=query,
             )
 
@@ -195,8 +200,12 @@ class TestExecution:
         def fake_search(query, sources, **kwargs):
             return SearchResult(
                 papers=[],
-                per_source={"arxiv": 0, "crossref": 0},
-                errors={"crossref": "TimeoutError: timed out"},
+                health={
+                    "arxiv": SourceHealth.ok("arxiv", 0),
+                    "crossref": SourceHealth.from_error(
+                        "crossref", message="TimeoutError: timed out"
+                    ),
+                },
                 query=query,
             )
 
@@ -227,20 +236,29 @@ class TestResume:
         assert [entry["status"] for entry in second["queries"]] == ["cached", "cached"]
         assert second["stats"]["cached"] == second["stats"]["completed"] == 2
 
-    def test_zero_result_success_is_cached(self, tmp_path: Path):
+    def test_zero_result_entry_is_marked_empty_and_retried_unless_trusted(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", ["none"])
         output = tmp_path / "out.json"
         calls = []
 
         def fake_search(query, sources, **kwargs):
             calls.append(query)
-            return SearchResult(query=query, per_source={"arxiv": 0})
+            return SearchResult(query=query, health={"arxiv": SourceHealth.ok("arxiv", 0)})
 
-        run_batch(path, output, search_fn=fake_search)
+        first = run_batch(path, output, search_fn=fake_search)
+        assert first["queries"][0]["status"] == "empty"
+        assert first["stats"]["empty"] == 1
+        assert first["stats"]["ok"] == 0
+
         resumed = run_batch(path, output, search_fn=fake_search)
-        assert calls == ["none"]
-        assert resumed["queries"][0]["status"] == "cached"
+        assert calls == ["none", "none"]
+        assert resumed["queries"][0]["status"] == "empty"
         assert resumed["failed"] == 0
+
+        trusted = run_batch(path, output, trust_empty=True, search_fn=fake_search)
+        assert calls == ["none", "none"]
+        assert trusted["queries"][0]["status"] == "cached"
+        assert trusted["failed"] == 0
 
     def test_error_is_retried_while_success_is_cached(self, tmp_path: Path):
         path = write_input(tmp_path / "queries.json", ["bad", "good"])
@@ -271,7 +289,9 @@ class TestResume:
 
         def failing(query, sources, **kwargs):
             calls.append(query)
-            return SearchResult(query=query, errors={"arxiv": "boom"})
+            return SearchResult(
+                query=query, health={"arxiv": SourceHealth.from_error("arxiv", message="boom")}
+            )
 
         run_batch(path, output, search_fn=failing)
         resumed = run_batch(path, output, search_fn=lambda *args, **kwargs: result("one"))
@@ -288,14 +308,14 @@ class TestResume:
             calls.append((query, now[0]))
             return SearchResult(
                 papers=[Paper(title="partial hit", source="arxiv")],
-                per_source={"arxiv": 1, "openalex": 0},
-                errors={"openalex": "QuotaExhausted: quota exhausted; server says it resets in 3600s"},
-                source_status={
-                    "openalex": {
-                        "kind": "quota",
-                        "message": "QuotaExhausted: quota exhausted; server says it resets in 3600s",
-                        "retry_after": 3600,
-                    }
+                health={
+                    "arxiv": SourceHealth.ok("arxiv", 1),
+                    "openalex": SourceHealth(
+                        name="openalex",
+                        kind="quota",
+                        message="QuotaExhausted: quota exhausted; server says it resets in 3600s",
+                        retry_after=3600,
+                    ),
                 },
                 query=query,
             )
@@ -337,8 +357,12 @@ class TestResume:
             calls.append(query)
             return SearchResult(
                 papers=[Paper(title="partial hit", source="arxiv")],
-                per_source={"arxiv": 1, "crossref": 0},
-                errors={"crossref": "TimeoutError: timed out"},
+                health={
+                    "arxiv": SourceHealth.ok("arxiv", 1),
+                    "crossref": SourceHealth.from_error(
+                        "crossref", message="TimeoutError: timed out"
+                    ),
+                },
                 query=query,
             )
 

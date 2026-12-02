@@ -19,24 +19,16 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import re
-import unicodedata
 from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
+from ..core.model import normalize_title_key
+
 logger = logging.getLogger(__name__)
 
-#: Below this, two titles are treated as different works. 0.6 is inherited from
-#: paper-search-mcp's '_title_similarity', where it was tuned against aggregator
-#: metadata that routinely truncates or re-cases titles.
 TITLE_SIMILARITY_THRESHOLD = 0.6
-
-#: How much of the first page to read when looking for the title.
 _FIRST_PAGE_CHARS = 4000
-
-_PUNCT_RE = re.compile(r"[^\w\s]+", re.UNICODE)
-_SPACE_RE = re.compile(r"\s+")
 
 
 @lru_cache(maxsize=1)
@@ -46,47 +38,16 @@ def pdf_support_available() -> bool:
 
 
 def looks_like_pdf(head: bytes) -> bool:
-    """True when the bytes begin with a PDF header.
-
-    Tolerates a leading UTF-8 BOM and whitespace, which some repository file
-    servers prepend; a strict 'startswith(b"%PDF-")' rejected those.
-    """
+    """True when the bytes begin with a PDF header."""
     if not head:
         return False
     probe = head[:1024].replace(b"\xef\xbb\xbf", b"", 1).lstrip()
     return probe.startswith(b"%PDF-")
 
 
-def normalize_title(value: str) -> str:
-    """Fold case, accents, punctuation and whitespace for comparison."""
-    if not value:
-        return ""
-    text = unicodedata.normalize("NFKD", value)
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    text = text.casefold()
-    text = _PUNCT_RE.sub(" ", text)
-    return _SPACE_RE.sub(" ", text).strip()
-
-
 def title_similarity(left: str, right: str) -> float:
-    """Similarity in [0, 1] between two titles; 'left' is the reference.
-
-    The score is the larger of a sequence ratio and a token-overlap ratio. One
-    number alone is not enough: sequence matching punishes a subtitle being
-    appended (common in repository metadata), while token containment ignores
-    word order and would match a shuffled title. Taking the maximum means a
-    record fails only when *both* views agree it is a different work.
-
-    The overlap divisor is the *reference* token count ('left'), not the
-    smaller of the two. Dividing by min made any short reference title a
-    perfect subset match for a long unrelated-ish title ('Attention' scored
-    1.0 against 'Attention Is All You Need'), letting a tangential title
-    verify a wrong file. Dividing by the reference keeps the tolerant
-    direction -- a served title that *adds* a subtitle to the reference still
-    scores high -- while a served title that is merely a fragment of the
-    reference scores low.
-    """
-    a, b = normalize_title(left), normalize_title(right)
+    """Similarity in [0, 1] between two titles; 'left' is the reference."""
+    a, b = normalize_title_key(left), normalize_title_key(right)
     if not a or not b:
         return 0.0
     if a == b:

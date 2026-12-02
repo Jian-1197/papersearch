@@ -1,18 +1,19 @@
-"""The search layer: eight sources, one query, one deduplicated list.
+"""The search layer: registered sources, one query, one deduplicated list.
 
 Design rules this module enforces:
 
 * **A failed source is not a failed search.** One provider being down, rate
   limited or returning garbage subtracts a column from the result set; it does
   not raise into the caller. Every failure lands in 'SearchResult.errors'
-  keyed by source name, alongside the papers the other eight returned.
+  keyed by source name, alongside the papers the others returned.
 * **Priority order is the source order.** 'dedupe' keeps the first record it
   sees, and arXiv/CORE records carry better 'pdf_url' values than aggregator
-  copies, so the default ordering is core.config.DEFAULT_SOURCES.
-* **One host gate, shared.** 'acm' and 'crossref' both call api.crossref.org and
-  therefore share a limiter. That only works because every connector is built
-  with the same RateLimiterRegistry -- see 'default_registry'.
-* **Concurrency is threads, not asyncio, inside the connectors.** The nine
+  copies, so ordering follows core.config.REGISTERED_SOURCES, while default
+  multi-source search uses core.config.DEFAULT_SOURCES (excluding noisy or
+  rate-constrained opt-in sources such as 'core' and 'zenodo').
+* **One host gate, shared.** Search and fetch share the same RateLimiterRegistry
+  -- see 'default_registry'.
+* **Concurrency is threads, not asyncio, inside the connectors.** The
   connectors are synchronous 'requests' code; 'search_all' fans out with
   'asyncio.to_thread' and lets core's threading.Lock-based limiters serialise
   same-host calls correctly.
@@ -23,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import re
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -30,11 +32,16 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ..core.config import DEFAULT_SOURCES
-from ..core.health import SourceHealth, build_health
-from ..core.http import status_map_from_errors
-from ..core.model import Paper, dedupe, postprocess_papers
+from ..core.health import SourceHealth
+from ..core.ids import (
+    parse_arxiv,
+    parse_doi,
+    parse_openalex,
+    parse_openreview,
+    parse_pmcid,
+)
+from ..core.model import Paper, dedupe, normalize_title_key, postprocess_papers
 from ..core.ratelimit import RateLimiterRegistry
-from .acm import ACMSearcher
 from .arxiv import ArxivSearcher
 from .base import (
     FILTER_SUPPORTED_SOURCES,
@@ -50,7 +57,12 @@ from .core import CORESearcher
 from .crossref import CrossRefSearcher
 from .europepmc import EuropePMCSearcher
 from .openalex import OpenAlexSearcher
-from .openalex_relations import OpenAlexRelationError, normalize_identifier, related_works
+from .openalex_relations import (
+    OpenAlexRelationError,
+    normalize_graph_identifier,
+    normalize_identifier,
+    related_works,
+)
 from .openreview import OpenReviewError, OpenReviewSearcher
 from .zenodo import ZenodoSearcher
 
@@ -109,14 +121,13 @@ _EXECUTOR = _DaemonExecutor(
     max_workers=max(8, len(DEFAULT_SOURCES)), thread_name_prefix="paperx-src"
 )
 
-#: Registry of the eight connectors, in default priority order.
+#: Registry of all seven connectors, in priority order.
 #:
-#: Ordered to match core.config.DEFAULT_SOURCES: the tuple is the policy, this
-#: mapping is the implementation, and 'verify_sources' asserts they agree.
+#: Ordered to match core.config.REGISTERED_SOURCES (default search sources first,
+#: followed by opt-in sources).
 SOURCES: dict[str, type[BaseSource]] = {
     "arxiv": ArxivSearcher,
     "openreview": OpenReviewSearcher,
-    "acm": ACMSearcher,
     "europepmc": EuropePMCSearcher,
     "openalex": OpenAlexSearcher,
     "crossref": CrossRefSearcher,
@@ -144,7 +155,7 @@ def build(
     Args:
         name: A key of 'SOURCES'.
         registry: Rate limiter registry; defaults to the process-wide one, which
-            is what makes ACM and Crossref share a gate.
+            is what makes search and fetch share host gates.
         session: An injected requests.Session, used by tests to avoid network.
         **kwargs: Forwarded to the connector constructor (e.g. 'api_key').
 
@@ -164,53 +175,41 @@ def build(
 class SearchResult:
     """The outcome of one multi-source search.
 
-    Attributes:
-        papers: Deduplicated papers, in source-priority order.
-        per_source: Raw record count per source, before deduplication. A source
-            that failed reports 0 here and has an entry in 'errors'.
-        errors: Source name -> "ExceptionType: message". Empty on a clean run.
-        query: The query as submitted, kept for output/telemetry.
+    ``health`` is the single source of truth; ``per_source``, ``errors``, and
+    ``source_status`` are derived directly from it.
     """
 
     papers: list[Paper] = field(default_factory=list)
-    per_source: dict[str, int] = field(default_factory=dict)
-    errors: dict[str, str] = field(default_factory=dict)
     query: str = ""
-    source_status: dict[str, dict[str, Any]] = field(default_factory=dict)
     health: dict[str, SourceHealth] = field(default_factory=dict)
+    deduped_count: Optional[int] = None
+    filtered_out: int = 0
+    warnings: list[str] = field(default_factory=list)
 
-    def __post_init__(self) -> None:
-        if self.health:
-            if not self.per_source:
-                self.per_source = {name: item.count for name, item in self.health.items()}
-            if not self.errors:
-                self.errors = {
-                    name: item.message for name, item in self.health.items() if not item.is_ok
-                }
-            if not self.source_status:
-                self.source_status = {
-                    name: item.to_status_dict()
-                    for name, item in self.health.items()
-                    if not item.is_ok
-                }
-            return
-        if self.per_source or self.errors or self.source_status:
-            self.health = build_health(self.per_source, self.errors, self.source_status)
-            if not self.source_status and self.errors:
-                self.source_status = {
-                    name: item.to_status_dict()
-                    for name, item in self.health.items()
-                    if not item.is_ok
-                }
+    @property
+    def per_source(self) -> dict[str, int]:
+        return {name: item.count for name, item in self.health.items()}
+
+    @property
+    def errors(self) -> dict[str, str]:
+        return {name: item.message for name, item in self.health.items() if not item.is_ok}
+
+    @property
+    def source_status(self) -> dict[str, dict[str, Any]]:
+        return {
+            name: item.to_status_dict()
+            for name, item in self.health.items()
+            if not item.is_ok
+        }
 
     @property
     def ok(self) -> bool:
         """True when no source failed. An empty result set is still 'ok'."""
-        return not self.errors
+        return all(item.is_ok for item in self.health.values())
 
     @property
     def failed_sources(self) -> tuple[str, ...]:
-        return tuple(self.errors)
+        return tuple(name for name, item in self.health.items() if not item.is_ok)
 
     def __len__(self) -> int:
         return len(self.papers)
@@ -220,19 +219,124 @@ class SearchResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Lossless mapping for the CLI's JSON output."""
-        status = (
-            dict(self.source_status)
-            if self.source_status
-            else status_map_from_errors(self.errors)
-        )
-        return {
+        payload: dict[str, Any] = {
             "query": self.query,
             "count": len(self.papers),
             "papers": [paper.to_dict() for paper in self.papers],
-            "per_source": dict(self.per_source),
-            "errors": dict(self.errors),
-            "source_status": status,
+            "per_source": self.per_source,
+            "errors": self.errors,
+            "source_status": self.source_status,
         }
+        if self.deduped_count is not None:
+            payload["deduped_count"] = self.deduped_count
+        if self.filtered_out:
+            payload["filtered_out"] = self.filtered_out
+        if self.warnings:
+            payload["warnings"] = list(self.warnings)
+        return payload
+
+
+_RELEVANCE_STOP_WORDS = frozenset(
+    {
+        "a",
+        "all",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "based",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "is",
+        "not",
+        "of",
+        "on",
+        "or",
+        "over",
+        "the",
+        "to",
+        "using",
+        "via",
+        "with",
+    }
+)
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}")
+_QUERY_PREFIX_RE = re.compile(r"\b[a-z_]{1,12}:", re.IGNORECASE)
+
+
+def _query_relevance_warnings(query: str, papers: Sequence[Paper]) -> list[str]:
+    """Return deterministic low-overlap warnings without dropping or re-ranking results."""
+    raw = (query or "").strip()
+    if not papers or len(raw) <= 1:
+        return []
+    for id_parser in (parse_doi, parse_arxiv, parse_openreview, parse_pmcid, parse_openalex):
+        if id_parser(raw) is not None:
+            return []
+
+    cjk_grams: list[str] = []
+    for run in _CJK_RUN_RE.findall(raw):
+        if len(run) == 2:
+            cjk_grams.append(run)
+        else:
+            cjk_grams.extend(run[i : i + 2] for i in range(len(run) - 1))
+
+    stripped_prefixes = _QUERY_PREFIX_RE.sub(" ", raw)
+    latin_terms = [
+        tok
+        for tok in normalize_title_key(stripped_prefixes).split()
+        if len(tok) >= 2 and tok not in _RELEVANCE_STOP_WORDS
+    ]
+    # Deduplicate preserving order
+    latin_terms = list(dict.fromkeys(latin_terms))
+
+    if not cjk_grams and len(latin_terms) < 2:
+        return []
+
+    warnings: list[str] = []
+    blobs = [" ".join([p.title, p.abstract, *p.keywords]) for p in papers]
+
+    if cjk_grams:
+        cjk_hits = sum(1 for blob in blobs if any(gram in blob for gram in cjk_grams))
+        if cjk_hits == 0:
+            warnings.append(
+                "query contains non-English/CJK terms with 0 overlap in returned "
+                "titles/abstracts/keywords; upstream search likely returned broad or "
+                "cross-lingual fallback results (consider English keywords or verify relevance)"
+            )
+
+    if len(latin_terms) >= 2:
+        unmatched = 0
+        for blob in blobs:
+            tokens = set(normalize_title_key(blob).split())
+            matched = any(
+                term in tokens
+                or (
+                    len(term) >= 4
+                    and any(
+                        tok.startswith(term) or term.startswith(tok)
+                        for tok in tokens
+                        if len(tok) >= 4
+                    )
+                )
+                for term in latin_terms
+            )
+            if not matched:
+                unmatched += 1
+        if unmatched == len(papers):
+            warnings.append(
+                f"none of the {len(papers)} returned paper(s) match query terms "
+                f"{latin_terms[:5]}; upstream sources may have used broad fallback matching"
+            )
+        elif len(papers) >= 3 and (unmatched / len(papers)) >= 0.7:
+            warnings.append(
+                f"{unmatched} of {len(papers)} returned paper(s) share no terms with "
+                f"query {latin_terms[:5]}; verify result relevance"
+            )
+    return warnings
 
 
 def _resolve(sources: Optional[Iterable[SourceSpec]], **kwargs: Any) -> list[Source]:
@@ -321,7 +425,7 @@ async def search_all(
         session=session,
     )
     if not connectors:
-        return SearchResult(papers=[], per_source={}, errors={}, query=query)
+        return SearchResult(papers=[], query=query, health={})
 
     outcomes = await asyncio.gather(
         *(
@@ -336,7 +440,7 @@ async def search_all(
     for connector, outcome in zip(connectors, outcomes):
         name = getattr(connector, "name", type(connector).__name__)
         if isinstance(outcome, BaseException):
-            # One dead source must not cost the caller the other eight.
+            # One dead source must not cost the caller the other sources.
             item = SourceHealth.from_error(name, outcome)
             health[name] = item
             logger.warning("source %r failed: %s", name, outcome)
@@ -350,14 +454,19 @@ async def search_all(
         health[name] = SourceHealth.ok(name, count=len(papers))
         collected.extend(papers)
 
+    deduped = dedupe(collected, merge_fuzzy=merge_fuzzy)
+    filtered = postprocess_papers(
+        deduped,
+        sort=sort,
+        min_citations=min_citations,
+    )
     return SearchResult(
-        papers=postprocess_papers(
-            dedupe(collected, merge_fuzzy=merge_fuzzy),
-            sort=sort,
-            min_citations=min_citations,
-        ),
+        papers=filtered,
         query=query,
         health=health,
+        deduped_count=len(deduped),
+        filtered_out=max(0, len(deduped) - len(filtered)),
+        warnings=_query_relevance_warnings(query, filtered),
     )
 
 
@@ -372,7 +481,6 @@ def search_all_sync(query: str, sources: Optional[Iterable[SourceSpec]] = None, 
 
 
 __all__ = [
-    "ACMSearcher",
     "ArxivSearcher",
     "BaseSource",
     "CORESearcher",
@@ -392,6 +500,7 @@ __all__ = [
     "available",
     "build",
     "default_registry",
+    "normalize_graph_identifier",
     "normalize_identifier",
     "parse_year_range",
     "related_works",

@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
 from typing import Any, Optional
 
-from ..core.model import Paper
+from ..core.dates import parse_publication_date
+from ..core.ids import parse_zenodo, parse_zenodo_doi
+from ..core.model import AuthorName, BiblioMeta, ExternalIds, Paper
 from .base import BaseSource, get_env, parse_year_range
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,23 @@ _WS_RE = re.compile(r"\s+")
 _ES_FIELD_RE = re.compile(r"(?:^|\s)[A-Za-z_][A-Za-z0-9_.-]*:")
 _ES_BOOL_RE = re.compile(r"(?:^|\s)(AND|OR|NOT)(?:\s|$)")
 _ES_SYNTAX_RE = re.compile(r'["()\[\]]|(?:^|\s)[+-]\S')
+_ORG_WORD_RE = re.compile(
+    r"\b(?:university|institute|department|laboratory|consortium|collaboration|"
+    r"group|team|foundation|society|association|ministry|center|centre|project|"
+    r"inc|ltd|gmbh|llc|corp|corporation|press|publisher)\b",
+    re.IGNORECASE,
+)
+_ZENODO_SUBTYPE_TO_PUB_TYPE: dict[str, str] = {
+    "book": "book",
+    "section": "incollection",
+    "conferencepaper": "inproceedings",
+    "article": "article",
+    "preprint": "preprint",
+    "workingpaper": "preprint",
+    "report": "techreport",
+    "technicalnote": "techreport",
+    "thesis": "phdthesis",
+}
 
 
 class ZenodoSearcher(BaseSource):
@@ -35,9 +53,12 @@ class ZenodoSearcher(BaseSource):
     name = "zenodo"
     BASE_URL = "https://zenodo.org/api"
     ACCEPT = "application/json"
+    KEY_OPTIONAL = True
 
-    #: Zenodo caps a page at 10k records; past a few hundred nobody is reading.
-    MAX_RESULTS = 200
+    #: Zenodo caps anonymous searches at 25 per page and authenticated ones at 100.
+    MAX_RESULTS_ANON = 25
+    MAX_RESULTS_AUTH = 100
+    MAX_RESULTS = MAX_RESULTS_AUTH
 
     def __init__(
         self,
@@ -75,14 +96,15 @@ class ZenodoSearcher(BaseSource):
 
         Args:
             query: Free-text or Elasticsearch query string.
-            limit: 1-200 records.
+            limit: Records to return, clamped to 25 (anonymous) or 100 (token).
             **kwargs: 'type' (default 'publication'), 'subtype', 'access_right',
                 'year', 'sort' (default 'bestmatch').
 
         Raises:
             requests.RequestException: on transport or HTTP failure.
         """
-        wanted = max(1, min(int(limit), self.MAX_RESULTS))
+        max_limit = self.MAX_RESULTS_AUTH if self.access_token else self.MAX_RESULTS_ANON
+        wanted = self._clamp_limit(limit, max_limit)
         built_query = self._build_search_query(query)
         params: dict[str, Any] = {
             "q": built_query,
@@ -115,6 +137,34 @@ class ZenodoSearcher(BaseSource):
                 break
         return papers
 
+    def get_paper_by_id(self, identifier: str) -> Optional[Paper]:
+        """Look up a single Zenodo record by 'zenodo:<id>', URL, 10.5281/zenodo.<id>, or digits."""
+        raw = (identifier or "").strip()
+        if not raw:
+            return None
+        parsed = parse_zenodo(raw) or parse_zenodo_doi(raw)
+        record_id = parsed.value if parsed is not None else (raw if raw.isdigit() else "")
+        if not record_id:
+            return None
+        response = self._get_retrying(f"/records/{record_id}", timeout=20)
+        if response.status_code == 404:
+            return None
+        self._raise_for_status(response)
+        return self._parse_record(response.json())
+
+    @staticmethod
+    def _split_comma_creator(name: str) -> Optional[AuthorName]:
+        if name.count(",") != 1:
+            return None
+        family, given = [part.strip() for part in name.split(",", 1)]
+        if not family or not given:
+            return None
+        if _ORG_WORD_RE.search(name):
+            return None
+        if len(family.split()) > 4 or len(given.split()) > 4:
+            return None
+        return AuthorName(first_name=given, last_name=family)
+
     def _parse_record(self, hit: dict[str, Any]) -> Optional[Paper]:
         """Convert a Zenodo API hit into a Paper. None if it has no title."""
         try:
@@ -127,14 +177,21 @@ class ZenodoSearcher(BaseSource):
                 return None
 
             authors = []
+            structured_authors: list[AuthorName] = []
             for creator in meta.get("creators", []) or []:
                 if not isinstance(creator, dict):
                     continue
-                name = creator.get("name", "") or (
-                    f"{creator.get('given_name', '')} {creator.get('family_name', '')}".strip()
-                )
+                given = str(creator.get("given_name") or "").strip()
+                family = str(creator.get("family_name") or "").strip()
+                name = str(creator.get("name", "") or f"{given} {family}".strip()).strip()
                 if name:
                     authors.append(name)
+                if given and family:
+                    structured_authors.append(AuthorName(first_name=given, last_name=family))
+                elif name:
+                    parsed_creator = self._split_comma_creator(name)
+                    if parsed_creator is not None:
+                        structured_authors.append(parsed_creator)
 
             # Zenodo descriptions are HTML. Minimal tag strip -- the parse
             # layer owns real HTML handling. Upstream left the whitespace runs
@@ -142,16 +199,7 @@ class ZenodoSearcher(BaseSource):
             # keeps the abstract readable.
             abstract = _WS_RE.sub(" ", _TAG_RE.sub(" ", str(meta.get("description") or ""))).strip()
 
-            published_date = None
-            pub_date = str(meta.get("publication_date") or "")
-            if pub_date:
-                try:
-                    published_date = datetime.fromisoformat(pub_date[:10])
-                except ValueError:
-                    try:
-                        published_date = datetime(int(pub_date[:4]), 1, 1)
-                    except (TypeError, ValueError):
-                        logger.debug("Zenodo: unparseable publication date %r", pub_date)
+            published_date, pub_date_str = parse_publication_date(meta.get("publication_date"))
 
             pdf_url = ""
             for entry in hit.get("files", []) or []:
@@ -164,6 +212,40 @@ class ZenodoSearcher(BaseSource):
                 "html", f"https://zenodo.org/record/{record_id}"
             )
 
+            res_obj = meta.get("resource_type") if isinstance(meta.get("resource_type"), dict) else {}
+            raw_res_type = str((res_obj or {}).get("type") or "").strip().lower()
+            raw_res_subtype = str((res_obj or {}).get("subtype") or "").strip().lower()
+            resource_type = (
+                raw_res_subtype
+                if (raw_res_type == "publication" and raw_res_subtype)
+                else raw_res_type
+            )
+            if raw_res_type == "publication":
+                pub_type = _ZENODO_SUBTYPE_TO_PUB_TYPE.get(raw_res_subtype, "")
+            elif raw_res_type in {"dataset", "software"}:
+                pub_type = "dataset"
+            else:
+                pub_type = ""
+
+            journal_obj = meta.get("journal") if isinstance(meta.get("journal"), dict) else {}
+            imprint_obj = meta.get("imprint") if isinstance(meta.get("imprint"), dict) else {}
+            part_obj = meta.get("part_of") if isinstance(meta.get("part_of"), dict) else {}
+            meeting_obj = meta.get("meeting") if isinstance(meta.get("meeting"), dict) else {}
+
+            journal_title = str((journal_obj or {}).get("title") or "").strip()
+            booktitle = str((part_obj or {}).get("title") or "").strip()
+            event_name = str(
+                (meeting_obj or {}).get("title") or (meeting_obj or {}).get("acronym") or ""
+            ).strip()
+            volume = str((journal_obj or {}).get("volume") or "").strip()
+            issue = str((journal_obj or {}).get("issue") or "").strip()
+            pages = str(
+                (journal_obj or {}).get("pages") or (part_obj or {}).get("pages") or ""
+            ).strip()
+            publisher = str((imprint_obj or {}).get("publisher") or "").strip()
+            isbn = str((imprint_obj or {}).get("isbn") or "").strip()
+            venue = journal_title or booktitle or event_name
+
             return Paper(
                 paper_id=f"zenodo:{record_id}",
                 title=title,
@@ -173,8 +255,23 @@ class ZenodoSearcher(BaseSource):
                 published_date=published_date,
                 pdf_url=pdf_url,
                 url=record_url,
+                venue=venue,
                 source=self.name,
-                extra={"zenodo_id": record_id},
+                structured_authors=structured_authors,
+                resource_type=resource_type,
+                biblio=BiblioMeta(
+                    pub_type=pub_type,
+                    journal=journal_title,
+                    booktitle=booktitle,
+                    event=event_name,
+                    volume=volume,
+                    issue=issue,
+                    pages=pages,
+                    publisher=publisher,
+                    isbn=(isbn,) if isbn else (),
+                    published_date_str=pub_date_str,
+                ),
+                external_ids=ExternalIds(zenodo_id=record_id),
             )
         except Exception as exc:
             logger.debug("Zenodo: failed to parse record %s: %s", hit.get("id"), exc)

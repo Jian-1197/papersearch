@@ -15,7 +15,9 @@ import requests
 from paperx.core.http import QuotaExhausted, SourceCooldown
 from paperx.core.quota import format_quota_wait
 from paperx.sources.arxiv import ArxivSearcher
+from paperx.sources.crossref import CrossRefSearcher
 from paperx.sources.europepmc import EuropePMCSearcher
+from paperx.sources.zenodo import ZenodoSearcher
 
 pytestmark = [
     pytest.mark.live,
@@ -207,6 +209,24 @@ def _require_europepmc(request: pytest.FixtureRequest) -> None:
     )
 
 
+@pytest.fixture(scope="module")
+def _require_crossref(request: pytest.FixtureRequest) -> None:
+    _ensure_reachable(
+        CrossRefSearcher(),
+        "Crossref",
+        cache=getattr(request.config, "cache", None),
+    )
+
+
+@pytest.fixture(scope="module")
+def _require_zenodo(request: pytest.FixtureRequest) -> None:
+    _ensure_reachable(
+        ZenodoSearcher(),
+        "Zenodo",
+        cache=getattr(request.config, "cache", None),
+    )
+
+
 @pytest.mark.usefixtures("_require_arxiv")
 def test_live_arxiv_exact_title_in_top3():
     hits = ArxivSearcher().search("attention is all you need", limit=3)
@@ -256,3 +276,16 @@ def test_live_europepmc_single_source_search():
     hits = searcher.search("graph neural networks", limit=5)
     assert len(hits) > 0
     assert all(paper.title for paper in hits)
+
+
+@pytest.mark.usefixtures("_require_crossref")
+def test_live_crossref_overfetch_fills_small_limit():
+    hits = CrossRefSearcher().search("transformer attention", limit=3)
+    assert len(hits) == 3
+    assert all(paper.title for paper in hits)
+
+
+@pytest.mark.usefixtures("_require_zenodo")
+def test_live_zenodo_large_limit_clamps_without_400():
+    hits = ZenodoSearcher().search("graphene", limit=26)
+    assert 0 < len(hits) <= 25

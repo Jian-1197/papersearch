@@ -14,11 +14,11 @@ from paperx.cli import app, commands, search_batch
 from paperx.cli.output import EXIT_OK, EXIT_USAGE
 from paperx.cli.search_batch import BatchInputError, load_queries, run_batch
 from paperx.core.config import Settings
+from paperx.core.health import SourceHealth
 from paperx.core.http import extract_error_detail
-from paperx.core.model import Paper, dedupe, postprocess_papers
+from paperx.core.model import BiblioMeta, ExternalIds, Paper, dedupe, postprocess_papers
 from paperx.core.ratelimit import RateLimiterRegistry
 from paperx.sources import SearchResult, parse_year_range, search_all_sync, validate_source_filter
-from paperx.sources.acm import ACMSearcher
 from paperx.sources.arxiv import ArxivSearcher
 from paperx.sources.core import CORESearcher
 from paperx.sources.crossref import CrossRefSearcher
@@ -143,7 +143,8 @@ class TestPostprocessSortAndCitations:
             pdf_url="https://arxiv.org/pdf/1706.03762v7.pdf",
             published_date=datetime(2017, 6, 12),
             citations=0,
-            extra={"arxiv_id": "1706.03762", "pub_type": "preprint"},
+            biblio=BiblioMeta(pub_type="preprint"),
+            external_ids=ExternalIds(arxiv_id="1706.03762"),
         )
         oa_dup = Paper(
             title="Attention Is All You Need",
@@ -153,7 +154,8 @@ class TestPostprocessSortAndCitations:
             doi="10.1145/123456",
             pdf_url="https://other.invalid/paper.pdf",
             citations=500,
-            extra={"arxiv_id": "1706.03762", "pub_type": "inproceedings"},
+            biblio=BiblioMeta(pub_type="inproceedings"),
+            external_ids=ExternalIds(arxiv_id="1706.03762"),
         )
         src_arx = _stub_source("arxiv", [arx])
         src_oa = _stub_source("openalex", [other, oa_dup])
@@ -195,7 +197,11 @@ class TestPostprocessSortAndCitations:
         ]
 
         def fake_search(query, sources=None, **kwargs):
-            return SearchResult(papers=list(papers), per_source={"arxiv": 1, "crossref": 1}, errors={}, query=query)
+            return SearchResult(
+                papers=list(papers),
+                health={"arxiv": SourceHealth.ok("arxiv", 1), "crossref": SourceHealth.ok("crossref", 1)},
+                query=query,
+            )
 
         monkeypatch.setattr(commands, "search_all_sync", fake_search)
 
@@ -258,7 +264,7 @@ class TestYearRanges:
 
         def fake_search(query, sources=None, **kwargs):
             seen_kwargs.append(kwargs)
-            return SearchResult(papers=[], per_source={}, errors={}, query=query)
+            return SearchResult(papers=[], health={}, query=query)
 
         monkeypatch.setattr(commands, "search_all_sync", fake_search)
 
@@ -292,7 +298,7 @@ class TestYearRanges:
         assert src.search("transformer", limit=3, year="-1985") == []
         assert session.calls == []
 
-    def test_crossref_and_acm_year_ranges(self):
+    def test_crossref_year_ranges(self):
         for year_spec, expected_sub in [
             ("2020-2022", "from-pub-date:2020-01-01,until-pub-date:2022-12-31"),
             ("2022-", "from-pub-date:2022-01-01"),
@@ -302,11 +308,6 @@ class TestYearRanges:
             src = CrossRefSearcher(registry=_zero_registry(), session=session)
             src.search("transformer", limit=3, year=year_spec)
             assert session.calls[0]["params"]["filter"] == expected_sub
-
-            acm_session = _FakeSession(_FakeResponse(200, json_data={"message": {"items": []}}))
-            acm = ACMSearcher(registry=_zero_registry(), session=acm_session)
-            acm.search("transformer", limit=3, year=year_spec)
-            assert acm_session.calls[0]["params"]["filter"] == f"prefix:10.1145,{expected_sub}"
 
     def test_openalex_year_ranges(self):
         for year_spec, expected_filter in [
@@ -410,7 +411,7 @@ class TestYearRanges:
 
 
 class TestSingleSourceFilter:
-    @pytest.mark.parametrize("source", ["openalex", "crossref", "acm"])
+    @pytest.mark.parametrize("source", ["openalex", "crossref"])
     def test_validate_source_filter_accepts_supported_single_sources(self, source):
         assert validate_source_filter([source], "  is_oa:true, ") == "is_oa:true"
 
@@ -431,24 +432,22 @@ class TestSingleSourceFilter:
         with pytest.raises(ValueError) as exc:
             validate_source_filter(sources, "is_oa:true")
         msg = str(exc.value)
-        assert "openalex" in msg and "crossref" in msg and "acm" in msg
+        assert "openalex" in msg and "crossref" in msg
 
     def test_cli_filter_validation_and_forwarding(self, monkeypatch, capsys):
         calls: list[tuple[Any, dict[str, Any]]] = []
 
         def fake_search(query, sources=None, **kwargs):
             calls.append((sources, kwargs))
-            return SearchResult(papers=[], per_source={}, errors={}, query=query)
+            return SearchResult(papers=[], health={}, query=query)
 
         monkeypatch.setattr(commands, "search_all_sync", fake_search)
 
         assert app.main(["search", "q", "-s", "openalex", "--filter", "is_oa:true", "--json"]) == EXIT_OK
-        assert app.main(["search", "q", "-s", "crossref", "--filter", "has-abstract:true", "--year", "2020-2022", "--json"]) == EXIT_OK
-        assert app.main(["search", "q", "-s", "acm", "--filter", "type:proceedings-article", "--json"]) == EXIT_OK
+        assert app.main(["search", "q", "-s", "crossref", "--filter", "has-abstract:true,prefix:10.1145", "--year", "2020-2022", "--json"]) == EXIT_OK
         assert calls == [
             (["openalex"], {"limit": 10, "timeout": 35.0, "filter": "is_oa:true"}),
-            (["crossref"], {"limit": 10, "timeout": 35.0, "filter": "has-abstract:true", "year": "2020-2022"}),
-            (["acm"], {"limit": 10, "timeout": 35.0, "filter": "type:proceedings-article"}),
+            (["crossref"], {"limit": 10, "timeout": 35.0, "filter": "has-abstract:true,prefix:10.1145", "year": "2020-2022"}),
         ]
 
         # Multi-source, default all-sources, unsupported single source, and empty filter all fail with exit 1.
@@ -461,18 +460,18 @@ class TestSingleSourceFilter:
             assert app.main(bad_argv) == EXIT_USAGE
             err = capsys.readouterr().err
             if "--filter" in bad_argv and "   " not in bad_argv:
-                assert "openalex" in err and "crossref" in err and "acm" in err
+                assert "openalex" in err and "crossref" in err
 
-    def test_acm_crossref_openalex_compose_filter_with_year(self):
+    def test_crossref_and_openalex_compose_filter_with_year(self):
         oa_sess = _FakeSession(_FakeResponse(200, json_data={"results": []}))
         oa = OpenAlexSearcher(registry=_zero_registry(), session=oa_sess)
         oa.search("q", limit=2, filter="is_oa:true,type:article", year="2020-2022")
         assert oa_sess.calls[0]["params"]["filter"] == "is_oa:true,type:article,publication_year:2020-2022"
 
-        acm_sess = _FakeSession(_FakeResponse(200, json_data={"message": {"items": []}}))
-        acm = ACMSearcher(registry=_zero_registry(), session=acm_sess)
-        acm.search("q", limit=2, filter="type:proceedings-article", year="2020-2022")
-        assert acm_sess.calls[0]["params"]["filter"] == (
+        cr_sess = _FakeSession(_FakeResponse(200, json_data={"message": {"items": []}}))
+        cr = CrossRefSearcher(registry=_zero_registry(), session=cr_sess)
+        cr.search("q", limit=2, filter="prefix:10.1145,type:proceedings-article", year="2020-2022")
+        assert cr_sess.calls[0]["params"]["filter"] == (
             "prefix:10.1145,type:proceedings-article,from-pub-date:2020-01-01,until-pub-date:2022-12-31"
         )
 
@@ -500,9 +499,9 @@ class TestSingleSourceFilter:
         with pytest.raises(requests.HTTPError, match="bogus_field is not a valid field"):
             oa.search("q", limit=1, filter="bogus_field:true")
 
-        acm = ACMSearcher(registry=_zero_registry(), session=_FakeSession(cr_400))
+        cr = CrossRefSearcher(registry=_zero_registry(), session=_FakeSession(cr_400))
         with pytest.raises(requests.HTTPError, match="bogus-field"):
-            acm.search("q", limit=1, filter="bogus-field:true")
+            cr.search("q", limit=1, filter="bogus-field:true")
 
 
 # ---------------------------------------------------------------- search-batch integration
@@ -555,7 +554,7 @@ class TestSearchBatchEnhancements:
                     Paper(title="Mid", source="openalex", citations=120),
                     Paper(title="Top", source="openalex", citations=300),
                 ],
-                per_source={"openalex": 3},
+                health={"openalex": SourceHealth.ok("openalex", 3)},
                 query=query,
             )
 
@@ -616,6 +615,7 @@ class TestSearchBatchEnhancements:
 
         live_batch = importlib.import_module("paperx.cli.search_batch")
         live_sources = importlib.import_module("paperx.sources")
+        live_health = importlib.import_module("paperx.core.health")
         live_model = importlib.import_module("paperx.core.model")
 
         def fake_search(query, sources, **kwargs):
@@ -624,7 +624,7 @@ class TestSearchBatchEnhancements:
                     live_model.Paper(title="A", source="openalex", citations=10),
                     live_model.Paper(title="B", source="openalex", citations=50),
                 ],
-                per_source={"openalex": 2},
+                health={"openalex": live_health.SourceHealth.ok("openalex", 2)},
                 query=query,
             )
 
@@ -643,3 +643,161 @@ class TestSearchBatchEnhancements:
         assert code == EXIT_OK
         saved = json.loads(out_path.read_text(encoding="utf-8"))
         assert [p["title"] for p in saved["queries"][0]["papers"]] == ["B"]
+
+
+class TestRound7Regressions:
+    def test_crossref_overfetch_fills_limit_past_non_paper_types(self):
+        items = [
+            {"DOI": f"10.1000/comp.{i}", "type": "component", "title": [f"Figure {i}"]}
+            for i in range(6)
+        ] + [
+            {"DOI": "10.1000/rev.1", "type": "peer-review", "title": ["Review of X"]},
+            {"DOI": "10.1000/fig.1", "type": "figure", "title": ["Fig 1"]},
+            {"DOI": "10.1145/1", "type": "proceedings-article", "title": ["Paper One"]},
+            {"DOI": "10.1145/2", "type": "journal-article", "title": ["Paper Two"]},
+            {"DOI": "10.1145/3", "type": "proceedings-article", "title": ["Paper Three"]},
+            {"DOI": "10.1145/4", "type": "journal-article", "title": ["Paper Four"]},
+        ]
+        cr_session = _FakeSession(_FakeResponse(200, json_data={"message": {"items": items}}))
+        cr = CrossRefSearcher(registry=_zero_registry(), session=cr_session)
+        papers = cr.search("transformer attention", limit=3)
+        assert cr_session.calls[0]["params"]["rows"] >= 12
+        assert [p.title for p in papers] == ["Paper One", "Paper Two", "Paper Three"]
+
+    def test_openreview_clamps_limit_above_1000_and_classifies_errors(self):
+        from paperx.core.http import classify_source_error
+        from paperx.sources.openreview import OpenReviewError
+
+        session = _FakeSession(_FakeResponse(200, json_data={"notes": []}))
+        src = OpenReviewSearcher(registry=_zero_registry(), session=session)
+        assert src.search("transformer", limit=1001) == []
+        assert session.calls[0]["params"]["limit"] == 100
+
+        err = OpenReviewError("OpenReview API returned HTTP 406", kind="http_4xx")
+        assert classify_source_error(err)["kind"] == "http_4xx"
+
+    def test_search_table_prints_duplicate_title_hint_without_altering_json(self, monkeypatch, capsys):
+        dup_a = Paper(
+            title="SpikeZIP-TF: Spiking Transformer",
+            source="openreview",
+            paper_id="or1",
+            authors=["Alice Smith"],
+            venue="CoRR",
+        )
+        dup_b = Paper(
+            title="SpikeZIP-TF: Spiking Transformer",
+            source="openreview",
+            paper_id="or2",
+            authors=["Alice Smith"],
+            venue="ICLR 2024",
+        )
+
+        def fake_search(query, sources=None, **kwargs):
+            out = dedupe([dup_a, dup_b], merge_fuzzy=bool(kwargs.get("merge_fuzzy")))
+            return SearchResult(papers=out, health={"openreview": SourceHealth.ok("openreview", 2)}, query=query)
+
+        monkeypatch.setattr(commands, "search_all_sync", fake_search)
+
+        assert app.main(["search", "spikezip"]) == EXIT_OK
+        table_out = capsys.readouterr().out
+        assert "1 duplicate-title record could be merged with --merge-fuzzy" in table_out
+
+        assert app.main(["search", "spikezip", "--json"]) == EXIT_OK
+        json_out = json.loads(capsys.readouterr().out)
+        assert json_out["count"] == 2
+        assert not any(k.startswith("_") for k in json_out)
+
+        assert app.main(["search", "spikezip", "--merge-fuzzy"]) == EXIT_OK
+        merged_out = capsys.readouterr().out
+        assert "--merge-fuzzy" not in merged_out
+
+    def test_python_m_paperx_entrypoint_runs(self, capsys):
+        import runpy
+
+        with pytest.raises(SystemExit) as exc:
+            monkeypatch_argv = ["paperx", "--version"]
+            import sys
+
+            old_argv = sys.argv
+            try:
+                sys.argv = monkeypatch_argv
+                runpy.run_module("paperx", run_name="__main__")
+            finally:
+                sys.argv = old_argv
+        assert exc.value.code == 0
+        assert "paperx " in capsys.readouterr().out
+
+
+class TestRound8SearchDiagnostics:
+    def test_min_citations_all_filtered_surfaces_counts_and_note(self, monkeypatch, capsys):
+        def fake_search(query, sources=None, **kwargs):
+            # Simulate real search_all_sync returning already-postprocessed empty list + counts.
+            assert kwargs.get("min_citations") == 99999
+            return SearchResult(
+                papers=[],
+                query=query,
+                health={"openalex": SourceHealth.ok("openalex", 4)},
+                deduped_count=4,
+                filtered_out=4,
+            )
+
+        monkeypatch.setattr(commands, "search_all_sync", fake_search)
+
+        assert app.main(["search", "attention", "--min-citations", "99999"]) == EXIT_OK
+        table_out = capsys.readouterr().out
+        assert "0 papers for 'attention'" in table_out
+        assert "4 deduped paper(s) filtered out by --min-citations 99999" in table_out
+
+        assert app.main(["search", "attention", "--min-citations", "99999", "--json"]) == EXIT_OK
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["count"] == 0
+        assert payload["deduped_count"] == 4
+        assert payload["filtered_out"] == 4
+        assert "_min_citations" not in payload
+
+    def test_query_relevance_warnings_for_cjk_and_multiword_zero_overlap(self, monkeypatch, capsys):
+        class _StubSource:
+            name = "openalex"
+
+            def __init__(self, papers: list[Paper]) -> None:
+                self._papers = papers
+
+            def search(self, query, limit=10, **kwargs):
+                return list(self._papers)
+
+        off_topic = [
+            Paper(
+                title="Quantum Dots in Photonic Cavities",
+                source="openalex",
+                paper_id="W1",
+                abstract="Experimental optical cavity spectroscopy.",
+            )
+        ]
+
+        # CJK zero-overlap triggers warning.
+        cjk_res = search_all_sync("大语言模型综述", [_StubSource(off_topic)])
+        assert any("CJK" in w for w in cjk_res.warnings)
+
+        # Multi-word English query with zero term overlap triggers warning.
+        en_res = search_all_sync("graph neural reasoning", [_StubSource(off_topic)])
+        assert any("match query terms" in w for w in en_res.warnings)
+
+        # Single-char unit test query 'q' does NOT emit spurious warning.
+        single_res = search_all_sync("q", [_StubSource(off_topic)])
+        assert single_res.warnings == []
+
+        # Matching query does NOT emit warning.
+        matched_res = search_all_sync(
+            "quantum photonic cavities", [_StubSource(off_topic)]
+        )
+        assert matched_res.warnings == []
+
+        # CLI surfaces SearchResult.warnings in JSON and stderr warning in table mode.
+        monkeypatch.setattr(commands, "search_all_sync", lambda *a, **kw: en_res)
+        assert app.main(["search", "graph neural reasoning", "--json"]) == EXIT_OK
+        cli_json = json.loads(capsys.readouterr().out)
+        assert cli_json["warnings"] == en_res.warnings
+
+        assert app.main(["search", "graph neural reasoning"]) == EXIT_OK
+        captured = capsys.readouterr()
+        assert "warning:" in captured.err and "match query terms" in captured.err

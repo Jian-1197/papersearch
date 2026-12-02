@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
 from paperx.core.model import (
+    AuthorName,
+    BiblioMeta,
+    ExternalIds,
     Paper,
     author_surname,
     dedupe,
@@ -20,33 +23,33 @@ from paperx.core.model import (
 class TestIdentity:
     def test_doi_wins(self):
         a = Paper(title="T", source="arxiv", doi="10.1/X")
-        assert a.key() == "doi:10.1/x"
+        assert a.identity_keys(include_title=False) == ("doi:10.1/x",)
 
     def test_doi_normalised_case(self):
         a = Paper(title="A", source="s", doi="10.1038/NATURE12373")
         b = Paper(title="B", source="s", doi="10.1038/nature12373")
-        assert a.key() == b.key()
+        assert a.identity_keys(include_title=False) == b.identity_keys(include_title=False)
 
     def test_title_plus_first_author(self):
         a = Paper(title="Deep  Learning", source="x", authors=["Smith, J", "Doe, A"])
         b = Paper(title="deep learning", source="y", authors=["Smith, J"])
-        assert a.key() == b.key(), "extra authors must not split the identity"
+        assert a.identity_keys() == b.identity_keys() == ("ntitle:deep learning|surname:smith",)
 
     def test_title_only(self):
         a = Paper(title="Solo Paper", source="x")
-        assert a.key() == "title:solo paper|first:"
+        assert a.identity_keys() == ("ntitle:solo paper|surname:",)
 
     def test_id_fallback(self):
         a = Paper(title="", source="zenodo", paper_id="ABC123")
-        assert a.key() == "id:zenodo:abc123"
+        assert a.identity_keys() == ("id:zenodo:abc123",)
 
     def test_key_normalises_doi_url_and_prefix(self):
         url_doi = Paper(title="T", source="s", doi="https://doi.org/10.1000/ABC")
         prefixed_doi = Paper(title="T", source="s", doi="doi: 10.1000/ABC.")
         bare_doi = Paper(title="T", source="s", doi="10.1000/abc")
-        assert url_doi.key() == "doi:10.1000/abc"
-        assert prefixed_doi.key() == "doi:10.1000/abc"
-        assert bare_doi.key() == "doi:10.1000/abc"
+        assert url_doi.identity_keys(include_title=False) == ("doi:10.1000/abc",)
+        assert prefixed_doi.identity_keys(include_title=False) == ("doi:10.1000/abc",)
+        assert bare_doi.identity_keys(include_title=False) == ("doi:10.1000/abc",)
 
 
 class TestCoercion:
@@ -106,6 +109,22 @@ class TestSerialisation:
         assert restored.categories == ["cs.LG", "cs.AI"]
         assert restored.extra == {"k": "v"}
         assert restored.published_date == "2024-06-19"
+        assert restored.reference_count is None
+
+    def test_reference_count_round_trip_and_coercion(self):
+        with_refs = Paper(title="T", source="crossref", reference_count=49)
+        wire = with_refs.to_dict()
+        assert wire["extra"]["reference_count"] == 49
+        restored = Paper.from_dict(wire)
+        assert restored.reference_count == 49
+        assert restored.clone().reference_count == 49
+        assert restored.extra == {}
+
+        zero_refs = Paper(title="T", source="crossref", reference_count=0)
+        assert zero_refs.to_dict()["extra"]["reference_count"] == 0
+        assert Paper.from_dict(zero_refs.to_dict()).reference_count == 0
+        assert Paper(title="T", source="s", reference_count=True).reference_count is None  # type: ignore[arg-type]
+        assert Paper(title="T", source="s", reference_count=-3).reference_count == 0
 
     def test_to_dict_keeps_extra_as_mapping(self):
         """Upstream stringified 'extra', which killed round-tripping."""
@@ -158,7 +177,8 @@ class TestDedupe:
             paper_id="1706.03762v7",
             authors=["Ashish Vaswani", "Noam Shazeer"],
             pdf_url="https://arxiv.org/pdf/1706.03762v7.pdf",
-            extra={"arxiv_id": "1706.03762", "pub_type": "preprint"},
+            biblio=BiblioMeta(pub_type="preprint"),
+            external_ids=ExternalIds(arxiv_id="1706.03762"),
         )
         acm = Paper(
             title="Attention is all you need.",
@@ -169,7 +189,7 @@ class TestDedupe:
             venue="NeurIPS 2017",
             citations=95000,
             references=["W1", "W2"],
-            extra={"pub_type": "inproceedings", "pages": "6000-6010"},
+            biblio=BiblioMeta(pub_type="inproceedings", pages="6000-6010"),
         )
         merged = dedupe([arx, acm], merge_fuzzy=True)
         assert len(merged) == 1
@@ -180,10 +200,10 @@ class TestDedupe:
         assert winner.venue == "NeurIPS 2017"
         assert winner.citations == 95000
         assert winner.references == ["W1", "W2"]
-        assert winner.extra["pub_type"] == "inproceedings"
-        assert winner.extra["pages"] == "6000-6010"
-        assert winner.extra["arxiv_id"] == "1706.03762"
-        assert winner.extra["sources"] == ["arxiv", "acm"]
+        assert winner.biblio.pub_type == "inproceedings"
+        assert winner.biblio.pages == "6000-6010"
+        assert winner.external_ids.arxiv_id == "1706.03762"
+        assert winner.sources == ["arxiv", "acm"]
         # Caller's original Paper must not be mutated.
         assert arx.doi == ""
         assert arx.venue == ""
@@ -195,7 +215,7 @@ class TestDedupe:
             paper_id="W1",
             authors=["Ada Lovelace"],
             doi="10.48550/arXiv.2406.13155",
-            extra={"pub_type": "preprint"},
+            biblio=BiblioMeta(pub_type="preprint"),
         )
         cr = Paper(
             title="Some Paper",
@@ -204,13 +224,13 @@ class TestDedupe:
             authors=["Ada Lovelace"],
             doi="10.1145/12345",
             venue="SIGMOD 2024",
-            extra={"pub_type": "inproceedings"},
+            biblio=BiblioMeta(pub_type="inproceedings"),
         )
         merged = dedupe([oa_preprint, cr], merge_fuzzy=True)
         assert len(merged) == 1
         assert merged[0].doi == "10.1145/12345"
         assert merged[0].venue == "SIGMOD 2024"
-        assert merged[0].extra["arxiv_id"] == "2406.13155"
+        assert merged[0].external_ids.arxiv_id == "2406.13155"
 
     def test_distinct_publisher_dois_do_not_collapse_on_title(self):
         conf = Paper(
@@ -240,12 +260,12 @@ class TestDedupe:
         assert first_author_surname(["", "Ada Lovelace"]) == "lovelace"
 
     def test_venue_auto_populated_but_skips_rejected_openreview(self):
-        ok = Paper(title="T", source="crossref", extra={"container_title": "CVPR 2024"})
+        ok = Paper(title="T", source="crossref", biblio=BiblioMeta(container_title="CVPR 2024"))
         assert ok.venue == "CVPR 2024"
         rej = Paper(
             title="T",
             source="openreview",
-            extra={"venue": "ICLR 2024 Withdrawn", "venue_status": "withdrawn"},
+            biblio=BiblioMeta(raw_venue="ICLR 2024 Withdrawn", venue_status="withdrawn"),
         )
         assert rej.venue == ""
 
@@ -256,7 +276,7 @@ class TestDedupe:
             title="Paper Three",
             source="openalex",
             doi="10.1000/abc",
-            extra={"published_doi": "https://dx.doi.org/10.1000/ABC"},
+            biblio=BiblioMeta(published_doi="https://dx.doi.org/10.1000/ABC"),
         )
         assert "doi:10.1000/abc" in a.identity_keys()
         assert "doi:10.1000/abc" in b.identity_keys()
@@ -266,8 +286,9 @@ class TestDedupe:
         merged = dedupe([a, b, c])
         assert len(merged) == 1
         assert merged[0].doi == "https://doi.org/10.1000/ABC"
-        assert merged[0].extra["sources"] == ["openreview", "crossref", "openalex"]
+        assert merged[0].sources == ["openreview", "crossref", "openalex"]
         # Input records must not be mutated.
+        assert a.sources == []
         assert a.extra == {}
 
     def test_cluster_bridging_folds_earlier_clusters(self):
@@ -292,7 +313,7 @@ class TestDedupe:
             authors=["Ada Lovelace"],
             doi="10.1145/999999",
             citations=77,
-            extra={"arxiv_id": "2406.13155"},
+            external_ids=ExternalIds(arxiv_id="2406.13155"),
         )
         merged = dedupe([arx, cr, oa])
         assert len(merged) == 1
@@ -301,7 +322,7 @@ class TestDedupe:
         assert winner.doi == "10.1145/999999"
         assert winner.venue == "ICML 2024"
         assert winner.citations == 77
-        assert winner.extra["sources"] == ["arxiv", "crossref", "openalex"]
+        assert winner.sources == ["arxiv", "crossref", "openalex"]
 
     def test_ambiguous_title_does_not_absorb_no_doi_copy(self):
         conf = Paper(
@@ -329,8 +350,8 @@ class TestDedupe:
         merged = dedupe([conf, journal, copy], merge_fuzzy=True)
         assert len(merged) == 3
         assert [p.source for p in merged] == ["acm", "crossref", "europepmc"]
-        assert "sources" not in merged[0].extra
-        assert "sources" not in merged[1].extra
+        assert not merged[0].sources
+        assert not merged[1].sources
         assert merged[0].citations == 12
         assert merged[1].citations == 45
 
@@ -369,11 +390,11 @@ class TestDedupe:
         merged = dedupe([conf, journal, oa_conf, s2_journal, copy], merge_fuzzy=True)
         assert len(merged) == 3
         by_source = {p.source: p for p in merged}
-        assert by_source["acm"].extra["sources"] == ["acm", "openalex"]
+        assert by_source["acm"].sources == ["acm", "openalex"]
         assert by_source["acm"].citations == 20
-        assert by_source["crossref"].extra["sources"] == ["crossref", "semanticscholar"]
+        assert by_source["crossref"].sources == ["crossref", "semanticscholar"]
         assert by_source["crossref"].citations == 80
-        assert "sources" not in by_source["europepmc"].extra
+        assert not by_source["europepmc"].sources
 
     def test_dedupe_emits_debug_logs_on_merge_and_conflict(self, caplog):
         a = Paper(title="Same Title", source="acm", authors=["Wei Zhang"], doi="10.1145/111111")
@@ -391,7 +412,8 @@ class TestDedupe:
             source="arxiv",
             paper_id="1706.03762v7",
             authors=["Ashish Vaswani", "Noam Shazeer"],
-            extra={"arxiv_id": "1706.03762", "pub_type": "preprint"},
+            biblio=BiblioMeta(pub_type="preprint"),
+            external_ids=ExternalIds(arxiv_id="1706.03762"),
         )
         oa = Paper(
             title="Attention Is All You Need",
@@ -400,7 +422,8 @@ class TestDedupe:
             authors=["Ashish Vaswani", "Noam Shazeer"],
             doi="10.48550/arxiv.1706.03762",
             venue="neural information processing systems",
-            extra={"pub_type": "inproceedings", "arxiv_id": "1706.03762"},
+            biblio=BiblioMeta(pub_type="inproceedings"),
+            external_ids=ExternalIds(arxiv_id="1706.03762"),
         )
         cr_posted = Paper(
             title="Attention Is All You Need",
@@ -408,7 +431,7 @@ class TestDedupe:
             paper_id="10.65215/ysbyhc05",
             authors=["Ashish Vaswani", "Noam Shazeer"],
             doi="10.65215/ysbyhc05",
-            extra={"crossref_type": "posted-content", "pub_type": "preprint"},
+            biblio=BiblioMeta(crossref_type="posted-content", pub_type="preprint"),
         )
 
         merged_with_oa = dedupe([arx, oa, cr_posted], merge_fuzzy=True)
@@ -425,7 +448,7 @@ class TestDedupe:
             source="europepmc",
             paper_id="PPR12345",
             authors=["Jane Doe"],
-            extra={"pub_type": "preprint"},
+            biblio=BiblioMeta(pub_type="preprint"),
         )
         cr_biorxiv = Paper(
             title="A BioRxiv Study",
@@ -433,7 +456,7 @@ class TestDedupe:
             paper_id="10.1101/2024.01.01.123456",
             authors=["Jane Doe"],
             doi="10.1101/2024.01.01.123456",
-            extra={"crossref_type": "posted-content", "pub_type": "preprint"},
+            biblio=BiblioMeta(crossref_type="posted-content", pub_type="preprint"),
         )
         merged = dedupe([epmc, cr_biorxiv], merge_fuzzy=True)
         assert len(merged) == 1
@@ -461,13 +484,13 @@ class TestDedupe:
             title="Bio Paper",
             source="europepmc",
             paper_id="PMID:12345678",
-            extra={"pmcid": "PMC9999999"},
+            external_ids=ExternalIds(pmcid="PMC9999999"),
         )
         epmc_pmc = Paper(
             title="Bio Paper",
             source="europepmc",
             paper_id="PMC9999999",
-            extra={"pmid": "12345678"},
+            external_ids=ExternalIds(pmid="12345678"),
             citations=25,
         )
         # Bare numeric CORE ID must NOT collide with PMID:12345678.
@@ -480,18 +503,56 @@ class TestDedupe:
         assert len(merged_bio) == 2
         assert merged_bio[0].citations == 25
 
-        # OpenAlex W-ID merges with extra.openalex_id.
+        # OpenAlex W-ID merges with external_ids.openalex_id.
         oa_a = Paper(title="Graph Study", source="openalex", paper_id="W2741809807")
         oa_b = Paper(
             title="Graph Study (Extended)",
             source="crossref",
             paper_id="10.1/x",
-            extra={"openalex_id": "W2741809807"},
+            external_ids=ExternalIds(openalex_id="W2741809807"),
             citations=88,
         )
         merged_oa = dedupe([oa_a, oa_b])
         assert len(merged_oa) == 1
         assert merged_oa[0].citations == 88
+
+    def test_merge_upgrades_published_date_title_and_authors_from_formal_record(self):
+        arx = Paper(
+            title="Deep Residual Learning Draft",
+            source="arxiv",
+            paper_id="1512.03385v1",
+            authors=["Kaiming He"],
+            doi="10.1109/CVPR.2016.90",
+            published_date=datetime(2015, 12, 10),
+            pdf_url="https://arxiv.org/pdf/1512.03385v1.pdf",
+            biblio=BiblioMeta(pub_type="preprint", published_date_str="2015-12-10"),
+            external_ids=ExternalIds(arxiv_id="1512.03385"),
+        )
+        cr = Paper(
+            title="Deep Residual Learning for Image Recognition",
+            source="crossref",
+            paper_id="10.1109/CVPR.2016.90",
+            authors=["Kaiming He", "Xiangyu Zhang"],
+            doi="10.1109/CVPR.2016.90",
+            venue="CVPR 2016",
+            published_date=datetime(2016, 6, 27),
+            biblio=BiblioMeta(pub_type="inproceedings", published_date_str="2016-06"),
+            structured_authors=[
+                AuthorName(first_name="Kaiming", last_name="He"),
+                AuthorName(first_name="Xiangyu", last_name="Zhang"),
+            ],
+        )
+        merged = dedupe([arx, cr], merge_fuzzy=True)
+        assert len(merged) == 1
+        winner = merged[0]
+        assert winner.source == "arxiv"
+        assert winner.pdf_url == "https://arxiv.org/pdf/1512.03385v1.pdf"
+        assert winner.title == "Deep Residual Learning for Image Recognition"
+        assert winner.preprint.preprint_title == "Deep Residual Learning Draft"
+        assert winner.published_date == datetime(2016, 6, 27)
+        assert winner.biblio.published_date_str == "2016-06"
+        assert winner.authors == ["Kaiming He", "Xiangyu Zhang"]
+        assert winner.structured_authors[0] == AuthorName(first_name="Kaiming", last_name="He")
 
     def test_merge_fuzzy_requires_non_empty_first_author_surname(self):
         a = Paper(title="Same Specific Title Here", source="openreview", authors=[])

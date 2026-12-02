@@ -76,15 +76,24 @@ DEFAULT_HOST_INTERVALS: dict[str, float] = {
 
 DEFAULT_INTERVAL = 1.0
 
-#: The eight sources this project keeps. Everything else in the upstream
-#: connector directory was dropped on purpose.
+#: Default concurrent search sources (fast, high-signal discovery engines).
+#: 'core' (repository aggregator with tight rate limits) and 'zenodo'
+#: (datasets/software/reports) remain registered as opt-in sources via '-s',
+#: and 'core' continues serving the fetch fallback chain.
 DEFAULT_SOURCES: tuple[str, ...] = (
     "arxiv",
     "openreview",
-    "acm",
     "europepmc",
     "openalex",
     "crossref",
+)
+
+#: Registered sources excluded from default multi-source search unless named
+#: explicitly with '-s core' / '-s zenodo'.
+OPT_IN_SOURCES: tuple[str, ...] = (
     "core",
     "zenodo",
 )
+
+#: Every registered source in priority order (default search + opt-in).
+REGISTERED_SOURCES: tuple[str, ...] = DEFAULT_SOURCES + OPT_IN_SOURCES

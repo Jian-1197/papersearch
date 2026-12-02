@@ -13,6 +13,7 @@ import requests
 from paperx.cli import app, commands
 from paperx.cli.output import EXIT_OK, EXIT_PARTIAL
 from paperx.core.config import Settings
+from paperx.core.health import SourceHealth
 from paperx.core.model import author_surname
 from paperx.core.ratelimit import RateLimiterRegistry
 from paperx.sources import SearchResult
@@ -118,10 +119,15 @@ def test_search_table_renders_classified_tags_while_json_keeps_int_per_source(mo
     def fake_search(query, sources, **kwargs):
         return SearchResult(
             papers=[],
-            per_source={"arxiv": 2, "europepmc": 0, "openalex": 0},
-            errors={
-                "europepmc": "timeout: exceeded the 25.0s per-source budget",
-                "openalex": "QuotaExhausted: quota exhausted; server says it resets in 18586s",
+            health={
+                "arxiv": SourceHealth.ok("arxiv", 2),
+                "europepmc": SourceHealth.from_error(
+                    "europepmc", message="timeout: exceeded the 25.0s per-source budget"
+                ),
+                "openalex": SourceHealth.from_error(
+                    "openalex",
+                    message="QuotaExhausted: quota exhausted; server says it resets in 18586s",
+                ),
             },
             query=query,
         )
@@ -155,10 +161,12 @@ def test_search_table_renders_bottom_unavailable_summary_with_papers(monkeypatch
     def fake_search(query, sources, **kwargs):
         return SearchResult(
             papers=[Paper(title="Attention Is All You Need", source="arxiv", paper_id="1706.03762")],
-            per_source={"arxiv": 1, "core": 0, "zenodo": 0},
-            errors={
-                "core": "SSLError: UNEXPECTED_EOF",
-                "zenodo": "HTTPError: 503 Server Error (HTTP 503)",
+            health={
+                "arxiv": SourceHealth.ok("arxiv", 1),
+                "core": SourceHealth.from_error("core", message="SSLError: UNEXPECTED_EOF"),
+                "zenodo": SourceHealth.from_error(
+                    "zenodo", message="HTTPError: 503 Server Error (HTTP 503)"
+                ),
             },
             query=query,
         )
@@ -252,7 +260,7 @@ def test_europepmc_search_uses_lite_and_parses_author_string_issn_pmcid():
     p = papers[0]
     assert p.authors == ["Joel, W", "van der Waals, J", "AlphaFold Team", "Varadarajan, S"]
     assert author_surname(p.authors[0]) == "joel"
-    assert p.extra["issn"] == "1467-5463"
+    assert p.biblio.issn == ("1467-5463",)
     assert p.pdf_url == "https://europepmc.org/articles/PMC10700001?pdf=render"
 
     # get_paper_by_id preserves resultType=core for cite fidelity.

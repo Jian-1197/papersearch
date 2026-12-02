@@ -259,7 +259,9 @@ class TestSourceErrorClassificationAndQuotaCache:
         http_400 = requests.HTTPError("bad request", response=FakeResponse(400))
         http_503 = requests.HTTPError("unavailable", response=FakeResponse(503))
         assert classify_source_error(http_400)["kind"] == "http_4xx"
+        assert classify_source_error(http_400)["status_code"] == 400
         assert classify_source_error(http_503)["kind"] == "http_5xx"
+        assert classify_source_error(http_503)["status_code"] == 503
 
         # String-only fallbacks for custom connector exceptions (OpenReviewError / ArxivSearcher).
         assert classify_source_error(message="OpenReviewError: OpenReview request timed out")["kind"] == "timeout"
@@ -364,7 +366,7 @@ class TestSourceErrorClassificationAndQuotaCache:
         assert exc_429.value.kind == "quota"
 
     def test_repeated_403_triggers_short_cooldown_and_recovers(self, tmp_path: Path, monkeypatch):
-        from paperx.cli.app import _format_unavailable_reason
+        from paperx.cli.renderers import _format_unavailable_reason
         from paperx.sources import search_all_sync
         from paperx.sources.arxiv import ArxivSearcher
 
@@ -416,6 +418,7 @@ class TestSourceErrorClassificationAndQuotaCache:
         assert res.errors["arxiv"] == "skipped: HTTP 403 repeated 2 times; cooling down for 10m"
         assert res.source_status["arxiv"] == {
             "kind": "http_4xx",
+            "status_code": 403,
             "message": "skipped: HTTP 403 repeated 2 times; cooling down for 10m",
             "retry_after": int(HTTP_4XX_COOLDOWN_SECONDS),
             "skipped": True,

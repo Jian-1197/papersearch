@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import Mapping, Optional
 
 from ..core.health import SourceHealth
-from .output import EXIT_NOT_FOUND, EXIT_OK, EXIT_PARTIAL
+from .output import EXIT_NOT_FOUND, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
+
+_CORPUS_MISS_KINDS = frozenset({"not_found", "not_available"})
 
 
 def exit_code_for(
@@ -19,7 +21,12 @@ def exit_code_for(
     strict: bool = False,
 ) -> int:
     """The single place that translates a command outcome into an exit code."""
-    if kind == "search":
+    if error_kind == "usage":
+        return EXIT_USAGE
+
+    if kind in {"search", "watch-check"}:
+        if error_kind in _CORPUS_MISS_KINDS:
+            return EXIT_NOT_FOUND
         failed_sources = (
             any(not item.is_ok for item in health.values())
             if health is not None
@@ -40,7 +47,26 @@ def exit_code_for(
 
     if kind == "graph":
         if error_kind:
-            return EXIT_NOT_FOUND if error_kind == "not_found" else EXIT_PARTIAL
+            return EXIT_NOT_FOUND if error_kind in _CORPUS_MISS_KINDS else EXIT_PARTIAL
+        return EXIT_OK if found else EXIT_NOT_FOUND
+
+    if kind == "resolve":
+        if found and not has_failed_entries:
+            return EXIT_OK
+        if found and has_failed_entries:
+            return EXIT_PARTIAL
+        if error_kind and error_kind not in _CORPUS_MISS_KINDS:
+            return EXIT_PARTIAL
+        return EXIT_NOT_FOUND
+
+    if kind in {"fetch", "tex", "html"}:
+        if found:
+            return EXIT_OK
+        if error_kind and error_kind not in _CORPUS_MISS_KINDS:
+            return EXIT_PARTIAL
+        return EXIT_NOT_FOUND
+
+    if kind in {"watch-remove", "config-get", "config-unset"}:
         return EXIT_OK if found else EXIT_NOT_FOUND
 
     return EXIT_OK if found else EXIT_NOT_FOUND

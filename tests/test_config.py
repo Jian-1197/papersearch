@@ -5,7 +5,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from paperx.core.config import DEFAULT_SOURCES, ENV_HOME, Settings
+from paperx.core.config import (
+    DEFAULT_SOURCES,
+    ENV_HOME,
+    OPT_IN_SOURCES,
+    REGISTERED_SOURCES,
+    Settings,
+)
 
 
 class TestResolution:
@@ -45,24 +51,31 @@ class TestIntervals:
 
 
 class TestSourcePolicy:
-    def test_eight_sources(self):
-        assert len(DEFAULT_SOURCES) == 8
+    def test_source_role_split(self):
+        assert len(DEFAULT_SOURCES) == 5
+        assert len(OPT_IN_SOURCES) == 2
+        assert len(REGISTERED_SOURCES) == 7
+        assert REGISTERED_SOURCES == DEFAULT_SOURCES + OPT_IN_SOURCES
 
     def test_expected_members(self):
         assert set(DEFAULT_SOURCES) == {
-            "arxiv", "openreview", "acm", "europepmc",
+            "arxiv", "openreview", "europepmc", "openalex", "crossref",
+        }
+        assert set(OPT_IN_SOURCES) == {"core", "zenodo"}
+        assert set(REGISTERED_SOURCES) == {
+            "arxiv", "openreview", "europepmc",
             "openalex", "crossref", "core", "zenodo",
         }
 
     def test_dropped_sources_absent(self):
-        """Humanities-first and unstable sources were cut deliberately.
+        """Humanities-first, redundant, and unstable sources were cut deliberately.
 
-        'dblp' joined this list last: its search endpoints now sit behind an
-        Anubis proof-of-work challenge that rejects scripted clients outright,
-        so keeping the connector meant shipping a source that always fails.
+        'dblp' joined this list due to Anubis PoW; 'acm' was dropped because it
+        duplicated 'crossref' with prefix:10.1145 while injecting Cloudflare-blocked
+        PDF URLs.
         """
-        for dropped in ("dblp", "hal", "ssrn", "doaj", "base", "citeseerx", "openaire", "google_scholar"):
-            assert dropped not in DEFAULT_SOURCES
+        for dropped in ("acm", "dblp", "hal", "ssrn", "doaj", "base", "citeseerx", "openaire", "google_scholar"):
+            assert dropped not in REGISTERED_SOURCES
 
 
 class TestEmailFallback:

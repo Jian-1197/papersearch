@@ -12,26 +12,24 @@ import hashlib
 import json
 import math
 import os
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from ..core.config import DEFAULT_SOURCES
+from ..core.io import atomic_write_json
+
 from ..core.health import batch_retry_after, build_health
-from ..core.model import SORT_CHOICES, postprocess_papers
-from ..sources import (
-    SOURCES,
-    SearchResult,
-    parse_year_range,
-    search_all_sync,
-    validate_source_filter,
+from ..core.model import postprocess_papers
+from ..sources import SearchResult, search_all_sync
+from .search_options import (
+    DEFAULT_LIMIT,
+    DEFAULT_TIMEOUT,
+    SearchOptions,
+    validate_search_options,
 )
 
 SCHEMA_VERSION = 1
-DEFAULT_LIMIT = 10
-DEFAULT_TIMEOUT = 35.0
 
 SearchFunction = Callable[..., SearchResult]
 
@@ -49,29 +47,43 @@ def _strip_timeout(options: Mapping[str, Any]) -> dict[str, Any]:
 class _QuerySpec:
     identifier: str
     query: str
-    sources: tuple[str, ...]
-    limit: int
-    year: Optional[int | str]
-    timeout: float
-    sort: str = "relevance"
-    min_citations: Optional[int] = None
-    filter: str = ""
+    opts: SearchOptions
+
+    @property
+    def sources(self) -> tuple[str, ...]:
+        return self.opts.sources
+
+    @property
+    def limit(self) -> int:
+        return self.opts.limit
+
+    @property
+    def year(self) -> Optional[int | str]:
+        return self.opts.year
+
+    @property
+    def timeout(self) -> float:
+        return self.opts.timeout
+
+    @property
+    def sort(self) -> str:
+        return self.opts.sort
+
+    @property
+    def min_citations(self) -> Optional[int]:
+        return self.opts.min_citations
+
+    @property
+    def filter(self) -> str:
+        return self.opts.filter
+
+    @property
+    def merge_fuzzy(self) -> bool:
+        return self.opts.merge_fuzzy
 
     @property
     def options(self) -> dict[str, Any]:
-        opts: dict[str, Any] = {
-            "sources": list(self.sources),
-            "limit": self.limit,
-            "year": self.year,
-            "timeout": self.timeout,
-        }
-        if self.sort != "relevance":
-            opts["sort"] = self.sort
-        if self.min_citations is not None:
-            opts["min_citations"] = self.min_citations
-        if self.filter:
-            opts["filter"] = self.filter
-        return opts
+        return self.opts.to_options_dict()
 
     @property
     def cache_key(self) -> str:
@@ -86,12 +98,13 @@ def load_queries(
     timeout: float = DEFAULT_TIMEOUT,
     sort: str = "relevance",
     min_citations: Optional[int] = None,
+    merge_fuzzy: bool = False,
 ) -> list[dict[str, Any]]:
     """Read a JSON array or JSONL file and return validated query options.
 
     Object entries accept only ``id``, ``query``, ``sources``, ``limit``,
-    ``year``, ``timeout``, ``sort``, ``min_citations`` and ``filter``.
-    String entries use the supplied defaults.
+    ``year``, ``timeout``, ``sort``, ``min_citations``, ``filter`` and
+    ``merge_fuzzy``. String entries use the supplied defaults.
     """
     defaults = _validate_options(
         sources=sources,
@@ -100,6 +113,7 @@ def load_queries(
         timeout=timeout,
         sort=sort,
         min_citations=min_citations,
+        merge_fuzzy=merge_fuzzy,
     )
     path = Path(input_path)
     try:
@@ -157,7 +171,9 @@ def run_batch(
     timeout: float = DEFAULT_TIMEOUT,
     sort: str = "relevance",
     min_citations: Optional[int] = None,
+    merge_fuzzy: bool = False,
     resume: bool = True,
+    trust_empty: bool = False,
     search_fn: Optional[SearchFunction] = None,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
@@ -174,33 +190,38 @@ def run_batch(
         timeout=timeout,
         sort=sort,
         min_citations=min_citations,
+        merge_fuzzy=merge_fuzzy,
     )
     raw_specs = load_queries(
         input_path,
-        sources=defaults["sources"],
+        sources=defaults.sources,
         limit=limit,
         timeout=timeout,
         sort=sort,
         min_citations=min_citations,
+        merge_fuzzy=merge_fuzzy,
     )
     specs = [
         _QuerySpec(
             identifier=item["id"],
             query=item["query"],
-            sources=tuple(item["sources"]),
-            limit=item["limit"],
-            year=item["year"],
-            timeout=item["timeout"],
-            sort=item.get("sort", "relevance"),
-            min_citations=item.get("min_citations"),
-            filter=item.get("filter", ""),
+            opts=_validate_options(
+                sources=item["sources"],
+                limit=item["limit"],
+                year=item["year"],
+                timeout=item["timeout"],
+                sort=item.get("sort", "relevance"),
+                min_citations=item.get("min_citations"),
+                filter_expr=item.get("filter"),
+                merge_fuzzy=item.get("merge_fuzzy", False),
+            ),
         )
         for item in raw_specs
     ]
     destination = Path(output_path)
     if Path(input_path).resolve() == destination.resolve():
         raise BatchInputError("output must differ from the query input file")
-    config = dict(defaults)
+    config = defaults.to_options_dict()
     fingerprint = _fingerprint(_strip_timeout(config))
     previous = _read_previous(destination) if resume else None
     can_resume = (
@@ -220,7 +241,12 @@ def run_batch(
     searcher = search_fn if search_fn is not None else search_all_sync
 
     for spec, entry in zip(specs, document["queries"]):
-        cached = _matching_success(cached_by_id.get(spec.identifier), spec, now=clock())
+        cached = _matching_success(
+            cached_by_id.get(spec.identifier),
+            spec,
+            now=clock(),
+            trust_empty=trust_empty,
+        )
         if cached is not None:
             document["queries"][entry_index(document, spec.identifier)] = cached
             _refresh_summary(document)
@@ -228,11 +254,9 @@ def run_batch(
             continue
 
         try:
-            extra_kwargs: dict[str, Any] = {}
-            if spec.year is not None:
-                extra_kwargs["year"] = spec.year
-            if spec.filter:
-                extra_kwargs["filter"] = spec.filter
+            extra_kwargs = spec.opts.to_search_kwargs()
+            extra_kwargs.pop("limit", None)
+            extra_kwargs.pop("timeout", None)
             result = searcher(
                 spec.query,
                 list(spec.sources),
@@ -254,6 +278,8 @@ def run_batch(
                 status = "partial"
             elif result.errors:
                 status = "error"
+            elif not papers:
+                status = "empty"
             else:
                 status = "ok"
             entry.update(
@@ -300,76 +326,24 @@ def _validate_options(
     sort: Any = "relevance",
     min_citations: Any = None,
     filter_expr: Any = None,
-) -> dict[str, Any]:
-    if sources is None:
-        names = tuple(DEFAULT_SOURCES)
-    elif isinstance(sources, str):
-        names = tuple(part.strip() for part in sources.split(","))
-    else:
-        try:
-            raw_names = tuple(sources)
-        except TypeError as exc:
-            raise BatchInputError("sources must be a comma-separated string or an array") from exc
-        if any(not isinstance(name, str) for name in raw_names):
-            raise BatchInputError("every source must be a string")
-        names = tuple(name.strip() for name in raw_names)
-    if not names or any(not name for name in names):
-        raise BatchInputError("sources must contain at least one non-empty source name")
-    if len(set(names)) != len(names):
-        raise BatchInputError("sources must not contain duplicates")
-    unknown = [name for name in names if name not in SOURCES]
-    if unknown:
-        raise BatchInputError(f"unknown source(s): {', '.join(unknown)}")
-
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        raise BatchInputError("limit must be a positive integer")
+    merge_fuzzy: Any = False,
+) -> SearchOptions:
     try:
-        parsed_year = parse_year_range(year)
+        return validate_search_options(
+            sources=sources,
+            limit=limit,
+            year=year,
+            timeout=timeout,
+            sort=sort,
+            min_citations=min_citations,
+            filter_expr=filter_expr,
+            merge_fuzzy=merge_fuzzy,
+        )
     except ValueError as exc:
         raise BatchInputError(str(exc)) from exc
-    normalized_year: Optional[int | str] = (
-        parsed_year.canonical if parsed_year is not None else None
-    )
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise BatchInputError("timeout must be a positive finite number")
-    normalized_timeout = float(timeout)
-    if not math.isfinite(normalized_timeout) or normalized_timeout <= 0:
-        raise BatchInputError("timeout must be a positive finite number")
-
-    if not isinstance(sort, str) or sort not in SORT_CHOICES:
-        raise BatchInputError(
-            f"sort must be one of: {', '.join(SORT_CHOICES)}"
-        )
-    if min_citations is not None and (
-        isinstance(min_citations, bool)
-        or not isinstance(min_citations, int)
-        or min_citations < 0
-    ):
-        raise BatchInputError("min_citations must be a non-negative integer")
-
-    cleaned_filter = ""
-    if filter_expr is not None:
-        try:
-            cleaned_filter = validate_source_filter(names, filter_expr)
-        except ValueError as exc:
-            raise BatchInputError(str(exc)) from exc
-
-    opts: dict[str, Any] = {
-        "sources": list(names),
-        "limit": limit,
-        "year": normalized_year,
-        "timeout": normalized_timeout,
-    }
-    if sort != "relevance":
-        opts["sort"] = sort
-    if min_citations is not None:
-        opts["min_citations"] = min_citations
-    if cleaned_filter:
-        opts["filter"] = cleaned_filter
-    return opts
 
 
-def _parse_query(raw: Any, position: int, defaults: dict[str, Any]) -> _QuerySpec:
+def _parse_query(raw: Any, position: int, defaults: SearchOptions) -> _QuerySpec:
     if isinstance(raw, str):
         item: dict[str, Any] = {"query": raw}
     elif isinstance(raw, dict):
@@ -384,6 +358,7 @@ def _parse_query(raw: Any, position: int, defaults: dict[str, Any]) -> _QuerySpe
             "sort",
             "min_citations",
             "filter",
+            "merge_fuzzy",
         }
         unknown = sorted(set(item) - allowed)
         if unknown:
@@ -400,24 +375,19 @@ def _parse_query(raw: Any, position: int, defaults: dict[str, Any]) -> _QuerySpe
     if not isinstance(identifier, str) or not identifier.strip():
         raise BatchInputError(f"query {position} must have a non-empty string id")
     options = _validate_options(
-        sources=item.get("sources", defaults["sources"]),
-        limit=item.get("limit", defaults["limit"]),
+        sources=item.get("sources", defaults.sources),
+        limit=item.get("limit", defaults.limit),
         year=item.get("year"),
-        timeout=item.get("timeout", defaults["timeout"]),
-        sort=item.get("sort", defaults.get("sort", "relevance")),
-        min_citations=item.get("min_citations", defaults.get("min_citations")),
+        timeout=item.get("timeout", defaults.timeout),
+        sort=item.get("sort", defaults.sort),
+        min_citations=item.get("min_citations", defaults.min_citations),
         filter_expr=item.get("filter"),
+        merge_fuzzy=item.get("merge_fuzzy", defaults.merge_fuzzy),
     )
     return _QuerySpec(
         identifier=identifier.strip(),
         query=query.strip(),
-        sources=tuple(options["sources"]),
-        limit=options["limit"],
-        year=options["year"],
-        timeout=options["timeout"],
-        sort=options.get("sort", "relevance"),
-        min_citations=options.get("min_citations"),
-        filter=options.get("filter", ""),
+        opts=options,
     )
 
 
@@ -470,6 +440,7 @@ def _matching_success(
     spec: _QuerySpec,
     *,
     now: Optional[float] = None,
+    trust_empty: bool = False,
 ) -> Optional[dict[str, Any]]:
     if not isinstance(item, dict):
         return None
@@ -478,7 +449,7 @@ def _matching_success(
     papers = item.get("papers")
     errors = item.get("errors")
     if (
-        status not in {"ok", "partial", "cached"}
+        status not in {"ok", "empty", "partial", "cached"}
         or item.get("query") != spec.query
         or not isinstance(item_options, dict)
         or _strip_timeout(item_options) != _strip_timeout(spec.options)
@@ -489,11 +460,15 @@ def _matching_success(
         or item.get("error") is not None
     ):
         return None
-    if status == "ok" and errors:
+    if status in {"ok", "empty"} and errors:
+        return None
+    if status == "empty" and not trust_empty:
         return None
     if status == "partial" and not papers:
         return None
     if status == "cached" and errors and not papers:
+        return None
+    if status == "cached" and not papers and not trust_empty:
         return None
     # A partial result (including one already promoted to 'cached' on an earlier
     # resume) only stays valid inside its retry_after window; transient partial
@@ -529,7 +504,7 @@ def entry_index(document: dict[str, Any], identifier: str) -> int:
 
 def _refresh_summary(document: dict[str, Any]) -> None:
     queries = document["queries"]
-    counts = {status: 0 for status in ("pending", "ok", "partial", "error", "cached")}
+    counts = {status: 0 for status in ("pending", "ok", "empty", "partial", "error", "cached")}
     for entry in queries:
         counts[entry["status"]] += 1
     failed = counts["error"]
@@ -541,30 +516,27 @@ def _refresh_summary(document: dict[str, Any]) -> None:
         "total": len(queries),
         **counts,
         "failed": failed,
-        "completed": counts["ok"] + counts["partial"] + counts["error"] + counts["cached"],
+        "completed": (
+            counts["ok"]
+            + counts["empty"]
+            + counts["partial"]
+            + counts["error"]
+            + counts["cached"]
+        ),
         "papers": sum(len(entry["papers"]) for entry in queries),
         "source_errors": sum(len(entry["errors"]) for entry in queries),
     }
 
 
 def _atomic_save(path: Path, document: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, staging = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    atomic_write_json(
+        path,
+        document,
+        allow_nan=False,
+        trailing_newline=True,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
     )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(document, handle, indent=2, ensure_ascii=False, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(staging, path)
-    except BaseException:
-        try:
-            os.unlink(staging)
-        except OSError:
-            pass
-        raise
 
 
 __all__ = [

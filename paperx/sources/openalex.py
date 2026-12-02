@@ -26,13 +26,13 @@ and the naive version crashed on any work without an author or an OA location.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any, Optional
 from urllib.parse import quote
 
 from .. import __version__
+from ..core.dates import parse_publication_date
 from ..core.ids import extract_doi, is_arxiv_doi, parse_arxiv, parse_arxiv_doi
-from ..core.model import Paper
+from ..core.model import BiblioMeta, ExternalIds, Paper
 from .base import BaseSource, get_env, parse_year_range
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,7 @@ class OpenAlexSearcher(BaseSource):
     name = "openalex"
     BASE_URL = "https://api.openalex.org/works"
     ACCEPT = "application/json"
+    KEY_OPTIONAL = True
     MAX_PER_PAGE = 100
 
     def __init__(
@@ -174,17 +175,10 @@ class OpenAlexSearcher(BaseSource):
         if not pdf_url and open_access.get("is_oa"):
             pdf_url = open_access.get("oa_url") or ""
 
-        published_date = None
-        pub_date_str = item.get("publication_date")
-        if pub_date_str:
-            try:
-                published_date = datetime.strptime(pub_date_str, "%Y-%m-%d")
-            except (TypeError, ValueError):
-                published_date = None
-        if published_date is None:
-            pub_year = item.get("publication_year")
-            if isinstance(pub_year, int) and not isinstance(pub_year, bool) and 1 <= pub_year <= 9999:
-                published_date = datetime(pub_year, 1, 1)
+        published_date, published_date_str = parse_publication_date(
+            item.get("publication_date"),
+            year_hint=item.get("publication_year"),
+        )
 
         concepts = [
             concept.get("display_name")
@@ -299,37 +293,16 @@ class OpenAlexSearcher(BaseSource):
         if published_doi and (not doi or is_arxiv_doi(doi)):
             doi = published_doi
 
-        extra: dict[str, Any] = {
-            "is_oa": bool(open_access.get("is_oa")),
-            "pdf_is_direct": pdf_is_direct,
-            "openalex_id": paper_id,
-        }
-        if pub_type:
-            extra["pub_type"] = pub_type
-        if work_type:
-            extra["work_type"] = work_type
-        if type_crossref:
-            extra["type_crossref"] = type_crossref
-        if effective_source_type:
-            extra["venue_type"] = effective_source_type
+        extra: dict[str, Any] = {}
         if primary_version:
             extra["version"] = primary_version
-        if primary_source_name:
-            extra["primary_source"] = primary_source_name
-        if volume:
-            extra["volume"] = volume
-        if issue:
-            extra["issue"] = issue
-        if pages:
-            extra["pages"] = pages
-        if publisher:
-            extra["publisher"] = publisher
-        if arxiv_stem:
-            extra["arxiv_id"] = arxiv_stem
-        if published_doi:
-            extra["published_doi"] = published_doi
-        if published_venue:
-            extra["published_venue"] = published_venue
+
+        raw_ref_count = item.get("referenced_works_count")
+        reference_count = (
+            max(0, raw_ref_count)
+            if isinstance(raw_ref_count, int) and not isinstance(raw_ref_count, bool)
+            else None
+        )
 
         return Paper(
             paper_id=paper_id,
@@ -349,9 +322,27 @@ class OpenAlexSearcher(BaseSource):
                 for ref in (item.get("referenced_works") or [])
                 if isinstance(ref, str) and _work_id(ref)
             ],
-            # OpenAlex's own openness verdict stays separate from pdf_url: a
-            # work can be open access while its only indexed link is a landing
-            # page, and the fetch layer must not treat that as a PDF.
+            reference_count=reference_count,
+            pdf_is_direct=pdf_is_direct,
+            is_open_access=bool(open_access.get("is_oa")),
+            biblio=BiblioMeta(
+                published_date_str=published_date_str,
+                pub_type=pub_type,
+                work_type=work_type,
+                crossref_type=type_crossref,
+                venue_type=effective_source_type,
+                primary_source=primary_source_name,
+                volume=volume,
+                issue=issue,
+                pages=pages,
+                publisher=publisher,
+                published_doi=published_doi,
+                published_venue=published_venue,
+            ),
+            external_ids=ExternalIds(
+                arxiv_id=arxiv_stem,
+                openalex_id=paper_id,
+            ),
             extra=extra,
         )
 
@@ -374,7 +365,7 @@ class OpenAlexSearcher(BaseSource):
         response = self._get_retrying(url, params=params or None)
         if response.status_code == 404:
             return None
-        response.raise_for_status()
+        self._raise_for_status(response)
         return self._parse_work(response.json())
 
     # -- citation graph ---------------------------------------------------
@@ -410,9 +401,9 @@ class OpenAlexSearcher(BaseSource):
         Raises:
             requests.RequestException: on transport failure or non-2xx.
         """
-        wanted = max(1, int(limit))
+        wanted = self._clamp_limit(limit, self.MAX_PER_PAGE)
         params: dict[str, Any] = {
-            "per_page": min(wanted, self.MAX_PER_PAGE),
+            "per_page": wanted,
         }
         if (query or "").strip():
             params["search"] = query
