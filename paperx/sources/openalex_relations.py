@@ -39,7 +39,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests
 
-from ..core.http import QuotaExhausted, classify_rate_limit, classify_source_error
+from ..core.http import QuotaExhausted, SourceCooldown, classify_rate_limit, classify_source_error
 
 
 class OpenAlexRelationError(RuntimeError):
@@ -139,6 +139,8 @@ class _Budget:
                 )
             except QuotaExhausted as exc:
                 raise OpenAlexRelationError(f"OpenAlex {exc}", kind="quota") from exc
+            except SourceCooldown as exc:
+                raise OpenAlexRelationError(f"OpenAlex {exc}", kind="http_4xx") from exc
             except requests.RequestException as exc:
                 kind = str(classify_source_error(exc).get("kind") or "network")
                 raise OpenAlexRelationError(
@@ -176,6 +178,9 @@ class _Budget:
                             record(quota)
                         raise OpenAlexRelationError(f"OpenAlex {quota}", kind="quota")
                 if response.status_code != 200:
+                    record_failure = getattr(searcher, "_record_http_failure", None)
+                    if callable(record_failure):
+                        record_failure(response.status_code)
                     # Never echo response bodies or URLs: they can carry a key.
                     http_kind = (
                         "http_4xx"
@@ -189,6 +194,9 @@ class _Budget:
                         "check API access, key, or rate/request budget",
                         kind=http_kind,
                     )
+                record_success = getattr(searcher, "_record_http_success", None)
+                if callable(record_success):
+                    record_success()
                 try:
                     data = response.json()
                 except ValueError as exc:

@@ -78,6 +78,7 @@ class OpenReviewSearcher(BaseSource):
         except requests.RequestException:
             raise OpenReviewError("OpenReview network request failed") from None
         if response.status_code in {401, 403}:
+            self._record_http_failure(response.status_code)
             body = getattr(response, "text", "") or ""
             if "ChallengeRequiredError" in body:
                 raise OpenReviewError(

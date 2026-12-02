@@ -1,8 +1,9 @@
-"""Persistent per-source quota cooldown cache under PAPERX_HOME.
+"""Persistent per-source cooldown cache under PAPERX_HOME.
 
-Only server-evidenced quota exhaustions (X-RateLimit-Reset or a long
-Retry-After, surfaced as QuotaExhausted) are recorded here -- transient 429s,
-timeouts and network errors are never cached.
+Tracks both server-evidenced quota exhaustions (X-RateLimit-Reset or a long
+Retry-After, surfaced as QuotaExhausted) and repeated local access rejections
+(HTTP 401/403/406) so a blocked source enters a short cooldown instead of
+hammering the upstream endpoint on every command.
 """
 
 from __future__ import annotations
@@ -23,6 +24,11 @@ QUOTA_FILENAME = "quota.json"
 #: Safety cap so a malformed or unexpected server reset header can never
 #: disable a source for longer than one day.
 MAX_QUOTA_TTL_SECONDS = 86400.0
+#: Repeated access rejections (401/403/406) enter a short cooldown so callers
+#: do not keep hammering a rejecting endpoint.
+HTTP_4XX_FAILURE_THRESHOLD = 2
+HTTP_4XX_WINDOW_SECONDS = 900.0
+HTTP_4XX_COOLDOWN_SECONDS = 600.0
 
 _CACHE_LOCK = threading.Lock()
 
@@ -106,8 +112,42 @@ class QuotaCache:
                 pass
             raise
 
-    def active(self, source: str, *, scope: str = "") -> Optional[tuple[float, str]]:
-        """Return ``(remaining_seconds, reason)`` if ``source`` is in cooldown."""
+    @staticmethod
+    def _active_remaining(entry: dict[str, Any], now: float) -> Optional[float]:
+        until = entry.get("until")
+        if isinstance(until, bool) or not isinstance(until, (int, float)):
+            return None
+        remaining = float(until) - now
+        if not math.isfinite(remaining) or remaining <= 0:
+            return None
+        return remaining
+
+    @classmethod
+    def _prune_entries(
+        cls,
+        data: dict[str, dict[str, Any]],
+        now: float,
+        *,
+        window_seconds: float = HTTP_4XX_WINDOW_SECONDS,
+    ) -> dict[str, dict[str, Any]]:
+        cleaned: dict[str, dict[str, Any]] = {}
+        for key, value in data.items():
+            if cls._active_remaining(value, now) is not None:
+                cleaned[key] = value
+                continue
+            if value.get("kind") == "http_4xx" and value.get("until") is None:
+                last = value.get("last_failure_at")
+                if (
+                    not isinstance(last, bool)
+                    and isinstance(last, (int, float))
+                    and math.isfinite(float(last))
+                    and float(last) + window_seconds > now
+                ):
+                    cleaned[key] = value
+        return cleaned
+
+    def active_cooldown(self, source: str, *, scope: str = "") -> Optional[dict[str, Any]]:
+        """Return active cooldown metadata for ``source``, or None."""
         with _CACHE_LOCK:
             data = self._read()
         entry = data.get(source)
@@ -115,13 +155,35 @@ class QuotaCache:
             return None
         if scope and str(entry.get("scope") or "") != scope:
             return None
-        until = entry.get("until")
-        if isinstance(until, bool) or not isinstance(until, (int, float)):
+        remaining = self._active_remaining(entry, self._clock())
+        if remaining is None:
             return None
-        remaining = float(until) - self._clock()
-        if not math.isfinite(remaining) or remaining <= 0:
+        raw_status = entry.get("status_code")
+        status_code = (
+            int(raw_status)
+            if not isinstance(raw_status, bool) and isinstance(raw_status, int)
+            else None
+        )
+        raw_failures = entry.get("failures")
+        failures = (
+            int(raw_failures)
+            if not isinstance(raw_failures, bool) and isinstance(raw_failures, int)
+            else 0
+        )
+        return {
+            "kind": str(entry.get("kind") or "quota"),
+            "remaining": remaining,
+            "reason": str(entry.get("reason") or "quota exhausted"),
+            "status_code": status_code,
+            "failures": failures,
+        }
+
+    def active(self, source: str, *, scope: str = "") -> Optional[tuple[float, str]]:
+        """Return ``(remaining_seconds, reason)`` if ``source`` is in cooldown."""
+        info = self.active_cooldown(source, scope=scope)
+        if info is None:
             return None
-        return remaining, str(entry.get("reason") or "quota exhausted")
+        return float(info["remaining"]), str(info["reason"])
 
     def record(
         self,
@@ -144,19 +206,91 @@ class QuotaCache:
         now = self._clock()
         with _CACHE_LOCK:
             data = self._read()
-            cleaned = {
-                k: v
-                for k, v in data.items()
-                if isinstance(v.get("until"), (int, float))
-                and not isinstance(v.get("until"), bool)
-                and float(v["until"]) > now
-            }
+            cleaned = self._prune_entries(data, now)
             cleaned[source] = {
+                "kind": "quota",
                 "until": round(now + ttl, 3),
                 "reason": reason,
                 "scope": scope,
             }
             self._write(cleaned)
+
+    def record_http_failure(
+        self,
+        source: str,
+        status_code: int,
+        *,
+        threshold: int = HTTP_4XX_FAILURE_THRESHOLD,
+        window_seconds: float = HTTP_4XX_WINDOW_SECONDS,
+        cooldown_seconds: float = HTTP_4XX_COOLDOWN_SECONDS,
+        reason: str = "",
+        scope: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Record a 4xx rejection and activate a short cooldown after ``threshold`` hits."""
+        now = self._clock()
+        with _CACHE_LOCK:
+            data = self._read()
+            existing = data.get(source)
+            if (
+                isinstance(existing, dict)
+                and existing.get("kind", "quota") == "quota"
+                and self._active_remaining(existing, now) is not None
+                and (not scope or str(existing.get("scope") or "") == scope)
+            ):
+                return None
+
+            cleaned = self._prune_entries(data, now, window_seconds=window_seconds)
+            failures = 1
+            if (
+                isinstance(existing, dict)
+                and existing.get("kind") == "http_4xx"
+                and (not scope or str(existing.get("scope") or "") == scope)
+            ):
+                if existing.get("until") is None:
+                    last = existing.get("last_failure_at")
+                    if (
+                        not isinstance(last, bool)
+                        and isinstance(last, (int, float))
+                        and math.isfinite(float(last))
+                        and float(last) + window_seconds > now
+                    ):
+                        prev_failures = existing.get("failures")
+                        if not isinstance(prev_failures, bool) and isinstance(prev_failures, int):
+                            failures = prev_failures + 1
+                elif self._active_remaining(existing, now) is not None:
+                    prev_failures = existing.get("failures")
+                    if not isinstance(prev_failures, bool) and isinstance(prev_failures, int):
+                        failures = prev_failures + 1
+
+            entry: dict[str, Any] = {
+                "kind": "http_4xx",
+                "status_code": int(status_code),
+                "failures": failures,
+                "last_failure_at": round(now, 3),
+                "scope": scope,
+            }
+            if failures >= max(1, int(threshold)):
+                ttl = min(max(1.0, float(cooldown_seconds)), MAX_QUOTA_TTL_SECONDS)
+                entry["until"] = round(now + ttl, 3)
+                entry["reason"] = reason or f"HTTP {status_code} repeated {failures} times"
+            cleaned[source] = entry
+            self._write(cleaned)
+            return dict(entry)
+
+    def record_http_success(self, source: str, *, scope: str = "") -> bool:
+        """Clear any recorded 4xx rejection streak/cooldown for ``source``."""
+        with _CACHE_LOCK:
+            if not self.path.is_file():
+                return False
+            data = self._read()
+            entry = data.get(source)
+            if not isinstance(entry, dict) or entry.get("kind") != "http_4xx":
+                return False
+            if scope and str(entry.get("scope") or "") != scope:
+                return False
+            del data[source]
+            self._write(data)
+            return True
 
     def clear(self, source: Optional[str] = None) -> bool:
         """Clear one source's cached quota cooldown, or the entire cache."""
@@ -179,6 +313,9 @@ class QuotaCache:
 
 
 __all__ = [
+    "HTTP_4XX_COOLDOWN_SECONDS",
+    "HTTP_4XX_FAILURE_THRESHOLD",
+    "HTTP_4XX_WINDOW_SECONDS",
     "MAX_QUOTA_TTL_SECONDS",
     "QUOTA_FILENAME",
     "QuotaCache",

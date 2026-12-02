@@ -46,6 +46,25 @@ class QuotaExhausted(Exception):
         self.skipped = skipped
 
 
+class SourceCooldown(Exception):
+    """Repeated access rejections triggered a short local cooldown."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        retry_after: Optional[float] = None,
+        failures: int = 0,
+        skipped: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.failures = failures
+        self.skipped = skipped
+
+
 def retry_after(response: Any) -> Optional[float]:
     """Parse a Retry-After header, if the server sent a sane one.
 
@@ -151,6 +170,14 @@ def classify_source_error(
             entry["skipped"] = True
         return entry
 
+    if isinstance(exc, SourceCooldown):
+        entry = {"kind": "http_4xx", "message": text}
+        if exc.retry_after is not None and exc.retry_after > 0:
+            entry["retry_after"] = int(round(exc.retry_after))
+        if getattr(exc, "skipped", False):
+            entry["skipped"] = True
+        return entry
+
     if exc is not None:
         resp = getattr(exc, "response", None)
         status_code = getattr(resp, "status_code", None)
@@ -232,6 +259,7 @@ def status_map_from_errors(errors: dict[str, str]) -> dict[str, dict[str, Any]]:
 __all__ = [
     "LONG_RETRY_AFTER",
     "QuotaExhausted",
+    "SourceCooldown",
     "classify_rate_limit",
     "classify_source_error",
     "extract_error_detail",

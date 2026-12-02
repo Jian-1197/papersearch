@@ -527,9 +527,13 @@ def _format_unavailable_reason(info: dict[str, Any], raw_reason: str) -> str:
         return "network error"
     if kind in {"http_4xx", "http_5xx"}:
         match = _HTTP_STATUS_MSG_RE.search(str(info.get("message") or raw_reason))
-        if match:
-            return f"HTTP {match.group(1)}"
-        return "http error"
+        status_label = f"HTTP {match.group(1)}" if match else "http error"
+        if kind == "http_4xx" and info.get("skipped"):
+            wait = info.get("retry_after")
+            if isinstance(wait, (int, float)) and wait > 0:
+                return f"{status_label}, cooling down {_format_short_wait(wait)}"
+            return f"{status_label}, cooling down"
+        return status_label
     return "failed"
 
 

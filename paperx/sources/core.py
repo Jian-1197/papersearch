@@ -186,6 +186,7 @@ class CORESearcher(BaseSource):
                         self.session.headers["Authorization"] = rejected
 
             self._raise_for_status(response)
+            self._record_http_success()
             return response.json()
 
         if self._is_cancelled():

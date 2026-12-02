@@ -31,7 +31,7 @@ import requests
 
 from .. import __version__
 from ..core.env import get_env
-from ..core.http import QuotaExhausted, classify_rate_limit, extract_error_detail, retry_after
+from ..core.http import QuotaExhausted, SourceCooldown, classify_rate_limit, extract_error_detail, retry_after
 from ..core.model import Paper
 from ..core.quota import QuotaCache, format_quota_wait, scope_fingerprint
 from ..core.ratelimit import (
@@ -110,6 +110,7 @@ class BaseSource:
     #: way; CORE overrides because it also has a key-fallback branch.
     MAX_ATTEMPTS: int = 3
     RETRYABLE_STATUS_CODES: frozenset[int] = frozenset((429, 500, 502, 503, 504))
+    COOLDOWN_4XX_STATUSES: frozenset[int] = frozenset((401, 403, 406))
     BACKOFF_INITIAL: float = 1.0
     BACKOFF_MAXIMUM: float = 8.0
     #: Downward jitter fraction for retry delays (0.2 = -20% .. 0).  Without
@@ -213,10 +214,22 @@ class BaseSource:
     def _raise_if_quota_cached(self) -> None:
         if self._quota_cache is None or not self.name:
             return
-        active = self._quota_cache.active(self.name, scope=self._quota_scope())
+        active = self._quota_cache.active_cooldown(self.name, scope=self._quota_scope())
         if active is None:
             return
-        remaining, _reason = active
+        remaining = float(active["remaining"])
+        if active.get("kind") == "http_4xx":
+            status_code = active.get("status_code")
+            failures = int(active.get("failures") or 0)
+            status_label = f"HTTP {status_code}" if status_code else "HTTP 4xx"
+            raise SourceCooldown(
+                f"skipped: {status_label} repeated {failures} times; "
+                f"cooling down for {format_quota_wait(remaining)}",
+                status_code=status_code,
+                retry_after=remaining,
+                failures=failures,
+                skipped=True,
+            )
         raise QuotaExhausted(
             f"skipped: quota resets in {format_quota_wait(remaining)}",
             reset_in=remaining,
@@ -232,6 +245,23 @@ class BaseSource:
             reason=str(quota),
             scope=self._quota_scope(),
         )
+
+    def _record_http_failure(self, status_code: int, *, reason: str = "") -> None:
+        if self._quota_cache is None or not self.name:
+            return
+        if status_code not in self.COOLDOWN_4XX_STATUSES:
+            return
+        self._quota_cache.record_http_failure(
+            self.name,
+            status_code,
+            reason=reason,
+            scope=self._quota_scope(),
+        )
+
+    def _record_http_success(self) -> None:
+        if self._quota_cache is None or not self.name:
+            return
+        self._quota_cache.record_http_success(self.name, scope=self._quota_scope())
 
     # -- request path -----------------------------------------------------
 
@@ -346,6 +376,8 @@ class BaseSource:
                     ):
                         break
                     continue
+            if 200 <= response.status_code < 400:
+                self._record_http_success()
             return response
 
         if last_error is not None:
@@ -372,6 +404,7 @@ class BaseSource:
         """Raise HTTPError, surfacing readable upstream details on HTTP 400."""
         if response.status_code < 400:
             return
+        self._record_http_failure(response.status_code)
         if response.status_code == 400:
             detail = extract_error_detail(response)
             if detail:

@@ -23,7 +23,7 @@ from paperx.core.http import (
     quota_reset,
     retry_after,
 )
-from paperx.core.quota import MAX_QUOTA_TTL_SECONDS, QuotaCache
+from paperx.core.quota import HTTP_4XX_COOLDOWN_SECONDS, MAX_QUOTA_TTL_SECONDS, QuotaCache
 from paperx.core.ratelimit import RateLimiterRegistry, backoff_delay, default_registry
 
 
@@ -362,6 +362,110 @@ class TestSourceErrorClassificationAndQuotaCache:
         with pytest.raises(OpenAlexRelationError) as exc_429:
             related_works(oa_429, "10.1234/quota", "cites")
         assert exc_429.value.kind == "quota"
+
+    def test_repeated_403_triggers_short_cooldown_and_recovers(self, tmp_path: Path, monkeypatch):
+        from paperx.cli.app import _format_unavailable_reason
+        from paperx.sources import search_all_sync
+        from paperx.sources.arxiv import ArxivSearcher
+
+        now = [1000.0]
+        cache = QuotaCache(tmp_path / "quota.json", clock=lambda: now[0])
+        atom_ok = b"""<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/1706.03762v7</id>
+    <title>Attention Is All You Need</title>
+    <summary>Abstract</summary>
+    <published>2017-06-12T00:00:00Z</published>
+    <updated>2017-06-12T00:00:00Z</updated>
+    <author><name>Ashish Vaswani</name></author>
+    <category term="cs.CL"/>
+  </entry>
+</feed>"""
+
+        def _make_arxiv(responses: list[Any]) -> ArxivSearcher:
+            src = ArxivSearcher(registry=_zero_registry(), session=FakeSession(responses))
+            src.sleep = lambda _s: None
+            src._quota_cache = cache
+            return src
+
+        # Failure #1 and #2 hit network; failure #2 activates the 10-minute cooldown.
+        s1 = FakeSession([FakeResponse(403)])
+        ax1 = ArxivSearcher(registry=_zero_registry(), session=s1)
+        ax1._quota_cache = cache
+        with pytest.raises(requests.HTTPError) as err1:
+            ax1.search("quantum", limit=1)
+        assert err1.value.response.status_code == 403
+        assert len(s1.calls) == 1
+        assert cache.active_cooldown("arxiv", scope=ax1._quota_scope()) is None
+
+        s2 = FakeSession([FakeResponse(403)])
+        ax2 = ArxivSearcher(registry=_zero_registry(), session=s2)
+        ax2._quota_cache = cache
+        with pytest.raises(requests.HTTPError):
+            ax2.search("quantum", limit=1)
+        assert len(s2.calls) == 1
+        assert cache.active_cooldown("arxiv", scope=ax2._quota_scope()) is not None
+
+        # Call #3 inside cooldown must not touch the network.
+        s3 = FakeSession([])
+        ax3 = ArxivSearcher(registry=_zero_registry(), session=s3)
+        ax3._quota_cache = cache
+        res = search_all_sync("quantum", [ax3])
+        assert s3.calls == []
+        assert res.errors["arxiv"] == "skipped: HTTP 403 repeated 2 times; cooling down for 10m"
+        assert res.source_status["arxiv"] == {
+            "kind": "http_4xx",
+            "message": "skipped: HTTP 403 repeated 2 times; cooling down for 10m",
+            "retry_after": int(HTTP_4XX_COOLDOWN_SECONDS),
+            "skipped": True,
+        }
+        assert (
+            _format_unavailable_reason(res.source_status["arxiv"], res.errors["arxiv"])
+            == "HTTP 403, cooling down ~10m"
+        )
+
+        # Once expired, a successful response clears the cooldown state.
+        now[0] += HTTP_4XX_COOLDOWN_SECONDS + 1.0
+        ax4 = _make_arxiv([FakeResponse(200, body=atom_ok)])
+        papers = ax4.search("all:attention", limit=1)
+        assert len(papers) == 1
+        assert cache.active_cooldown("arxiv", scope=ax4._quota_scope()) is None
+        assert not (tmp_path / "quota.json").exists()
+
+    def test_http_400_does_not_cooldown_and_quota_record_keeps_4xx_streak(self, tmp_path: Path):
+        from paperx.sources.arxiv import ArxivSearcher
+
+        now = [2000.0]
+        cache = QuotaCache(tmp_path / "quota.json", clock=lambda: now[0])
+
+        # HTTP 400 is a query error, not a host block: must never lock out the source.
+        for _ in range(3):
+            sess = FakeSession([FakeResponse(400)])
+            ax = ArxivSearcher(registry=_zero_registry(), session=sess)
+            ax._quota_cache = cache
+            with pytest.raises(requests.HTTPError):
+                ax.search("all:badquery", limit=1)
+            assert len(sess.calls) == 1
+
+        # One 403 builds streak=1; recording another source's quota keeps that streak intact.
+        ax_403 = ArxivSearcher(registry=_zero_registry(), session=FakeSession([FakeResponse(403)]))
+        ax_403._quota_cache = cache
+        with pytest.raises(requests.HTTPError):
+            ax_403.search("quantum", limit=1)
+        cache.record("openalex", 3600.0, reason="quota exhausted")
+        assert cache._read()["arxiv"]["failures"] == 1
+
+        # Second 403 immediately activates cooldown because streak=1 was preserved.
+        ax_403_2 = ArxivSearcher(registry=_zero_registry(), session=FakeSession([FakeResponse(403)]))
+        ax_403_2._quota_cache = cache
+        with pytest.raises(requests.HTTPError):
+            ax_403_2.search("quantum", limit=1)
+        assert cache.active_cooldown("arxiv", scope=ax_403_2._quota_scope()) is not None
+
+        # Clearing arxiv cooldown leaves openalex quota untouched.
+        assert cache.clear("arxiv") is True
+        assert cache.active("openalex") is not None
 
 
 def _zero_registry() -> RateLimiterRegistry:

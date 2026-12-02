@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
-from .http import QuotaExhausted, classify_source_error
+from .http import QuotaExhausted, SourceCooldown, classify_source_error
 
 FAILURE_KINDS = frozenset({"quota", "timeout", "network", "http_4xx", "http_5xx", "unknown"})
 RECOVERABLE_KINDS = frozenset({"quota", "timeout", "network", "http_5xx"})
@@ -81,7 +81,7 @@ class SourceHealth:
     ) -> "SourceHealth":
         text = message
         if not text and exc is not None:
-            if isinstance(exc, QuotaExhausted) and getattr(exc, "skipped", False):
+            if isinstance(exc, (QuotaExhausted, SourceCooldown)) and getattr(exc, "skipped", False):
                 text = str(exc)
             else:
                 text = f"{type(exc).__name__}: {exc}"

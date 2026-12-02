@@ -198,6 +198,7 @@ class ArxivSearcher(BaseSource):
         response: requests.Response | None = None
         last_error: Optional[Exception] = None
         saw_unusable_406 = False
+        last_406_response: requests.Response | None = None
 
         for attempt in range(self.MAX_ATTEMPTS):
             if self._is_cancelled():
@@ -218,6 +219,7 @@ class ArxivSearcher(BaseSource):
 
             if response.status_code == 200:
                 if not self._is_soft_rate_limit(response):
+                    self._record_http_success()
                     return response
                 if attempt < self.MAX_ATTEMPTS - 1:
                     if not self._sleep_with_budget((attempt + 1) * self.SOFT_LIMIT_DELAY):
@@ -230,8 +232,10 @@ class ArxivSearcher(BaseSource):
 
             if response.status_code == 406:
                 if self._is_usable_406_feed(response):
+                    self._record_http_success()
                     return response
                 saw_unusable_406 = True
+                last_406_response = response
                 if attempt < self.MAX_ATTEMPTS - 1:
                     if not self._sleep_with_budget((attempt + 1) * self.RETRY_DELAY):
                         break
@@ -248,16 +252,19 @@ class ArxivSearcher(BaseSource):
                         break
                     continue
                 if response.status_code == 429:
-                    raise requests.RequestException(
+                    raise requests.HTTPError(
                         "arxiv rate-limited: HTTP 429 persisted "
-                        f"across {self.MAX_ATTEMPTS} attempts"
+                        f"across {self.MAX_ATTEMPTS} attempts",
+                        response=response,
                     )
             break
 
         if saw_unusable_406:
-            raise requests.RequestException(
+            self._record_http_failure(406)
+            raise requests.HTTPError(
                 "arxiv search failed: HTTP 406 without a usable arXiv Atom feed; "
-                f"no successful response within {self.MAX_ATTEMPTS} attempts"
+                f"no successful response within {self.MAX_ATTEMPTS} attempts",
+                response=response or last_406_response,
             )
         if response is None:
             if self._is_cancelled():
@@ -265,8 +272,10 @@ class ArxivSearcher(BaseSource):
             raise requests.RequestException(
                 f"arxiv search failed: no response after {self.MAX_ATTEMPTS} attempts"
             ) from last_error
-        raise requests.RequestException(
-            f"arxiv search failed: HTTP {response.status_code}"
+        self._record_http_failure(response.status_code)
+        raise requests.HTTPError(
+            f"arxiv search failed: HTTP {response.status_code}",
+            response=response,
         )
 
     @staticmethod
