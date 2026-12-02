@@ -21,3 +21,6 @@ pytest-of-*/
 # Local archived round notes, fix plans, and handoffs.
 archive/
 
+# Default PNG outputs written by `paperx tex --render` in cwd.
+figure-*.png
+
