@@ -297,7 +297,7 @@ def _add_graph(subparsers, parent) -> None:
 
 def _add_watch(subparsers, parent) -> None:
     parser = subparsers.add_parser("watch", help="save a topic and check it later", parents=[parent])
-    actions = parser.add_subparsers(dest="action", metavar="<action>")
+    actions = parser.add_subparsers(dest="action", metavar="<action>", required=True)
 
     add = actions.add_parser("add", help="save a topic", parents=[parent])
     add.add_argument("topic", help="search query to follow")
@@ -354,7 +354,7 @@ def _add_config(subparsers, parent) -> None:
 
 def _add_store(subparsers, parent) -> None:
     parser = subparsers.add_parser("store", help="inspect or clean the artifact store", parents=[parent])
-    actions = parser.add_subparsers(dest="action", metavar="<action>")
+    actions = parser.add_subparsers(dest="action", metavar="<action>", required=True)
     actions.add_parser("stats", help="show size and counts", parents=[parent])
     gc = actions.add_parser("gc", help="delete objects no index entry references", parents=[parent])
     gc.add_argument("-y", "--yes", action="store_true", help="actually delete (default: dry run)")

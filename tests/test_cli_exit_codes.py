@@ -672,6 +672,12 @@ class TestFetchTexHtmlWatchExitCodes:
         assert app.main(["watch", "check", "transformers", "--fail-on-source-error", "--json"]) == EXIT_PARTIAL
         capsys.readouterr()
 
+    @pytest.mark.parametrize("command", ["watch", "store", "config"])
+    def test_nested_action_subcommands_require_action_via_argparse(self, command: str, capsys):
+        assert app.main([command]) == EXIT_USAGE
+        captured = capsys.readouterr()
+        assert f"paperx {command}: error: the following arguments are required: <action>" in captured.err
+
     def test_batch_merge_fuzzy_flag_and_per_item_override(self, monkeypatch, tmp_path: Path, capsys):
         in_path = tmp_path / "queries.json"
         out_path = tmp_path / "out.json"
