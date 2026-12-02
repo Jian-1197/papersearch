@@ -8,11 +8,11 @@
 
 ## Features
 
-- **8 Concurrent Academic Sources + Merge-Enrich Deduplication**: `arxiv`, `openreview`, `acm`, `europepmc`, `openalex`, `crossref`, `core`, `zenodo`, collapsing cross-source duplicates while enriching published DOIs, venues, bibliographic fields, and citations.
+- **Role-Separated Multi-Source Search + Merge-Enrich Deduplication**: Defaults to 5 high-signal search connectors (`arxiv`, `openreview`, `europepmc`, `openalex`, `crossref`), while keeping `core` and `zenodo` as opt-in (`-s`) discovery sources (`core` also serves OA PDF fallback); merges cross-source duplicates and upgrades preprints with formal titles, authors, publication dates, DOIs, venues, biblio fields, and citations.
 - **Resumable Batch Search**: `paperx search-batch` runs JSON/JSONL query lists serially with atomic per-item checkpoints.
 - **OA Fallback & Verification**: Content-addressed (`sha256`) storage for PDF / LaTeX / HTML with OpenAIRE / CORE / Europe PMC / Unpaywall fallback, magic-byte validation, and title-similarity checks.
 - **Lossless arXiv Reading**: `tex` splices `\input` trees while keeping tables, equations, and citations intact (plus PyMuPDF PNG rendering for vector figures); `html` projects LaTeXML into Markdown with expanded rectangular tables.
-- **Standardized Citations, Citation Graph & Topic Watch**: BibTeX/RIS export (`cite`, upgrading arXiv preprints to published journal/conference versions by default with `--preprint` opt-out), 1-hop OpenAlex citation graphs (`graph`), and local topic tracking (`watch`).
+- **Authoritative ID & Zotero Resolution, Citation Graph & Topic Watch**: `resolve` upgrades preprints to formal published versions by default (`--preprint` opt-out), separates `published_doi` vs `preprint_doi`, and emits Zotero-validated structured metadata with cross-source verification warnings (supporting arXiv, DOI, OpenAlex, OpenReview, Zenodo, CORE, and PMID/PMCID), alongside 1-hop OpenAlex citation graphs (`graph`) and local topic tracking (`watch`).
 - **Unified Rate Limiting & 429 Handling**: Shared per-host gates across search and fetch, distinguishing transient throttling from quota exhaustion.
 
 ## Installation
@@ -56,7 +56,7 @@ Persist settings to `~/.paperx/config.json` with `paperx config set <key> <value
 |---|---|---|
 | `email` | `PAPERX_EMAIL` / `EMAIL` | **Recommended**: default contact email automatically reused by Unpaywall, Crossref, and OpenAlex when provider-specific emails are unset |
 | `unpaywall_email` | `UNPAYWALL_EMAIL` | Optional; Unpaywall-specific email overriding `email` |
-| `crossref_email` | `CROSSREF_EMAIL` | Optional; Crossref/ACM-specific email overriding `email` |
+| `crossref_email` | `CROSSREF_EMAIL` | Optional; Crossref-specific email overriding `email` |
 | `openalex_email` | `OPENALEX_EMAIL` | Optional; OpenAlex-specific email overriding `email` |
 | `openalex_api_key` | `OPENALEX_API_KEY` | Optional; raises OpenAlex rate/quota limits |
 | `core_api_key` | `CORE_API_KEY` | Optional; raises CORE rate limits (anonymous tier allows only a few requests/min) |
@@ -78,14 +78,14 @@ Copy or symlink `skills/paperx` into your agent's skills directory (e.g., `~/.co
 ```text
 paperx/
 ├── core/          # Paper model, ID normalization, per-host rate limiter, 429 handling, CAS store, config
-├── sources/       # 8 search connectors + OpenAlex citation graph (never writes to disk)
+├── sources/       # 7 registered connectors (5 default search + opt-in core/zenodo) + OpenAlex citation graph (never writes to disk)
 ├── fetch/         # Atomic staging downloads, OA fallback resolvers, magic-byte & title verification
-├── cite.py        # Citation resolution (arXiv -> published upgrade), META cache, and BibTeX/RIS formatting
+├── resolve/       # Authoritative ID resolution, preprint upgrade, cross-source audit & Zotero metadata mapping
 ├── texsource.py   # Lossless arXiv LaTeX splicing & PyMuPDF figure rendering (never touches network)
 ├── htmlsource.py  # arXiv LaTeXML HTML projection & rectangular table extraction (never touches network)
 └── cli/           # argparse command tree, search-batch, watch, and table/JSON rendering
 skills/paperx/     # AI Agent skill package & full CLI reference
-docs/design.md     # Architecture & design rationale for developers (Chinese)
+docs/design.md     # Architecture & design rationale for developers
 ```
 
 > For architectural layering, rate-limiting strategy, and why `paperx` uses lossless `tex` + `html` backends, see [docs/design.md](docs/design.md).

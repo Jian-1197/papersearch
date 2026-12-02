@@ -8,11 +8,11 @@
 
 ## 核心特性
 
-- **8 源并发搜索 + 去重富化**：内置 `arxiv`、`openreview`、`acm`、`europepmc`、`openalex`、`crossref`、`core`、`zenodo`，跨源按多键等价合流并富化正式 DOI、venue、卷期页码与引用数。
+- **分工明确的多源检索 + 去重富化**：默认 5 源并发检索（`arxiv`、`openreview`、`europepmc`、`openalex`、`crossref`），`core` 与 `zenodo` 按需通过 `-s` 启用（并由 `core` 服务 OA PDF 回退）；跨源按多键等价合流并升级正式版标题、作者、出版年份、DOI、venue、卷期页码与引用数。
 - **可断点续跑的批量检索**：`paperx search-batch` 支持 JSON/JSONL 批量查询与逐条原子落盘。
 - **OA 回退下载与校验**：内容寻址（`sha256`）缓存 PDF / LaTeX / HTML，内置 OpenAIRE / CORE / Europe PMC / Unpaywall 回退、魔数校验与标题相似度校验。
 - **arXiv 无损深读**：`tex` 自动拼接 `\input` 并保留完整表格/公式/引用，支持 PyMuPDF 渲染矢量图为 PNG；`html` 将 LaTeXML 投影为 Markdown 并展开跨行跨列表格。
-- **规范引用、引文图与主题追踪**：支持规范 BibTeX/RIS 导出（`cite`，arXiv 默认自动升级至正式期刊/会议版本，可 `--preprint` 保留预印本）、OpenAlex 一跳引用/被引查询（`graph`）以及本地主题订阅（`watch`）。
+- **权威编号定版、Zotero 元数据校验、引文图与主题追踪**：`resolve` 自动将预印本升级到正式期刊/会议版本，严格分离 `published_doi` / `preprint_doi` 并输出符合 Zotero `itemTypeFields` 的结构化字段与交叉核验告警（支持 arXiv、DOI、OpenAlex、OpenReview、Zenodo、CORE、PMID/PMCID）；`graph` 查 OpenAlex 一跳引用/被引；`watch` 做本地主题订阅。
 - **统一限流与 429 分治**：search 与 fetch 共用按 host 分桶的限流 gate，自动区分瞬时限速与额度耗尽。
 
 ## 安装
@@ -56,7 +56,7 @@ paperx config set email you@example.org
 |---|---|---|
 | `email` | `PAPERX_EMAIL` / `EMAIL` | **推荐首配**：全局默认联系邮箱，其他邮箱项未设置时自动复用（Unpaywall / Crossref / OpenAlex） |
 | `unpaywall_email` | `UNPAYWALL_EMAIL` | 可选；单独覆盖 Unpaywall 联系邮箱，未设时复用 `email` |
-| `crossref_email` | `CROSSREF_EMAIL` | 可选；单独覆盖 Crossref / ACM 联系邮箱，未设时复用 `email` |
+| `crossref_email` | `CROSSREF_EMAIL` | 可选；单独覆盖 Crossref 联系邮箱，未设时复用 `email` |
 | `openalex_email` | `OPENALEX_EMAIL` | 可选；单独覆盖 OpenAlex 联系邮箱，未设时复用 `email` |
 | `openalex_api_key` | `OPENALEX_API_KEY` | 可选；提升 OpenAlex 请求额度上限 |
 | `core_api_key` | `CORE_API_KEY` | 可选；提升 CORE 速率上限（匿名档每分钟仅数次请求） |
@@ -78,9 +78,9 @@ paperx config set email you@example.org
 ```text
 paperx/
 ├── core/          # Paper 模型、标识符归一化、按 host 限流器、429 分类、CAS 存储与配置
-├── sources/       # 8 个搜索源连接器 + OpenAlex 引文图（不写盘）
+├── sources/       # 7 个搜索源连接器（默认 5 源 + core/zenodo 按需）+ OpenAlex 引文图（不写盘）
 ├── fetch/         # 原子下载、OA 回退解析、魔数与标题相似度校验
-├── cite.py        # 引用解析（arXiv→正式发表版升级）、META 缓存与规范 BibTeX/RIS 生成
+├── resolve/       # 权威编号定版（预印本→正式发表版升级）、交叉核验与 Zotero 结构化元数据映射
 ├── texsource.py   # arXiv LaTeX 无损拼接与 PyMuPDF 图片渲染（不联网）
 ├── htmlsource.py  # arXiv LaTeXML HTML 投影与矩形表格提取（不联网）
 └── cli/           # argparse 命令树、search-batch、watch 与表格/JSON 渲染

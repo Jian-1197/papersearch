@@ -19,7 +19,7 @@ positional arguments:
     fetch       download a paper into the store
     tex         show a paper's complete LaTeX source
     html        show a paper's arXiv HTML rendering (Markdown projection)
-    cite        emit a citation entry
+    resolve     resolve authoritative IDs and Zotero metadata
     graph       one hop of the citation graph
     watch       save a topic and check it later
     store       inspect or clean the artifact store
@@ -64,7 +64,7 @@ options:
   --min-citations N     keep papers with at least N post-dedupe citations
                         (enriched across sources)
   --filter FILTER       native upstream filter for a single source only
-                        (openalex, crossref, acm)
+                        (openalex, crossref)
   --timeout TIMEOUT     per-source timeout in seconds
   --merge-fuzzy         also merge records sharing normalized title and first-
                         author surname
@@ -74,9 +74,9 @@ options:
 
 ### `search` 增强参数说明
 
-- **`--year`**：同时支持单年（`2024`）与年份区间（`2020-2025`、`2022-`、`-2024`；区间非法或 `start > end` 退出码 `1`）。自动翻译到全部 8 个源（arXiv `submittedDate`、OpenAlex `publication_year`、Crossref/ACM `from-pub-date`/`until-pub-date`、Europe PMC `PUB_YEAR`、CORE `yearPublished`、Zenodo `publication_date`、OpenReview 客户端年份过滤）。
-- **`--sort` 与 `--min-citations`**：严格在跨源去重合并（`dedupe`）**之后**执行，不改变 first-wins 主身份（`source`/`paper_id`/`pdf_url` 仍由源优先级决定）。`arxiv` / `openreview` / `zenodo` 自身不提供引用数，因此过滤与排序读取的是去重富化后的 `citations`。指定 `--sort citations` 或 `--min-citations` 时，文本表格会自动追加 `cited` 列（`--json` 不受影响）。
-- **`--filter`**：仅支持单源 `openalex`、`crossref`、`acm`（`acm` 自动与内置 `prefix:10.1145` 及 `--year` 拼接）。多源或其它单源一律报错并退出 `1`；若上游因字段/语法错返回 HTTP 400，会在 `errors`/`warnings` 中给出上游报错摘要。
+- **`--year`**：同时支持单年（`2024`）与年份区间（`2020-2025`、`2022-`、`-2024`；区间非法或 `start > end` 退出码 `1`）。自动翻译到全部已注册源（arXiv `submittedDate`、OpenAlex `publication_year`、Crossref `from-pub-date`/`until-pub-date`、Europe PMC `PUB_YEAR`、CORE `yearPublished`、Zenodo `publication_date`、OpenReview 客户端年份过滤）；默认搜索 5 源（`arxiv,openreview,europepmc,openalex,crossref`），`core` 与 `zenodo` 需通过 `-s` 显式启用。
+- **`--sort` 与 `--min-citations`**：严格在跨源去重合并（`dedupe`）**之后**执行，不改变 first-wins 主身份（`source`/`paper_id`/`pdf_url` 仍由源优先级决定；遇到预印本与正式版合并时，会同步升级 `title`、`authors` 与 `published_date`）。`arxiv` / `openreview` / `zenodo` 自身不提供引用数，因此过滤与排序读取的是去重富化后的 `citations`。指定 `--sort citations` 或 `--min-citations` 时，文本表格会自动追加 `cited` 列（`--json` 不受影响）。
+- **`--filter`**：仅支持单源 `openalex` 或 `crossref`（多源或其它单源一律报错并退出 `1`；ACM 论文用 `-s crossref --filter "prefix:10.1145"`）。若上游因字段/语法错返回 HTTP 400，会在 `errors`/`warnings` 中给出上游报错摘要。
 - **`--merge-fuzzy`**：仅 `search` 支持（未接入 `search-batch`）。因真实跨源重复常卡在缺少作者或 DOI，开启后对多数查询收益有限，默认保持关闭。
 
 ## paperx search-batch --help
@@ -110,7 +110,7 @@ options:
   --fresh               ignore successful cached queries
 ```
 
-- `search-batch` 条目允许字段：`id`、`query`、`sources`、`limit`、`year`（支持 `2024`、`2020-2025`、`2022-`、`-2024`）、`timeout`、`sort`、`min_citations`、`filter`（仅单源 `openalex`/`crossref`/`acm`；不支持 `merge_fuzzy`）。
+- `search-batch` 条目允许字段：`id`、`query`、`sources`、`limit`、`year`（支持 `2024`、`2020-2025`、`2022-`、`-2024`）、`timeout`、`sort`、`min_citations`、`filter`（仅单源 `openalex`/`crossref`；不支持 `merge_fuzzy`）。
 - 条目状态区分 `ok`、`partial`（有论文返回但部分源失败）与 `error`（零结果且源失败/异常），每条条目同步写入结构化 `source_status`、`completed_at` 与 `retry_after`；`stats.failed` 仅统计 `error`，`stats.partial` 单独计数（摘要行在 `stats.source_errors > 0` 时一并输出 `source error(s)`）。断点续跑永久复用 `ok`，仅在全部失败源均有 `retry_after` 且仍在冷却窗口内时复用 `partial`（窗口到期或无 `retry_after` 的超时/异常条目自动重取）。
 - `search-batch` 退出码策略与 `search` 一致：存在 `failed` 条目时必退 `3`；无 `failed` 条目但有 `partial` 源错时默认退 `0`，加 `--fail-on-source-error` 时退 `3`。
 - `cache_key` 规范化：`2024` / `"2024"` / `"2024-2024"` 统一归一化为整数 `2024`，区间字符串去除首尾空格；未传 `sort`/`min_citations`/`filter` 或保持默认 `sort="relevance"` 时保持与旧版 checkpoint 兼容。
@@ -195,26 +195,31 @@ options:
                         maximum characters to emit
 ```
 
-## paperx cite --help
+## paperx resolve --help
 
 ```
-usage: paperx cite [-h] [--json] [--format {bibtex,ris}] [--preprint] [-f]
-                   identifiers [identifiers ...]
+usage: paperx resolve [-h] [--json] [--preprint] [-f]
+                      identifiers [identifiers ...]
 
 positional arguments:
   identifiers           one or more identifiers (arXiv id, DOI, OpenAlex W-id,
-                        OpenReview id/URL, PMID or PMCID)
+                        OpenReview id/URL, Zenodo id/URL, CORE id/URL, PMID or
+                        PMCID)
 
 options:
   -h, --help            show this help message and exit
   --json                emit machine-readable JSON instead of tables
-  --format {bibtex,ris}
-                        citation format
-  --preprint            keep arXiv preprint metadata instead of upgrading to
-                        the published version
-  -f, --force           ignore cached citation metadata and query sources
-                        again
+  --preprint            keep preprint metadata instead of upgrading to the
+                        published version
+  -f, --force           ignore cached metadata and query sources again
 ```
+
+`resolve --json` 顶层返回 `stats`（`{total, succeeded, failed, cached, upgraded, needs_verification}`）与 `entries`，每个成功条目包含：
+- `publication_status`：`published` | `accepted_no_doi` | `preprint` | `repository_item`
+- `identifiers`：严格分离 `magic_wand_id`（`magic_wand_kind`）、`published_doi`、`preprint_doi`、`arxiv_id`、`pmid`、`pmcid`、`openalex_id`、`openreview_id`、`zenodo_id`、`core_id`（高风险冲突或可疑假 DOI 时 `magic_wand_id` 会被置空，同时保留 `published_doi` 与 `verification_urls` 供核验）
+- `zotero`：按 Zotero `itemTypeFields` 过滤后的 `{itemType, creators, ...}`（优先保留 Crossref/Europe PMC/Zenodo 原生 `firstName`/`lastName`，清洗 JATS/HTML 标签，保留原始日期精度）
+- `verification`：`{status, confidence, needs_verification, verification_reason, warnings, checks, verification_urls}`（`verification_reason` 为 `verified` | `upstream_unavailable` | `data_issue` | `upstream_and_data`；`warnings[].category` 区分 `upstream` 与 `data`；`checks` 含 `cross_check_status`、`upstream_degraded`、`data_warnings`、`magic_wand_suppressed`）；若 `needs_verification=true`，应通过 `chrome-devtools-mcp`（CDP MCP）核验 `verification_urls`
+- `pdf_lookup_id`：传给 `paperx fetch <id> --pdf --deep --json` 获取 OA 附件的最佳 ID
 
 ## paperx graph --help
 
@@ -302,9 +307,9 @@ options:
 
 ## --filter 扩展速查表（单源透传）
 
-仅限 `-s openalex`、`-s crossref` 或 `-s acm`（多源或其它单源报错退 `1`）。多条件用英文逗号 `,` 表示 **AND**；同字段多值 **OR** 在 **OpenAlex** 用竖线 `|`（如 `type:article|review`），而在 **Crossref / ACM** 需用逗号重复同一字段名（如 `type:journal-article,type:proceedings-article`，Crossref 不接受 `|`）。
+仅限 `-s openalex` 或 `-s crossref`（多源或其它单源报错退 `1`）。多条件用英文逗号 `,` 表示 **AND**；同字段多值 **OR** 在 **OpenAlex** 用竖线 `|`（如 `type:article|review`），而在 **Crossref** 需用逗号重复同一字段名（如 `type:journal-article,type:proceedings-article`，Crossref 不接受 `|`）。
 
-> **防混写提示**：**OpenAlex 字段名用下划线 `_`**（如 `is_oa`、`cited_by_count`、`from_publication_date`），**Crossref / ACM 字段名用连字符 `-`**（如 `has-abstract`、`has-full-text`、`from-pub-date`）。
+> **防混写提示**：**OpenAlex 字段名用下划线 `_`**（如 `is_oa`、`cited_by_count`、`from_publication_date`），**Crossref 字段名用连字符 `-`**（如 `has-abstract`、`has-full-text`、`from-pub-date`）。
 
 ### OpenAlex（`-s openalex`）
 
@@ -319,9 +324,9 @@ options:
 | `authorships.institutions.country_code:US\|CN` | 作者所属机构国家/地区代码 |
 | `from_publication_date:2024-01-01` | 起始发表日期（`YYYY-MM-DD`），可配 `to_publication_date:...` |
 
-### Crossref / ACM（`-s crossref` / `-s acm`）
+### Crossref（`-s crossref`）
 
-> `-s acm` 会自动前置 `prefix:10.1145`，传入的 `--filter` 与 `--year` 会按逗号安全拼接。
+> 检索 ACM 文献请直接传 `-s crossref --filter "prefix:10.1145"`；传入的 `--filter` 与 `--year` 会按逗号安全拼接。
 
 | 过滤表达式 | 含义与常见取值 |
 |---|---|
@@ -358,6 +363,8 @@ options:
 ```
 
 - `papers`：去重后的记录数组（无 --fields 时含全部字段）
+- `deduped_count` / `filtered_out`：当 `--min-citations` 过滤掉了部分去重结果时出现，表格模式同时输出 `note: N deduped paper(s) filtered out by --min-citations K`
+- `warnings`：低相关性词项重叠告警（如 CJK 查询零命中或多词查询结果完全未提及查询词）及失败源说明
 - `per_source`：每源原始条数（失败源为 0）
 - `errors`：源名 → 错误消息；有结果时默认**单源失败不置非零退出码**（加
   `--fail-on-source-error` 时退 3），零结果且源失败则退 3
@@ -437,7 +444,7 @@ latex——这时 `format` 会如实报 `pdf`。
 0   成功（包括"正常完成但零结果"，以及有结果时的部分源失败）
 1   用法错误（参数错、空查询、未知源、未实现、批量输入文件不合法）
 2   未找到（论文/章节不存在、未识别标识符、格式不可用、graph 404 或零关系）
-3   部分源失败或查询未完成（有结果时传 --fail-on-source-error、零结果且源失败、search-batch 有 failed 条目、或 graph 遇配额/上游故障）
+3   部分源失败或查询未完成（有结果时传 --fail-on-source-error、零结果且源失败、search-batch 有 failed 条目、resolve 混批含失败或全部上游故障、或 graph 遇配额/上游故障）
 130 Ctrl-C 中断
 ```
 
@@ -446,6 +453,7 @@ latex——这时 `format` 会如实报 `pdf`。
 - `search`：有源失败且 `count == 0` 时必退 `3`；`count > 0` 时默认退 `0`，仅在传了 `--fail-on-source-error` 时退 `3`。无源失败且 `count == 0` 退 `0`。
 - `search-batch`：任一查询 `status=="error"`（`failed > 0`）必退 `3`；无 `error` 但存在 `source_errors` 时默认退 `0`，传 `--fail-on-source-error` 时退 `3`。全部 `ok`（含零结果）退 `0`。
 - `graph`：HTTP 404 与目标论文无引文关系退 `2`；配额耗尽（含首次 429 与缓存跳过）、超时、网络或 5xx 上游不可用退 `3`。
+- `resolve`：全部条目成功退 `0`；混批只要包含失败条目（无论是 `not_found` 还是上游错误）即退 `3`；全部条目失败且全为标识符无效/未找到退 `2`；全部条目失败且含配额/超时/网络/上游故障退 `3`。
 - `argparse` 默认用法错误退 2，CLI 已重映射为 1（2 专用于"未找到"或未识别标识符）。
 - Windows PowerShell 下若命令向 `stderr` 输出了 warning，外层 `pwsh` 进程退出码可能变成 1；脚本中应读取 `$LASTEXITCODE`（或重定向 `stderr`）以获取真实的 `paperx` 退出码。
 
