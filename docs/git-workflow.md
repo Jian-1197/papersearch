@@ -50,7 +50,7 @@
    - 标题已足够清晰时可省略；若改动涉及**为什么这样改**、缓存版本号递增（如 `META_SCHEMA_VERSION`）、或实测约束，在空一行后补充要点说明。
 3. **原子性原则**：
    - 不要把不相关的多件事混在同一个 commit；测试与对应源码/文档调整放在同一或紧邻的 commit，确保每个 commit 都能独立通过 `pytest` 与 AST 分层门禁。
-   - `.github/workflows/release.yml` 每次发版都会把 `skills/paperx/` 直接打包为 `paperx-skill-<tag>.zip`，因此**修改 CLI 参数、退出码或 `--json` 字段时，务必同步更新 `skills/paperx/`**。
+   - `.github/workflows/release.yml` 每次发版都会把 `skills/paperx/` 直接打包为 `paperx-skill-<tag>.zip`，因此**修改 CLI 参数、退出码或 `--json` 字段时，务必同步更新 `skills/paperx/`**。`tests/test_skill_docs.py` 会比对 `reference.md` 与 `build_parser()` 的实际参数集合（新增/删除 flag、缺少子命令 `--help` 都会失败），是最直接的防漂移门禁。
 
 ### 1.4 禁止提交到本地仓库的文件
 

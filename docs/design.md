@@ -118,3 +118,9 @@ Offline verification runs with zero network access:
 .venv\Scripts\python.exe scripts\verify_fetch.py
 .venv\Scripts\python.exe scripts\verify_cli.py
 ```
+
+`tests/test_skill_docs.py` additionally keeps the shipped Agent skill honest: every
+fenced `--help` block in `skills/paperx/reference.md` must equal the parser's own
+`format_help()` output, and the documented flag set must match `build_parser()`
+exactly in both directions. Because the release workflow packages `skills/paperx/`
+as a standalone zip, drift there reaches agents without the README as a fallback.
