@@ -68,10 +68,10 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --json                emit machine-readable JSON instead of tables
-  -s SOURCES, --sources SOURCES
+  -s, --sources SOURCES
                         comma-separated source names (default:
                         arxiv,openreview,europepmc,openalex,crossref)
-  -n LIMIT, --limit LIMIT
+  -n, --limit LIMIT
                         results per source
   --sort {relevance,citations,date}
                         post-dedupe sort order (default: relevance;
@@ -108,11 +108,11 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --json                emit machine-readable JSON instead of tables
-  -o OUTPUT, --output OUTPUT
+  -o, --output OUTPUT
                         checkpoint/result JSON path
-  -s SOURCES, --sources SOURCES
+  -s, --sources SOURCES
                         default comma-separated source names
-  -n LIMIT, --limit LIMIT
+  -n, --limit LIMIT
                         default results per source
   --sort {relevance,citations,date}
                         default post-dedupe sort order (default: relevance)
@@ -246,7 +246,7 @@ options:
   --json                emit machine-readable JSON instead of tables
   --references          works this paper cites (default)
   --cited-by            works that cite this paper
-  -n LIMIT, --limit LIMIT
+  -n, --limit LIMIT
                         results to return
   --filter FILTER       extra OpenAlex filter, e.g.
                         'from_publication_date:2024-01-01'
@@ -283,7 +283,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --json                emit machine-readable JSON instead of tables
-  -s SOURCES, --sources SOURCES
+  -s, --sources SOURCES
                         comma-separated sources
 ```
 
@@ -323,7 +323,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --json                emit machine-readable JSON instead of tables
-  -n LIMIT, --limit LIMIT
+  -n, --limit LIMIT
                         results per topic
   --timeout TIMEOUT
   --fail-on-source-error

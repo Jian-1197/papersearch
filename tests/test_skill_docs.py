@@ -24,6 +24,22 @@ _FLAG_RE = re.compile(r"(?<![\w-])--([a-z][a-z0-9]*(?:-[a-z0-9]+)*)")
 _SHORT_FLAG_RE = re.compile(r"(?<![\w-])-([a-z])(?=[ ,]|$)", re.MULTILINE)
 _USAGE_RE = re.compile(r"^usage: paperx ([a-z][a-z0-9 -]*?)(?: \[| -|$)", re.MULTILINE)
 
+#: ``-s SOURCES, --sources SOURCES`` (Python <= 3.12) collapsed to the
+#: ``-s, --sources SOURCES`` form Python 3.13 prints (gh-101599 / gh-103372).
+_DUP_METAVAR_RE = re.compile(r"(?<![-\w])(-[A-Za-z])\s+\S+,\s+(?=--)")
+
+
+def _canonical_invocation(text: str) -> str:
+    """Render short options the same way on every supported Python.
+
+    3.13 stopped repeating the metavar after *each* option name.  The short
+    flag never carries a metavar of its own -- argparse derives both from one
+    ``args_string`` -- so collapsing it loses nothing: a renamed metavar still
+    shows up on the long option, and the usage line is untouched.
+    """
+    return _DUP_METAVAR_RE.sub(r"\1, ", text)
+
+
 #: Flags that only exist as text (they belong to other tools or to shell usage),
 #: never to ``paperx`` itself.
 _EXTERNAL_FLAGS = frozenset()
@@ -144,8 +160,8 @@ def test_documented_help_blocks_match_argparse(monkeypatch, reference_text: str)
         if parser is None:
             mismatches.append(f"{' '.join(path)}: no such command")
             continue
-        documented = " ".join(block.split())
-        live = " ".join(parser.format_help().split())
+        documented = _canonical_invocation(" ".join(block.split()))
+        live = _canonical_invocation(" ".join(parser.format_help().split()))
         if documented != live:
             mismatches.append(f"{' '.join(path)}: help text differs from argparse")
     assert not mismatches, "reference.md help blocks drifted:\n" + "\n".join(mismatches)
