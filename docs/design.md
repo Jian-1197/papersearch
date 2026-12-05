@@ -124,3 +124,10 @@ fenced `--help` block in `skills/paperx/reference.md` must equal the parser's ow
 `format_help()` output, and the documented flag set must match `build_parser()`
 exactly in both directions. Because the release workflow packages `skills/paperx/`
 as a standalone zip, drift there reaches agents without the README as a fallback.
+
+The help-block comparison normalizes one purely cosmetic difference first: Python
+3.13 stopped repeating a metavar after every option name
+(`-s SOURCES, --sources SOURCES` became `-s, --sources SOURCES`, gh-101599 /
+gh-103372). CI runs the same guard on 3.11, 3.12 and 3.13, so the short option's
+metavar is collapsed before diffing — renamed metavars, dropped options and edited
+help strings still fail on every version.
