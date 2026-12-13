@@ -21,8 +21,12 @@ only mode where source availability is actually exercised).
 from __future__ import annotations
 
 import asyncio
+import atexit as _atexit
+import os as _os
+import shutil as _shutil
 import socket
 import sys
+import tempfile as _tempfile
 import time
 import traceback
 from contextlib import contextmanager
@@ -39,8 +43,6 @@ if str(ROOT) not in sys.path:
 # ("anonymous tier" vs "despite an API key"), which made the same script pass
 # on one machine and fail on another. Redirect the home to a scratch directory
 # and drop every credential the layers know about, before anything is imported.
-import os as _os
-import tempfile as _tempfile
 
 _SCRATCH_HOME = _tempfile.mkdtemp(prefix="paperx-verify-sources-")
 _os.environ["PAPERX_HOME"] = _SCRATCH_HOME
@@ -48,8 +50,6 @@ _os.environ["PAPERX_HOME"] = _SCRATCH_HOME
 # Remove the scratch home when the process ends, however it ends. Leaving it
 # behind littered the working directory with one directory per run, which is
 # how a verify script turns into a source of clutter.
-import atexit as _atexit
-import shutil as _shutil
 
 
 def _cleanup_scratch_home() -> None:
@@ -208,7 +208,10 @@ class FakeSession:
 
     def get(self, url: str, params: Any = None, headers: Any = None, timeout: Any = None, **kwargs: Any) -> FakeResponse:
         self.calls.append({"url": url, "params": params, "timeout": timeout, **kwargs})
-        self.header_snapshots.append(dict(self.headers))
+        prepared = requests.Request(
+            "GET", url, auth=kwargs.get("auth"), headers={**self.headers, **(headers or {})}
+        ).prepare()
+        self.header_snapshots.append(dict(prepared.headers))
         if not self._responses:
             raise requests.ConnectionError("fake session has no response left")
         if len(self._responses) > 1 or not self._repeat_last:
@@ -529,8 +532,6 @@ def test_shared_retry() -> None:
     Europe PMC was observed returning a transient 5xx during a live run; with
     no retry that became a silently missing column in a concurrent search.
     """
-    retryable = (429, 500, 502, 503, 504)
-
     for name, factory in SOURCES.items():
         connector, registry, session = wire(factory, FakeResponse(503, b""))
         session._repeat_last = True
@@ -643,7 +644,8 @@ def test_arxiv() -> None:
     eq("arxiv authors", first.authors, ["Ada Lovelace", "Alan Turing"])
     eq("arxiv pdf link", first.pdf_url, "http://arxiv.org/pdf/2406.13155v1")
     eq("arxiv categories", first.categories, ["cs.CL", "cs.AI"])
-    eq("arxiv doi mined from summary", first.doi, "10.1038/nature12373")
+    eq("arxiv abstract cannot identify the work", first.doi, "")
+    eq("arxiv retains abstract mentions", first.to_dict()["extra"]["abstract_dois"], ["10.1038/nature12373"])
     check("arxiv published is a datetime", first.published_date.year == 2024)
 
     legacy = papers[1]
@@ -710,7 +712,8 @@ def test_arxiv() -> None:
         check("arxiv unusable 406 raises", False, "no exception")
 
     # -- an empty but well-formed feed is not an error
-    empty_feed = ATOM_FEED.split("<entry>")[0] + "</feed>"
+    header = ATOM_FEED.split("<entry>")[0]
+    empty_feed = header.replace("totalResults>2<", "totalResults>0<") + "</feed>"
     connector, _, _ = wire(ArxivSearcher, FakeResponse(200, empty_feed))
     eq("arxiv empty feed returns no papers", connector.search("q", limit=5), [])
 
@@ -770,7 +773,8 @@ def test_openreview() -> None:
     eq("openreview forum url", paper.url, "https://openreview.net/forum?id=abcDEF123")
     eq("openreview venue", paper.biblio.raw_venue, "ICLR 2024")
     eq("openreview slot host", next(iter(registry.limiters)), "api2.openreview.net")
-    check("openreview uses the anonymous auth object", type(connector.session.auth).__name__ == "_AnonymousAuth")
+    check("OpenReview keeps the transport anonymous", connector.session.auth is None and
+          "Authorization" not in connector.session.header_snapshots[0])
 
     # -- pagination that stops advancing must not silently truncate.
     # A *short* page is a legitimate end-of-results signal; a full page that
@@ -835,7 +839,7 @@ def test_openalex() -> None:
     # -- an API key is optional and must never appear in the URL
     connector, _, session = wire(OpenAlexSearcher, FakeResponse(200, json_data={"results": []}), api_key="secret")
     connector.search("x", limit=1)
-    eq("openalex key goes in a header", session.headers.get("Authorization"), "Bearer secret")
+    eq("openalex key goes in a header", session.header_snapshots[0].get("Authorization"), "Bearer secret")
     eq("openalex key is not a parameter", "api_key" in (session.calls[0]["params"] or {}), False)
 
     connector, _, session = wire(OpenAlexSearcher, FakeResponse(200, json_data={"results": []}))
@@ -852,7 +856,8 @@ def test_europepmc() -> None:
 
     first = papers[0]
     eq("europepmc PMID prefix", first.paper_id, "PMID:12345678")
-    eq("europepmc doi mined from abstract", first.doi, "10.1038/nature12373")
+    eq("europepmc abstract cannot identify the work", first.doi, "")
+    eq("europepmc retains abstract mentions", first.to_dict()["extra"]["abstract_dois"], ["10.1038/nature12373"])
     eq("europepmc pdf url", first.pdf_url, "https://europepmc.org/article/1.pdf")
     eq("europepmc landing url", first.url, "https://europepmc.org/article/1")
     eq("europepmc citations", first.citations, 7)
@@ -880,12 +885,13 @@ def test_core() -> None:
     paper = papers[0]
     eq("core id", paper.paper_id, "core:42")
     eq("core authors from mixed shapes", paper.authors, ["Ada Lovelace", "Alan Turing"])
-    eq("core doi mined from abstract", paper.doi, "10.5555/core.1")
+    eq("core abstract cannot identify the work", paper.doi, "")
+    eq("core retains abstract mentions", paper.to_dict()["extra"]["abstract_dois"], ["10.5555/core.1"])
     eq("core pdf url", paper.pdf_url, "https://core.ac.uk/download/42.pdf")
     eq("core repository", paper.repository, "arXiv")
     check("core parses an ISO timestamp", paper.published_date.year == 2020)
 
-    # -- a rejected key falls back to anonymous, then restores the header
+    # -- a rejected key falls back to anonymous on the retry only
     connector, _, session = wire(
         CORESearcher,
         FakeResponse(401, b""),
@@ -896,7 +902,7 @@ def test_core() -> None:
     eq("core anonymous fallback returns results", len(papers), 1)
     eq("core sent the key first", session.header_snapshots[0].get("Authorization"), "Bearer revoked-key")
     check("core dropped the key on retry", "Authorization" not in session.header_snapshots[1])
-    eq("core restored the key afterwards", session.headers.get("Authorization"), "Bearer revoked-key")
+    check("core never mutates shared session authentication", "Authorization" not in session.headers)
 
     connector, _, _ = wire(CORESearcher, FakeResponse(503, b""), repeat_last=True)
     try:
@@ -948,7 +954,7 @@ def test_zenodo() -> None:
         access_token="tok",
     )
     connector.search("x", limit=1)
-    eq("zenodo token goes in a header", session.headers.get("Authorization"), "Bearer tok")
+    eq("zenodo token goes in a header", session.header_snapshots[0].get("Authorization"), "Bearer tok")
 
     connector, _, session = wire(ZenodoSearcher, FakeResponse(200, json_data={"hits": {"hits": []}}))
     check("zenodo works without a token", "Authorization" not in session.headers)

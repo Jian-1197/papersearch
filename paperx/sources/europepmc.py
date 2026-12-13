@@ -23,7 +23,6 @@ import re
 from typing import Any, Optional
 
 from ..core.dates import parse_ymd
-from ..core.ids import extract_doi
 from ..core.model import AuthorName, BiblioMeta, ExternalIds, Paper
 from .base import BaseSource, parse_year_range
 
@@ -124,16 +123,23 @@ class EuropePMCSearcher(BaseSource):
         raw = (identifier or "").strip()
         if not raw:
             return None
-        upper = raw.upper()
-        if upper.startswith("PMC"):
+        upper = raw.upper().removeprefix("PMCID:").strip()
+        if upper.startswith("PMC") and upper[3:].isdigit():
             query = f"PMCID:{upper}"
+            key = f"pmcid:{upper.lower()}"
         else:
             pmid = upper.removeprefix("PMID:").strip()
             if not pmid.isdigit():
                 return None
-            query = f"EXT_ID:{pmid}"
+            # EXT_ID alone is only unique within a Europe PMC collection.
+            query = f"EXT_ID:{pmid} AND SRC:MED"
+            key = f"pmid:{pmid}"
         papers = self.search(query, limit=1, result_type="core")
-        return papers[0] if papers else None
+        if not papers:
+            return None
+        if key not in papers[0].identity_keys(include_title=False):
+            raise ValueError(f"Europe PMC returned a different record for {raw}")
+        return papers[0]
 
     def _parse_item(self, item: dict[str, Any]) -> Optional[Paper]:
         """Map one Europe PMC result to a Paper."""
@@ -191,8 +197,6 @@ class EuropePMCSearcher(BaseSource):
 
         abstract = item.get("abstractText", "") or ""
         doi = item.get("doi", "") or item.get("doiId", "")
-        if not doi and abstract:
-            doi = extract_doi(abstract)
 
         pub_date, pub_date_str = parse_ymd(
             item.get("pubYear"),
@@ -283,6 +287,6 @@ class EuropePMCSearcher(BaseSource):
             ),
             external_ids=ExternalIds(
                 pmid=str(item.get("pmid") or ""),
-                pmcid=str(item.get("pmcid") or ""),
+                pmcid=pmcid_raw,
             ),
         )

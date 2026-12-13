@@ -316,3 +316,73 @@ def test_core_searcher_retries_ssl_and_connection_errors():
     assert [p.title for p in papers] == ["Recovered CORE Paper"]
     assert len(session.calls) == 3
     assert len(slept) == 2
+
+
+def test_timed_out_worker_does_not_delay_process_exit():
+    """Exercise interpreter shutdown, not just the time taken by asyncio.run."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    snippet = """
+import threading
+from paperx.sources import search_all_sync
+
+class Slow:
+    name = "arxiv"
+    def search(self, query, *, limit):
+        started.set()
+        threading.Event().wait(30)
+        return []
+
+started = threading.Event()
+result = search_all_sync("q", [Slow()], timeout=0.25)
+assert started.is_set()
+assert result.health["arxiv"].kind == "timeout"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", snippet],
+        cwd=Path(__file__).resolve().parents[1],
+        timeout=10,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_cancelled_queued_search_never_runs_and_other_providers_are_isolated(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from paperx.core.model import Paper
+    from paperx.sources import search_all, workers
+
+    monkeypatch.setitem(workers._PROVIDERS, "arxiv", workers._Workers(1))
+    blocked = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow(query, **kwargs):
+        calls.append(query)
+        blocked.set()
+        release.wait(5)
+        return []
+
+    async def run():
+        source = SimpleNamespace(name="arxiv", search=slow)
+        fast = SimpleNamespace(name="crossref", search=lambda *a, **kw: [Paper(title="ok", source="crossref")])
+        first = asyncio.create_task(search_all("first", [source], timeout=3))
+        try:
+            assert await asyncio.to_thread(blocked.wait, 2)
+            result = await search_all("expired", [source, fast], timeout=0.1)
+            assert result.health["arxiv"].kind == "timeout"
+            assert [p.title for p in result.papers] == ["ok"]
+            assert not workers._PROVIDERS["arxiv"].pending
+        finally:
+            release.set()
+            await first
+        result = await search_all("last", [source], timeout=1)
+        assert result.ok
+        assert calls == ["first", "last"]
+
+    asyncio.run(run())

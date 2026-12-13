@@ -174,3 +174,31 @@ def test_arxiv_structured_and_single_word_zero_hit_make_single_request():
     assert src_empty.search('"exact phrase"', limit=3) == []
     assert src_empty.search("foo OR bar", limit=3) == []
     assert len(empty_session.calls) == 4
+
+
+def test_identifier_lookup_requires_requested_revision():
+    import pytest
+
+    src = ArxivSearcher(registry=_zero_registry(), session=_FakeSession(_FakeResponse(_ONE_ENTRY_FEED)))
+    with pytest.raises(ValueError, match="different identifier or version"):
+        src.get_paper_by_id("1706.03762v1")
+
+
+def test_bad_feed_is_not_a_clean_miss_for_search_or_lookup():
+    import pytest
+
+    for content in (
+        b"<feed",
+        b"<html><body>temporarily unavailable</body></html>",
+        b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>https://arxiv.org/api/errors#bad</id></entry></feed>',
+        b'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">'
+        b"<opensearch:totalResults>2</opensearch:totalResults></feed>",
+    ):
+        src = ArxivSearcher(
+            registry=_zero_registry(),
+            session=_FakeSession(_FakeResponse(content), _FakeResponse(content)),
+        )
+        with pytest.raises(ValueError):
+            src.search("sample")
+        with pytest.raises(ValueError):
+            src.get_paper_by_id("1706.03762")

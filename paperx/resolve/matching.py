@@ -311,9 +311,27 @@ def venue_hints_conflict(preprint: Paper, candidate: Paper) -> bool:
     return False
 
 
+def has_identity_conflict(preprint: Paper, candidate: Paper) -> bool:
+    """Reject contradictory evidence even for direct DOI or repository links."""
+    left, right = preprint.arxiv_id(), candidate.arxiv_id()
+    if left and right and left.value.casefold() != right.value.casefold():
+        return True
+    before, after = extract_year(preprint), extract_year(candidate)
+    if before and after and after < before - 1:
+        return True
+    authors_a, authors_b = _author_surname_set(preprint), _author_surname_set(candidate)
+    if authors_a and authors_b and authors_a.isdisjoint(authors_b):
+        return True
+    if title_tokens(preprint.title) and title_tokens(candidate.title):
+        # Explicit links permit modest title edits and late publication.
+        if title_token_jaccard(preprint.title, candidate.title) < 0.5:
+            return True
+    return False
+
+
 def is_same_paper_for_upgrade(preprint: Paper, candidate: Paper) -> bool:
     """Strict verification before upgrading a preprint to a published candidate."""
-    if not is_published_candidate(candidate):
+    if not is_published_candidate(candidate) or has_identity_conflict(preprint, candidate):
         return False
 
     pre_arx = preprint.arxiv_id()

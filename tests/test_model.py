@@ -5,8 +5,6 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime
 
-import pytest
-
 from paperx.core.model import (
     AuthorName,
     BiblioMeta,
@@ -400,7 +398,7 @@ class TestDedupe:
         a = Paper(title="Same Title", source="acm", authors=["Wei Zhang"], doi="10.1145/111111")
         b = Paper(title="Same Title", source="crossref", authors=["Wei Zhang"], doi="10.1109/222222")
         c = Paper(title="Same Title", source="openalex", authors=["Wei Zhang"], doi="10.1145/111111")
-        with caplog.at_level(logging.DEBUG, logger="paperx.core.model"):
+        with caplog.at_level(logging.DEBUG, logger="paperx.core.merge"):
             dedupe([a, b, c], merge_fuzzy=True)
         messages = [rec.getMessage() for rec in caplog.records]
         assert any("publisher DOI conflict" in msg for msg in messages)

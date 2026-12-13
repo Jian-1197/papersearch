@@ -35,7 +35,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests

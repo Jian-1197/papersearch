@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Optional
 
 from ..core.config import Settings
+from ..core.identity import conflicting_ids, matching_keys, publication_ids
 from ..core.io import atomic_write_json
+from ..core.model import Paper
 
 MAX_SEEN_KEYS = 2000
 
@@ -42,6 +44,29 @@ class Watch:
     last_checked: str = ""
     created: str = ""
     seen: dict[str, str] = field(default_factory=dict)
+
+    # Persist the identifying evidence behind each alias. A None owner means
+    # two incompatible works shared this alias, so it cannot decide a match.
+    key_ids: dict[str, dict[str, str] | None] = field(default_factory=dict)
+
+    def observe(self, paper: Paper, timestamp: str) -> bool:
+        keys = matching_keys(paper, fuzzy=True)
+        known = False
+        ids = publication_ids(keys)
+        for key in keys:
+            owner = self.key_ids.get(key, {})
+            if owner is None or conflicting_ids(owner, ids):
+                self.key_ids[key] = None
+            else:
+                known |= key in self.seen
+                self.key_ids[key] = owner | ids
+            self.seen.pop(key, None)
+            self.seen[key] = timestamp
+        return not known
+
+    def trim(self) -> None:
+        self.seen = _trim_seen(self.seen, MAX_SEEN_KEYS)
+        self.key_ids = {k: v for k, v in self.key_ids.items() if k in self.seen}
 
     def to_dict(self) -> dict:
         return {
@@ -71,15 +96,14 @@ class WatchStore:
             return {}
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            # A corrupt file must not be fatal: it is a cache of what the user
-            # asked to follow, not the data itself.
-            return {}
-
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot read watch history at {self.path}: {exc}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("watches"), list):
+            raise ValueError(f"invalid watch history at {self.path}")
         watches: dict[str, Watch] = {}
         for item in payload.get("watches", []):
-            if not isinstance(item, dict) or not item.get("topic"):
-                continue
+            if not isinstance(item, dict) or not isinstance(item.get("topic"), str) or not item["topic"].strip():
+                raise ValueError(f"invalid watch entry at {self.path}")
             raw_seen = item.get("seen")
             seen: dict[str, str] = {}
             if isinstance(raw_seen, dict):
@@ -91,7 +115,19 @@ class WatchStore:
                 for k in raw_seen:
                     if isinstance(k, str) and k:
                         seen[k] = fallback_ts
+            owners = item.get("key_ids", item.get("title_ids"))
+            key_ids = {}
+            if isinstance(owners, dict):
+                for key, ids in owners.items():
+                    if key in seen and (ids is None or isinstance(ids, dict)):
+                        key_ids[key] = ids
+            else:
+                # Legacy files stored unassociated keys. Keep title-only history,
+                # but never guess that a title belongs to a newly encountered DOI.
+                if any(k.startswith("doi:") for k in seen):
+                    key_ids = {k: None for k in seen if k.startswith("ntitle:")}
             watch = Watch(
+                key_ids=key_ids,
                 topic=item["topic"],
                 sources=list(item.get("sources") or []),
                 last_checked=item.get("last_checked", ""),
@@ -111,6 +147,7 @@ class WatchStore:
                     "last_checked": watch.last_checked,
                     "created": watch.created,
                     "seen": dict(watch.seen),
+                    "key_ids": watch.key_ids,
                 }
                 for watch in watches.values()
             ],
@@ -123,6 +160,8 @@ class WatchStore:
         return [watch.to_dict() for watch in self._load().values()]
 
     def add(self, topic: str, *, sources: Optional[list[str]] = None) -> dict:
+        if not topic.strip():
+            raise ValueError("watch topic must not be blank")
         watches = self._load()
         key = topic.casefold()
         watch = watches.get(key)
@@ -179,16 +218,8 @@ class WatchStore:
                 limit=limit,
                 timeout=timeout,
             )
-            fresh = []
-            for paper in outcome.papers:
-                id_keys = paper.identity_keys()
-                is_seen = any(k in watch.seen for k in id_keys)
-                if not is_seen:
-                    fresh.append(paper)
-                for k in id_keys:
-                    watch.seen.pop(k, None)
-                    watch.seen[k] = now
-            watch.seen = _trim_seen(watch.seen, MAX_SEEN_KEYS)
+            fresh = [paper for paper in outcome.papers if watch.observe(paper, now)]
+            watch.trim()
             watch.last_checked = now
             results.append(
                 {

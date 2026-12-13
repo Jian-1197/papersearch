@@ -31,9 +31,10 @@ from urllib.parse import quote
 
 from .. import __version__
 from ..core.dates import parse_publication_date
-from ..core.ids import extract_doi, is_arxiv_doi, parse_arxiv, parse_arxiv_doi
+from ..core.env import get_env
+from ..core.ids import is_arxiv_doi, parse_arxiv, parse_arxiv_doi
 from ..core.model import BiblioMeta, ExternalIds, Paper
-from .base import BaseSource, get_env, parse_year_range
+from .base import BaseSource, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +104,9 @@ class OpenAlexSearcher(BaseSource):
         if self.email:
             self.USER_AGENT = f"paperx/{__version__} (mailto:{self.email})"
         super().__init__(registry=registry, session=session)
-        if self.api_key:
-            # Keep credentials out of URLs and proxy/access logs. OpenAlex
-            # supports Bearer auth as an alternative to api_key=.
-            self.session.headers.update({"Authorization": f"Bearer {self.api_key}"})
+
+    def _bearer_token(self) -> str:
+        return self.api_key
 
     # -- parsing ----------------------------------------------------------
 
@@ -150,8 +150,6 @@ class OpenAlexSearcher(BaseSource):
         abstract = self._reconstruct_abstract(item.get("abstract_inverted_index"))
 
         doi = _strip_doi_url(item.get("doi"))
-        if not doi and abstract:
-            doi = extract_doi(abstract)
 
         url = ""
         pdf_url = ""

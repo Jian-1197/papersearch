@@ -8,8 +8,8 @@ so anything that spawns processes is deliberately out of scope here.
 
 from __future__ import annotations
 
-import io
 import sys
+from pathlib import Path
 from typing import Any, Optional
 
 import pytest
@@ -25,7 +25,6 @@ from paperx.core.http import (
 )
 from paperx.core.quota import HTTP_4XX_COOLDOWN_SECONDS, MAX_QUOTA_TTL_SECONDS, QuotaCache
 from paperx.core.ratelimit import RateLimiterRegistry, backoff_delay, default_registry
-
 
 # --------------------------------------------------------------- helpers
 

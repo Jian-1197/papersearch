@@ -6,14 +6,14 @@ search options and validation rules never drift between single and batch modes.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import re
-from typing import Any, Iterable, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Optional
 
 from ..core.config import DEFAULT_SOURCES
 from ..core.model import SORT_CHOICES
-from ..sources import SOURCES, parse_year_range, validate_source_filter
+from ..sources import SOURCES, SearchResult, parse_year_range, validate_source_filter
 
 DEFAULT_LIMIT = 10
 DEFAULT_TIMEOUT = 35.0
@@ -94,17 +94,18 @@ class SearchOptions:
 
     def to_search_kwargs(self) -> dict[str, Any]:
         """Build keyword arguments accepted by 'search_all_sync'."""
-        kw: dict[str, Any] = {
-            "limit": self.limit,
-            "timeout": self.timeout,
-        }
-        if self.year is not None:
-            kw["year"] = self.year
-        if self.filter:
-            kw["filter"] = self.filter
-        if self.merge_fuzzy:
-            kw["merge_fuzzy"] = True
-        return kw
+        opts = self.to_options_dict()
+        del opts["sources"]
+        if opts["year"] is None:
+            del opts["year"]
+        return opts
+
+    def execute(self, query: str, searcher: Callable[..., SearchResult]) -> SearchResult:
+        """Use the same search and ranking path for individual and batch commands."""
+        result = searcher(query, list(self.sources), **self.to_search_kwargs())
+        if not isinstance(result, SearchResult):
+            raise TypeError("search_fn must return paperx.sources.SearchResult")
+        return result.ranked(sort=self.sort, min_citations=self.min_citations)
 
 
 def validate_search_options(

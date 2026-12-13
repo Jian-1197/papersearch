@@ -17,10 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from ..core.health import batch_retry_after
 from ..core.io import atomic_write_json
-
-from ..core.health import batch_retry_after, build_health
-from ..core.model import postprocess_papers
 from ..sources import SearchResult, search_all_sync
 from .search_options import (
     DEFAULT_LIMIT,
@@ -48,38 +46,6 @@ class _QuerySpec:
     identifier: str
     query: str
     opts: SearchOptions
-
-    @property
-    def sources(self) -> tuple[str, ...]:
-        return self.opts.sources
-
-    @property
-    def limit(self) -> int:
-        return self.opts.limit
-
-    @property
-    def year(self) -> Optional[int | str]:
-        return self.opts.year
-
-    @property
-    def timeout(self) -> float:
-        return self.opts.timeout
-
-    @property
-    def sort(self) -> str:
-        return self.opts.sort
-
-    @property
-    def min_citations(self) -> Optional[int]:
-        return self.opts.min_citations
-
-    @property
-    def filter(self) -> str:
-        return self.opts.filter
-
-    @property
-    def merge_fuzzy(self) -> bool:
-        return self.opts.merge_fuzzy
 
     @property
     def options(self) -> dict[str, Any]:
@@ -115,6 +81,18 @@ def load_queries(
         min_citations=min_citations,
         merge_fuzzy=merge_fuzzy,
     )
+    return [
+        {
+            "id": spec.identifier,
+            "query": spec.query,
+            **spec.options,
+            "cache_key": spec.cache_key,
+        }
+        for spec in _load_specs(input_path, defaults)
+    ]
+
+
+def _load_specs(input_path: str | os.PathLike[str], defaults: SearchOptions) -> list[_QuerySpec]:
     path = Path(input_path)
     try:
         text = path.read_text(encoding="utf-8-sig")
@@ -151,15 +129,7 @@ def load_queries(
             raise BatchInputError(f"duplicate query id {spec.identifier!r}")
         seen.add(spec.identifier)
         specs.append(spec)
-    return [
-        {
-            "id": spec.identifier,
-            "query": spec.query,
-            **spec.options,
-            "cache_key": spec.cache_key,
-        }
-        for spec in specs
-    ]
+    return specs
 
 
 def run_batch(
@@ -192,32 +162,7 @@ def run_batch(
         min_citations=min_citations,
         merge_fuzzy=merge_fuzzy,
     )
-    raw_specs = load_queries(
-        input_path,
-        sources=defaults.sources,
-        limit=limit,
-        timeout=timeout,
-        sort=sort,
-        min_citations=min_citations,
-        merge_fuzzy=merge_fuzzy,
-    )
-    specs = [
-        _QuerySpec(
-            identifier=item["id"],
-            query=item["query"],
-            opts=_validate_options(
-                sources=item["sources"],
-                limit=item["limit"],
-                year=item["year"],
-                timeout=item["timeout"],
-                sort=item.get("sort", "relevance"),
-                min_citations=item.get("min_citations"),
-                filter_expr=item.get("filter"),
-                merge_fuzzy=item.get("merge_fuzzy", False),
-            ),
-        )
-        for item in raw_specs
-    ]
+    specs = _load_specs(input_path, defaults)
     destination = Path(output_path)
     if Path(input_path).resolve() == destination.resolve():
         raise BatchInputError("output must differ from the query input file")
@@ -231,49 +176,33 @@ def run_batch(
     )
     cached_by_id = _previous_by_id(previous) if can_resume else {}
 
+    # Restore all reusable rows before any call can write a checkpoint.
+    resumed_at = clock() if cached_by_id else 0.0
     document: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "config": config,
         "config_fingerprint": fingerprint,
         "output": str(destination),
-        "queries": [_pending(spec) for spec in specs],
+        "queries": [
+            _matching_success(
+                cached_by_id.get(spec.identifier), spec, now=resumed_at, trust_empty=trust_empty
+            ) or _pending(spec)
+            for spec in specs
+        ],
     }
     searcher = search_fn if search_fn is not None else search_all_sync
 
     for spec, entry in zip(specs, document["queries"]):
-        cached = _matching_success(
-            cached_by_id.get(spec.identifier),
-            spec,
-            now=clock(),
-            trust_empty=trust_empty,
-        )
-        if cached is not None:
-            document["queries"][entry_index(document, spec.identifier)] = cached
-            _refresh_summary(document)
-            _atomic_save(destination, document)
-            continue
+        if entry["status"] == "cached":
+            # A partial result may expire while earlier queries are running.
+            if not entry["errors"] or _within_retry_window(entry, clock()):
+                continue
+            entry.clear()
+            entry.update(_pending(spec))
 
         try:
-            extra_kwargs = spec.opts.to_search_kwargs()
-            extra_kwargs.pop("limit", None)
-            extra_kwargs.pop("timeout", None)
-            result = searcher(
-                spec.query,
-                list(spec.sources),
-                limit=spec.limit,
-                timeout=spec.timeout,
-                **extra_kwargs,
-            )
-            if not isinstance(result, SearchResult):
-                raise TypeError("search_fn must return paperx.sources.SearchResult")
-            papers = postprocess_papers(
-                result.papers,
-                sort=spec.sort,
-                min_citations=spec.min_citations,
-            )
-            health = result.health or build_health(
-                result.per_source, result.errors, result.source_status
-            )
+            result = spec.opts.execute(spec.query, searcher)
+            papers = result.papers
             if result.errors and papers:
                 status = "partial"
             elif result.errors:
@@ -290,7 +219,7 @@ def run_batch(
                 source_status=dict(result.source_status),
                 error="one or more sources failed" if status == "error" else None,
                 completed_at=round(float(clock()), 3),
-                retry_after=batch_retry_after(health) if status == "partial" else None,
+                retry_after=batch_retry_after(result.health) if status == "partial" else None,
             )
         except KeyboardInterrupt:
             _refresh_summary(document)
@@ -310,10 +239,11 @@ def run_batch(
         _refresh_summary(document)
         _atomic_save(destination, document)
 
-    _refresh_summary(document)
-    if not specs:
+    # A wholly reused batch still needs a snapshot with the updated config,
+    # input order and cached status. Other runs already persisted every change.
+    if "stats" not in document:
+        _refresh_summary(document)
         _atomic_save(destination, document)
-    document["output"] = str(destination)
     return document
 
 
@@ -435,6 +365,14 @@ def _previous_by_id(payload: Any) -> dict[str, dict[str, Any]]:
     }
 
 
+def _within_retry_window(item: Mapping[str, Any], now: float) -> bool:
+    completed, delay = item.get("completed_at"), item.get("retry_after")
+    for value in (completed, delay):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return False
+    return delay > 0 and now < completed + delay
+
+
 def _matching_success(
     item: Any,
     spec: _QuerySpec,
@@ -449,12 +387,14 @@ def _matching_success(
     papers = item.get("papers")
     errors = item.get("errors")
     if (
-        status not in {"ok", "empty", "partial", "cached"}
+        not isinstance(status, str)
+        or status not in {"ok", "empty", "partial", "cached"}
         or item.get("query") != spec.query
         or not isinstance(item_options, dict)
         or _strip_timeout(item_options) != _strip_timeout(spec.options)
         or item.get("cache_key") != spec.cache_key
         or not isinstance(papers, list)
+        or any(not isinstance(paper, dict) or not paper.get("title") for paper in papers)
         or not isinstance(item.get("per_source"), dict)
         or not isinstance(errors, dict)
         or item.get("error") is not None
@@ -462,9 +402,11 @@ def _matching_success(
         return None
     if status in {"ok", "empty"} and errors:
         return None
-    if status == "empty" and not trust_empty:
+    if status == "ok" and not papers:
         return None
-    if status == "partial" and not papers:
+    if status == "empty" and (papers or not trust_empty):
+        return None
+    if status == "partial" and (not papers or not errors):
         return None
     if status == "cached" and errors and not papers:
         return None
@@ -474,32 +416,13 @@ def _matching_success(
     # resume) only stays valid inside its retry_after window; transient partial
     # failures without a server retry window are always retried.
     if status == "partial" or (status == "cached" and errors):
-        completed_at = item.get("completed_at")
-        retry_after = item.get("retry_after")
-        if (
-            isinstance(completed_at, bool)
-            or not isinstance(completed_at, (int, float))
-            or not math.isfinite(completed_at)
-            or isinstance(retry_after, bool)
-            or not isinstance(retry_after, (int, float))
-            or not math.isfinite(retry_after)
-            or retry_after <= 0
-        ):
-            return None
-        current_time = time.time() if now is None else float(now)
-        if current_time >= float(completed_at) + float(retry_after):
+        if not _within_retry_window(item, time.time() if now is None else now):
             return None
     cached = copy.deepcopy(item)
     cached.setdefault("source_status", {})
+    cached["options"] = spec.options
     cached["status"] = "cached"
     return cached
-
-
-def entry_index(document: dict[str, Any], identifier: str) -> int:
-    for index, entry in enumerate(document["queries"]):
-        if entry["id"] == identifier:
-            return index
-    raise KeyError(identifier)  # pragma: no cover - internal invariant
 
 
 def _refresh_summary(document: dict[str, Any]) -> None:

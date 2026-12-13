@@ -17,11 +17,11 @@ quota exhaustion drops a source's whole result column for no reason.
 
 from __future__ import annotations
 
+import re
+import time
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-import re
-import time
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from .ratelimit import backoff_delay

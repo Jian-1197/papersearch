@@ -32,15 +32,13 @@ if str(ROOT) not in sys.path:
 
 import requests  # noqa: E402
 
-from paperx.core import PDF, HTML, LATEX, Paper, Store, parse_id  # noqa: E402
-from paperx.core.ids import ARXIV, DOI, PMCID  # noqa: E402
+from paperx.core import HTML, LATEX, PDF, Paper, Store, parse_id  # noqa: E402
 from paperx.core.io import safe_extract_archive  # noqa: E402
 from paperx.core.model import normalize_title_key  # noqa: E402
 from paperx.fetch import (  # noqa: E402
     FetchFailed,
     NotAPdf,
     NotAvailable,
-    TitleMismatch,
     candidates_for,
     download_to_tempfile,
     ensure,
@@ -56,7 +54,6 @@ from paperx.fetch import (  # noqa: E402
     resolver_chain,
     title_similarity,
     titles_match,
-    verify_pdf_title,
 )
 
 ONLINE = "--online" in sys.argv
@@ -284,7 +281,6 @@ def test_title_backfill_from_index() -> None:
         # it up as the expected title when no Paper was supplied.
         store.bind(ident, "latex", _FakeArtifact(), title="Some Known Title")  # type: ignore[arg-type]
 
-        title = ""
         captured: dict[str, object] = {}
 
         import paperx.fetch.pdf as pdf_mod
@@ -861,7 +857,6 @@ def test_user_config() -> None:
         config_path,
         load,
         lookup,
-        save,
         set_value,
         unset_value,
     )

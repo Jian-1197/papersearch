@@ -33,7 +33,6 @@ if str(ROOT) not in sys.path:
 from paperx.cli import EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE, build_parser  # noqa: E402
 from paperx.cli.app import main  # noqa: E402
 from paperx.cli.output import Output, truncate  # noqa: E402
-from paperx.core.store import Store  # noqa: E402
 
 PASSED = 0
 FAILED: list[str] = []
@@ -662,8 +661,8 @@ def test_graph() -> None:
         # The heading must name the relation as a sentence about the seed.
         # "references of X" is a bare noun phrase that reads the same either
         # way round, which is exactly the confusion this command cannot afford.
-        from paperx.cli.renderers import _render_graph
         from paperx.cli.output import Output
+        from paperx.cli.renderers import _render_graph
 
         def heading(direction: str) -> str:
             buffer = io.StringIO()
@@ -690,8 +689,8 @@ def test_graph() -> None:
         # An empty references result for a translated arXiv DOI must carry a
         # note: OpenAlex preprint records often lack referenced_works, and a
         # bare 'no related works found' reads as 'this paper cites nothing'.
-        from paperx.cli.commands import cmd_graph
         from paperx import sources as sources_pkg
+        from paperx.cli.commands import cmd_graph
 
         class _GraphArgs:
             identifier = "2406.13155"

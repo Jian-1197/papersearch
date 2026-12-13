@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+import pytest
 import requests
 
 from paperx.cli import app
@@ -14,11 +15,10 @@ from paperx.cli.output import EXIT_NOT_FOUND, EXIT_OK
 from paperx.core.ids import parse_id
 from paperx.core.model import AuthorName, BiblioMeta, ExternalIds, Paper, PreprintInfo
 from paperx.core.ratelimit import RateLimiterRegistry
-from paperx.core.store import META, PDF, Store
+from paperx.core.store import META, Store
 from paperx.resolve import (
     META_SCHEMA_VERSION,
     ResolveResult,
-    infer_entry_type,
     is_preprint_doi,
     resolve_many,
 )
@@ -26,8 +26,6 @@ from paperx.sources.arxiv import ArxivSearcher
 from paperx.sources.core import CORESearcher
 from paperx.sources.crossref import CrossRefSearcher
 from paperx.sources.europepmc import EuropePMCSearcher
-from paperx.sources.openalex import OpenAlexSearcher
-from paperx.sources.openreview import OpenReviewSearcher
 from paperx.sources.zenodo import ZenodoSearcher
 
 
@@ -580,9 +578,13 @@ class TestResolveZoteroAndValidation:
         assert "CROSS_SOURCE_YEAR_MISMATCH" in codes
         assert res.zotero["itemType"] == "bookSection"
         assert res.zotero["date"] == "2024"
-        assert res.zotero["abstractNote"] == "Recovered abstract from OpenAlex."
+        # A conflicting record must never supply missing fields to Zotero.
+        assert "abstractNote" not in res.zotero
+        assert res.verification["checks"]["cross_check_status"] == "conflict"
+        assert res.identifiers["magic_wand_id"] == ""
 
-    def test_stale_v2_meta_cache_is_invalidated(self, tmp_path: Path):
+    @pytest.mark.parametrize("old_schema", [2, 6, 7])
+    def test_stale_meta_cache_is_invalidated(self, tmp_path: Path, old_schema):
         store = self._make_store(tmp_path)
         ident = parse_id("1706.03762")
         stale_paper = Paper(
@@ -592,7 +594,7 @@ class TestResolveZoteroAndValidation:
             authors=["Ashish Vaswani"],
         )
         stale_payload = {
-            "schema_version": 2,
+            "schema_version": old_schema,
             "id_kind": ident.kind,
             "id_value": ident.value,
             "checked_published": True,
@@ -623,7 +625,7 @@ class TestResolveZoteroAndValidation:
             def search(self, *a, **kw):
                 return []
 
-        assert META_SCHEMA_VERSION == 6
+        assert META_SCHEMA_VERSION > old_schema
         res = resolve_many(
             ["1706.03762"],
             store=store,

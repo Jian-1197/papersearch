@@ -19,8 +19,9 @@ from urllib.parse import quote
 
 from .. import __version__
 from ..core.dates import parse_date_parts
+from ..core.env import get_env
 from ..core.model import AuthorName, BiblioMeta, Paper, PreprintInfo, clean_markup_text
-from .base import BaseSource, get_env, parse_year_range
+from .base import BaseSource, parse_year_range
 
 logger = logging.getLogger(__name__)
 

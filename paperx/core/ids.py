@@ -62,8 +62,12 @@ _DOI_PREFIX_RE = re.compile(r"^doi:\s*", re.IGNORECASE)
 _PMID_RE = re.compile(r"^pmid:\s*(\d{1,9})$", re.IGNORECASE)
 _PMID_BARE_RE = re.compile(r"^(\d{1,9})$")
 _PMCID_RE = re.compile(r"^(?:pmcid:\s*)?(PMC\d{1,9})$", re.IGNORECASE)
+_PUBMED_URL_RE = re.compile(
+    r"^(?:https?://)?pubmed\.ncbi\.nlm\.nih\.gov/(\d{1,9})/?(?:[?#].*)?$", re.IGNORECASE
+)
 _PMC_URL_RE = re.compile(
-    r"^(?:https?://)?(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/(PMC\d+)/?",
+    r"^(?:https?://)?(?:(?:www\.)?ncbi\.nlm\.nih\.gov/pmc|pmc\.ncbi\.nlm\.nih\.gov)"
+    r"/articles/(PMC\d{1,9})(?:[/?#]|$)",
     re.IGNORECASE,
 )
 
@@ -136,7 +140,7 @@ class PaperId:
         raw: The caller's original string, whitespace-stripped.
 
     'value' never carries a version suffix; 'version' holds it separately so
-    that a versioned and a bare request resolve to the same record.
+    that discovery can group revisions while the cache can distinguish them.
     """
 
     kind: str
@@ -152,6 +156,12 @@ class PaperId:
     def versioned(self) -> str:
         """Value with the version suffix re-attached (arXiv only)."""
         return f"{self.value}{self.version}" if self.version else self.value
+
+    @property
+    def cache_identity(self) -> tuple[str, str, str | None]:
+        """Exact binding identity. DOI case is insignificant, OpenReview case is significant."""
+        value = self.value.casefold() if self.kind == DOI else self.value
+        return self.kind, value, self.version
 
     @property
     def filesystem_stem(self) -> str:
@@ -198,6 +208,16 @@ def parse_arxiv(raw: str) -> Optional[PaperId]:
     )
 
 
+def _trim_doi(value: str) -> str:
+    """Strip prose punctuation and unmatched closing parentheses only."""
+    value = value.rstrip(".,;")
+    extra = value.count(")") - value.count("(")
+    while extra > 0 and value.endswith(")"):
+        value = value[:-1].rstrip(".,;")
+        extra -= 1
+    return value
+
+
 def parse_doi(raw: str) -> Optional[PaperId]:
     """Parse a DOI, doi: URI, or doi.org URL."""
     if not isinstance(raw, str):
@@ -215,7 +235,7 @@ def parse_doi(raw: str) -> Optional[PaperId]:
     if not match:
         return None
     # Sentence punctuation commonly trails a DOI pasted from prose.
-    value = match.group(0).rstrip(".,;)")
+    value = _trim_doi(match.group(0))
     return PaperId(kind=DOI, value=value, raw=raw.strip())
 
 
@@ -231,7 +251,7 @@ def parse_pmid(raw: str) -> Optional[PaperId]:
     if pmc:
         return PaperId(kind=PMCID, value=pmc.group(1).upper(), raw=raw.strip())
 
-    prefixed = _PMID_RE.match(text)
+    prefixed = _PMID_RE.match(text) or _PUBMED_URL_RE.match(text)
     if prefixed:
         return PaperId(kind=PMID, value=prefixed.group(1), raw=raw.strip())
     if _PMID_BARE_RE.match(text):
@@ -419,13 +439,18 @@ def parse_id(raw: str) -> PaperId:
     return PaperId(kind=UNKNOWN, value=raw.strip(), raw=raw.strip())
 
 
+def mentioned_dois(text: str) -> tuple[str, ...]:
+    """DOIs in free text are mentions only. They do not identify the enclosing work."""
+    return tuple(dict.fromkeys(_trim_doi(m.group(0)) for m in _DOI_RE.finditer(text or "")))
+
+
 def extract_doi(text: str) -> str:
     """Return the first DOI found anywhere in arbitrary text, or ''.
 
-    Kept as a free function because upstream connectors call it on abstracts,
-    titles and URLs rather than on a clean identifier.
+    Callers assigning a work identity must use a declared DOI field or link.
+    Mentions in unrelated text should be kept separately via mentioned_dois().
     """
     if not text:
         return ""
     match = _DOI_RE.search(text)
-    return match.group(0).rstrip(".,;)") if match else ""
+    return _trim_doi(match.group(0)) if match else ""

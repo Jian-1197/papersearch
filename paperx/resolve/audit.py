@@ -5,12 +5,13 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
+from ..core.ids import is_repository_doi
 from ..core.model import Paper
 from .matching import first_author_matches, title_token_jaccard
 from .models import ResolutionRecord
 from .rules import (
-    CONFERENCE_SERIES_RE,
     CONF_VENUE_RE,
+    CONFERENCE_SERIES_RE,
     JOURNAL_VENUE_RE,
     display_venue,
     extract_year,
@@ -18,7 +19,6 @@ from .rules import (
     is_conference_chapter,
     suspicious_institutional_authors,
 )
-from ..core.ids import is_repository_doi
 
 _UPSTREAM_WARNING_CODES = frozenset(
     {
@@ -113,6 +113,16 @@ def _audit_upgrade_signals(
     prefer_published: bool,
 ) -> list[dict[str, str]]:
     warnings: list[dict[str, str]] = []
+    rejected = (resolved.preprint or paper).extra.get("rejected_publication_dois")
+    if rejected and prefer_published:
+        warnings.append(
+            {
+                "code": "PUBLICATION_IDENTITY_CONFLICT",
+                "severity": "high",
+                "message": f"Rejected a declared publication link with conflicting metadata: {rejected[0]}",
+                "hint": "Compare authors, publication dates and titles with the original preprint before import.",
+            }
+        )
     if resolved.upgrade_had_error and pub_status == "preprint" and prefer_published:
         warnings.append(
             {

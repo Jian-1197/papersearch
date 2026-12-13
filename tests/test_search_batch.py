@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -510,3 +509,31 @@ class TestPersistence:
         assert output.read_bytes() == before
         assert list(output.parent.glob("*.tmp")) == []
         assert list(output.parent.glob(".*.tmp")) == []
+
+
+def test_partial_can_expire_during_resume(tmp_path):
+    src = write_input(tmp_path / "queries.json", ["retry", "partial"])
+    dst = tmp_path / "result.json"
+    now = [1000.0]
+
+    def first(query, *args, **kwargs):
+        if query == "retry":
+            raise TimeoutError()
+        return SearchResult(
+            papers=[Paper(title="partial", source="arxiv")],
+            query=query,
+            health={
+                "arxiv": SourceHealth.ok("arxiv", 1),
+                "openalex": SourceHealth("openalex", kind="quota", message="quota", retry_after=10),
+            },
+        )
+
+    def second(query, *args, **kwargs):
+        now[0] += 15
+        return result(query, title="fresh " + query)
+
+    run_batch(src, dst, search_fn=first, clock=lambda: now[0])
+    now[0] += 5
+    saved = run_batch(src, dst, search_fn=second, clock=lambda: now[0])
+    assert saved["queries"][1]["papers"][0]["title"] == "fresh partial"
+    assert saved["stats"]["ok"] == 2

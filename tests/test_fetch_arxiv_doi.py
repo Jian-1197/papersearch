@@ -298,3 +298,25 @@ def test_paper_doi_fallback_for_arxiv_identifier(tmp_path, monkeypatch):
     )
     assert PDF in res
     assert any("api.unpaywall.org/v2/10.1234%2Fabc.def" in u for u in s3.calls)
+
+
+def test_pinned_pdf_excludes_other_revisions_and_unversioned_fallback(tmp_path):
+    store = Store(tmp_path)
+    v1 = parse_id("1706.03762v1")
+    v7 = parse_id("1706.03762v7")
+    url = "https://arxiv.org/pdf/1706.03762v7.pdf"
+    session = _ArxivOnlySession({url: _MINIMAL_PDF})
+    paper = Paper(
+        title="", source="openalex", doi="10.1234/abc",
+        pdf_url="https://arxiv.org/pdf/1706.03762v1.pdf",
+    )
+    report = fetch_pdf(v7, store=store, session=session, paper=paper)
+    assert report.ok and session.calls == [url]
+    alias = parse_id("10.48550/arXiv.1706.03762v7")
+    assert fetch_pdf(alias, store=store, session=session).cached
+    assert not store.lookup(v1, PDF)
+    assert not store.lookup(parse_id("1706.03762"), PDF)
+    session = _ArxivOnlySession({})
+    unavailable = fetch_pdf(v7, store=store, session=session, paper=paper, use_cache=False, deep=True)
+    assert not unavailable.ok and session.calls == [url]
+    assert unavailable.queried_resolvers == 0

@@ -185,3 +185,9 @@ class TestUnknown:
     def test_non_string_rejected(self):
         with pytest.raises(TypeError):
             parse_id(12345)  # type: ignore[arg-type]
+
+
+def test_ncbi_landing_links_roundtrip():
+    assert parse_id("https://pubmed.ncbi.nlm.nih.gov/26017442/?ref=abc").cache_identity == parse_id("26017442").cache_identity
+    assert parse_id("https://pmc.ncbi.nlm.nih.gov/articles/PMC123456/").cache_identity == parse_id("PMC123456").cache_identity
+    assert not parse_id("https://pmc.ncbi.nlm.nih.gov/articles/PMC123456invalid").is_known

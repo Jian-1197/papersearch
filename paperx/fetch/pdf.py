@@ -25,7 +25,7 @@ from typing import Callable, Optional
 import requests
 
 from ..core.env import get_env
-from ..core.ids import DOI, PaperId, canonicalize_arxiv_alias, parse_doi, parse_id
+from ..core.ids import ARXIV, DOI, PaperId, canonicalize_arxiv_alias, parse_doi, parse_id
 from ..core.quota import QuotaCache
 from ..core.store import HTML, LATEX, PDF, Artifact, Store
 from .download import DownloadResult, create_session, download_to_tempfile
@@ -76,60 +76,60 @@ class FetchReport:
     notes: list[str] = field(default_factory=list)
     issues: list[ResolverIssue] = field(default_factory=list)
     queried_resolvers: int = 0
+    has_oa_candidates: bool = False
 
     @property
     def ok(self) -> bool:
         return self.artifact is not None
 
-    @property
-    def error_kind(self) -> str:
-        """Classify a failed PDF fetch into ``not_available`` vs upstream failure kinds."""
-        if self.artifact is not None:
-            return ""
+    def _failure(self) -> tuple[str, Optional[int]]:
+        """Choose a single cause so the status always refers to the reported error."""
+        if self.ok:
+            return "", None
         if self.issues:
-            return self.issues[0].kind or "unknown"
+            issue = self.issues[0]
+            return issue.kind or "unknown", issue.status_code
 
-        confirmed_no_oa = self.queried_resolvers > 0 and not self.issues
+        first_status = None
         for attempt in self.attempts:
             if attempt.ok:
                 continue
+            first_status = first_status or attempt.status
             kind = attempt.error_kind or "unknown"
             if kind in _CORPUS_MISS_KINDS:
                 continue
-            # Non-arXiv publisher 401/403 with clean OA resolver confirmation is
-            # a confirmed paywall (not_available); arXiv 403 or unconfirmed
-            # publisher 403 remains an upstream block (http_4xx).
+            # A publisher block counts as a paywall only with clean OA confirmation.
             if (
                 kind == "http_4xx"
                 and attempt.status in {401, 403}
                 and attempt.origin != "arxiv"
-                and confirmed_no_oa
+                and self.queried_resolvers > 0
+                and not self.has_oa_candidates
             ):
                 continue
-            return kind
-        return "not_available"
+            return kind, attempt.status
+        return "not_available", first_status
+
+    @property
+    def error_kind(self) -> str:
+        return self._failure()[0]
 
     @property
     def error_status(self) -> Optional[int]:
-        if self.artifact is not None:
-            return None
-        for issue in self.issues:
-            if issue.status_code is not None:
-                return issue.status_code
-        for attempt in self.attempts:
-            if not attempt.ok and attempt.status is not None:
-                return attempt.status
-        return None
+        return self._failure()[1]
 
     @property
     def reason(self) -> str:
-        """A one-line summary suitable for a CLI error message."""
+        """Report both resolver and transfer failures in priority order."""
         if self.ok:
             return "ok"
-        if not self.attempts:
-            base = "no retrievable copy found"
-            return f"{base} ({'; '.join(self.notes)})" if self.notes else base
-        return "; ".join(f"{a.origin}: {a.reason}" for a in self.attempts)
+        messages = [issue.format() for issue in self.issues]
+        messages.extend(f"{a.origin}: {a.reason}" for a in self.attempts if not a.ok)
+        messages.extend(self.notes)
+        detail = "; ".join(dict.fromkeys(messages))
+        if self.attempts:
+            return detail
+        return f"no retrievable copy found ({detail})" if detail else "no retrievable copy found"
 
 
 def fetch_pdf(
@@ -252,7 +252,6 @@ def fetch_pdf(
     if fallback_doi_id is not None:
         email = get_env("UNPAYWALL_EMAIL", "")
         core_api_key = get_env("CORE_API_KEY", "")
-        any_resolver_candidate = False
         stage_issues: list[ResolverIssue] = []
         for stage in resolver_chain(deep=deep):
             if stage == "unpaywall" and not email:
@@ -270,7 +269,7 @@ def fetch_pdf(
                 quota_cache=quota_cache,
             )
             if stage_candidates:
-                any_resolver_candidate = True
+                report.has_oa_candidates = True
             if fallback_doi_id != identifier:
                 stage_candidates = [
                     Candidate(
@@ -288,7 +287,7 @@ def fetch_pdf(
             report.issues.extend(stage_issues)
             report.notes.extend(issue.format() for issue in stage_issues)
 
-        if not any_resolver_candidate and not stage_issues:
+        if not report.has_oa_candidates and not stage_issues:
             # 'no retrievable copy' and 'we never asked the one service that
             # might have had it' are very different answers, and the second is
             # fixable by the user. Saying nothing here made a missing contact
@@ -317,7 +316,7 @@ def fetch_pdf(
             if not report.attempts:
                 logger.info("no PDF candidates for %s", identifier)
             return report
-        if not email and stage_issues:
+        if not email:
             report.notes.append(
                 "Unpaywall was not queried because no contact address is "
                 "configured; set one with 'paperx config set email you@example.org'"
@@ -334,6 +333,9 @@ def _fallback_doi_for(
     paper,
 ) -> Optional[PaperId]:
     """Return a DOI PaperId for OA resolution after direct candidates fail."""
+    # A publisher copy or unversioned OA result cannot prove an arXiv revision.
+    if canonical_identifier.kind == ARXIV and canonical_identifier.version:
+        return None
     if raw_identifier.kind == DOI:
         return raw_identifier
     raw_text = getattr(canonical_identifier, "raw", "")
@@ -482,6 +484,9 @@ def _candidates(
         if candidate.url and candidate.url not in seen:
             seen.add(candidate.url)
             ordered.append(candidate)
+
+    if identifier.kind == ARXIV and identifier.version:
+        return candidates_for(identifier)
 
     if paper is not None and getattr(paper, "pdf_url", ""):
         # OpenAlex marks an 'oa_url' that is frequently a landing page; the

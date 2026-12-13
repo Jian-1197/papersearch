@@ -17,9 +17,10 @@ import re
 from typing import Any, Optional
 
 from ..core.dates import parse_publication_date
+from ..core.env import get_env
 from ..core.ids import parse_zenodo, parse_zenodo_doi
 from ..core.model import AuthorName, BiblioMeta, ExternalIds, Paper
-from .base import BaseSource, get_env, parse_year_range
+from .base import BaseSource, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +71,12 @@ class ZenodoSearcher(BaseSource):
         super().__init__(registry=registry, session=session)
         self.access_token = (access_token or get_env("ZENODO_ACCESS_TOKEN", "")).strip()
         if self.access_token:
-            self.session.headers.update({"Authorization": f"Bearer {self.access_token}"})
             logger.info("Zenodo: using an access token for authenticated requests.")
         else:
             logger.debug("Zenodo: no access token; using the public API.")
+
+    def _bearer_token(self) -> str:
+        return self.access_token
 
     @classmethod
     def _build_search_query(cls, query: str) -> str:

@@ -28,7 +28,6 @@ from typing import Any, Optional
 
 import requests
 
-from ..core.config import Settings
 from ..core.ids import PaperId, canonicalize_arxiv_alias, parse_id
 from ..core.ratelimit import RateLimiterRegistry
 from ..core.store import HTML, LATEX, PDF, Artifact, Store

@@ -258,8 +258,9 @@ class TestMultiTableAndNestedTables:
 class TestP1FiguresCellsAndCounters:
     def test_multi_image_figure_preserves_all_urls_and_cli_no_truncation(self):
         import io
-        from paperx.cli.renderers import _render_html_files
+
         from paperx.cli.output import Output
+        from paperx.cli.renderers import _render_html_files
 
         long_url_1 = "2504.06921v1/figures/very_long_directory_name/0069_volume_comparison_view.png"
         long_url_2 = "2504.06921v1/figures/very_long_directory_name/0377_volume_comparison_view.png"
@@ -488,8 +489,9 @@ class TestAuditHardening:
 
     def test_table_footnotes_preserved_and_cli_table_prints_image_urls(self):
         import io
-        from paperx.cli.renderers import _render_html_table
+
         from paperx.cli.output import Output
+        from paperx.cli.renderers import _render_html_table
 
         markup = _wrap(
             '<figure class="ltx_table" id="S3.T1">'
@@ -557,8 +559,9 @@ class TestAuditHardening:
 
     def test_empty_or_svg_table_figure_falls_back_and_subtable_notes_preserved(self):
         import io
-        from paperx.cli.renderers import _render_html_table
+
         from paperx.cli.output import Output
+        from paperx.cli.renderers import _render_html_table
 
         markup = _wrap(
             # Empty layout <table> beside <img> must not make the ltx_table vanish.

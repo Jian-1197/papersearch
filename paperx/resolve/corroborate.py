@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import logging
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
 from ..core.http import classify_source_error
+from ..core.identity import conflicting_publications
+from ..core.ids import normalise_bare_doi
 from ..core.model import Paper
 from .audit import crosscheck_pair
 from .matching import fill_from_secondary
@@ -42,7 +44,14 @@ def effective_secondary_refs(paper: Paper) -> Optional[int]:
 def checked_call(fn: Callable[[], Any]) -> tuple[Any, Optional[BaseException]]:
     """Invoke a source lookup, returning ``(result, None)`` or ``(None, exc)``."""
     try:
-        return fn(), None
+        # Enrichment and trace attachment mutate their working records. Never
+        # publish those changes back into a connector's cache or a later query.
+        result = fn()
+        if isinstance(result, Paper):
+            result = result.clone()
+        elif isinstance(result, list):
+            result = [p.clone() if isinstance(p, Paper) else p for p in result]
+        return result, None
     except Exception as exc:
         logger.warning("metadata resolution lookup failed: %s", exc)
         return None, exc
@@ -84,6 +93,15 @@ def upstream_error_record(
     )
 
 
+def _check_lookup_doi(requested: str, result: Paper | None) -> Paper | None:
+    if result is None or not result.doi or is_any_preprint_doi(requested):
+        return result
+    expected = normalise_bare_doi(requested)
+    if expected not in {normalise_bare_doi(result.doi), normalise_bare_doi(result.biblio.published_doi)}:
+        raise ValueError(f"provider returned a different DOI for {requested}")
+    return result
+
+
 def lookup_published_doi_checked(
     doi: str, factory: SourceFactory
 ) -> tuple[Optional[Paper], list[tuple[str, BaseException]], Optional[BaseException]]:
@@ -93,19 +111,48 @@ def lookup_published_doi_checked(
     fallback OpenAlex hit occurred after a Crossref 404 vs a Crossref outage.
     """
     errors: list[tuple[str, BaseException]] = []
-    cr, exc1 = checked_call(lambda: factory("crossref").get_paper_by_doi(doi))
+    cr, exc1 = checked_call(lambda: _check_lookup_doi(doi, factory("crossref").get_paper_by_doi(doi)))
     if cr is not None:
         return cr, [], None
     if is_upstream_failure(exc1):
         assert exc1 is not None
         errors.append(("crossref", exc1))
-    oa, exc2 = checked_call(lambda: factory("openalex").get_paper_by_id(f"doi:{doi}"))
+    oa, exc2 = checked_call(lambda: _check_lookup_doi(doi, factory("openalex").get_paper_by_id(f"doi:{doi}")))
     if oa is not None:
         return oa, [], exc1
     if is_upstream_failure(exc2):
         assert exc2 is not None
         errors.append(("openalex", exc2))
     return None, errors, exc1
+
+
+def corroborate_pair(
+    primary: Paper, secondary: Paper, primary_label: str, secondary_label: str
+) -> CorroborationOutcome:
+    """Check independent records before borrowing any fields, IDs or references."""
+    warnings = crosscheck_pair(
+        primary, secondary, primary_label=primary_label, secondary_label=secondary_label
+    )
+    if conflicting_publications(primary, secondary) or any(w["severity"] == "high" for w in warnings):
+        detail = f"{primary_label} and {secondary_label} disagree on the work identity"
+        warnings.append(
+            {
+                "code": "PUBLICATION_IDENTITY_CONFLICT",
+                "severity": "high",
+                "message": detail,
+                "hint": "Check the original record and publisher before importing.",
+            }
+        )
+        return CorroborationOutcome(warnings=warnings, status="conflict", detail=detail)
+
+    refs = effective_secondary_refs(secondary)
+    fill_from_secondary(primary, secondary)
+    return CorroborationOutcome(
+        warnings=warnings,
+        status="verified",
+        detail=f"cross-checked {primary_label} against {secondary_label}",
+        secondary_reference_count=refs,
+    )
 
 
 def corroborate_crossref_with_openalex(
@@ -118,19 +165,7 @@ def corroborate_crossref_with_openalex(
         return CorroborationOutcome(status="not_applicable")
     oa, oa_exc = checked_call(lambda: factory("openalex").get_paper_by_id(f"doi:{doi}"))
     if oa is not None:
-        fill_from_secondary(primary, oa)
-        warnings = crosscheck_pair(
-            primary,
-            oa,
-            primary_label=primary.source or "Crossref",
-            secondary_label="OpenAlex",
-        )
-        return CorroborationOutcome(
-            warnings=warnings,
-            status="verified",
-            detail="cross-checked against OpenAlex",
-            secondary_reference_count=effective_secondary_refs(oa),
-        )
+        return corroborate_pair(primary, oa, "Crossref", "OpenAlex")
     if is_upstream_failure(oa_exc):
         return CorroborationOutcome(
             status="unavailable",
@@ -159,23 +194,12 @@ def enrich_published_from_crossref(
         cr, cr_exc = checked_call(lambda: factory("crossref").get_paper_by_doi(doi))
         if cr is not None:
             if is_published_candidate(cr):
-                sec_refs = effective_secondary_refs(record)
-                fill_from_secondary(cr, record)
+                cc = corroborate_pair(cr, record, "Crossref", record_label)
+                if cc.status == "conflict":
+                    return record, cc, False
                 if sync_ids is not None:
                     sync_ids(cr)
-                cc_warnings = crosscheck_pair(
-                    cr, record, primary_label="Crossref", secondary_label=record_label
-                )
-                return (
-                    cr,
-                    CorroborationOutcome(
-                        warnings=cc_warnings,
-                        status="verified",
-                        detail=f"cross-checked Crossref against {record_label}",
-                        secondary_reference_count=sec_refs,
-                    ),
-                    True,
-                )
+                return cr, cc, True
             if is_non_published_crossref(cr):
                 strip_disqualified_doi(record, doi)
                 if not record.preprint.preprint_doi:
@@ -186,23 +210,10 @@ def enrich_published_from_crossref(
         if record.source != "openalex":
             oa, oa_exc = checked_call(lambda: factory("openalex").get_paper_by_id(f"doi:{doi}"))
             if oa is not None:
-                sec_refs = effective_secondary_refs(oa)
-                fill_from_secondary(record, oa)
+                cc = corroborate_pair(record, oa, record_label, "OpenAlex")
                 if sync_ids is not None:
                     sync_ids(record)
-                cc_warnings = crosscheck_pair(
-                    record, oa, primary_label=record_label, secondary_label="OpenAlex"
-                )
-                return (
-                    record,
-                    CorroborationOutcome(
-                        warnings=cc_warnings,
-                        status="verified",
-                        detail=f"cross-checked {record_label} against OpenAlex",
-                        secondary_reference_count=sec_refs,
-                    ),
-                    False,
-                )
+                return record, cc, False
             if is_upstream_failure(cr_exc) or is_upstream_failure(oa_exc):
                 return (
                     record,

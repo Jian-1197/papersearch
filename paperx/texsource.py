@@ -49,12 +49,12 @@ from typing import Optional
 
 from .core.io import (
     DEFAULT_MAX_CHARS,
-    MAX_ARCHIVE_MEMBER_BYTES as MAX_MEMBER_BYTES,
     ArchiveError,
     chunk_text,
-    detect_format as _core_detect_format,
     safe_extract_archive,
 )
+from .core.io import MAX_ARCHIVE_MEMBER_BYTES as MAX_MEMBER_BYTES
+from .core.io import detect_format as _core_detect_format
 
 logger = logging.getLogger(__name__)
 

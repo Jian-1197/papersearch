@@ -8,17 +8,15 @@ from typing import Any, Optional
 import pytest
 import requests
 
-from paperx.cli import app
 from paperx.cli.renderers import _format_unavailable_reason
 from paperx.core.config import DEFAULT_SOURCES, OPT_IN_SOURCES, REGISTERED_SOURCES, Settings
 from paperx.core.health import SourceHealth
-from paperx.core.http import QuotaExhausted, SourceCooldown
 from paperx.core.model import Paper
 from paperx.core.quota import HTTP_4XX_COOLDOWN_SECONDS, QuotaCache
 from paperx.core.ratelimit import RateLimiterRegistry
-from paperx.core.userconfig import CONFIG_KEYS, KNOWN_KEYS, _KEY_TO_ENV, quota_sources_for_key
+from paperx.core.userconfig import _KEY_TO_ENV, CONFIG_KEYS, KNOWN_KEYS, quota_sources_for_key
 from paperx.sources import SOURCES, build, search_all_sync
-from paperx.sources.arxiv import ArxivRateLimitError, ArxivSearcher
+from paperx.sources.arxiv import ArxivRateLimitError
 
 
 class _FakeResponse:
@@ -68,7 +66,9 @@ class _ScriptedSession:
                 "url": url,
                 "params": dict(params) if isinstance(params, dict) else params,
                 "headers": dict(headers) if isinstance(headers, dict) else headers,
-                "session_headers": dict(self.headers),
+                "request_headers": requests.Request(
+                    "GET", url, auth=kwargs.get("auth"), headers={**self.headers, **(headers or {})}
+                ).prepare().headers,
                 "timeout": timeout,
             }
         )
@@ -385,7 +385,7 @@ def test_quota_cooldown_and_http_error_classification_contracts(source_name: str
     assert res_403_3.source_status[source_name] == {
         "kind": "http_4xx",
         "status_code": 403,
-        "message": f"skipped: HTTP 403 repeated 2 times; cooling down for 10m",
+        "message": "skipped: HTTP 403 repeated 2 times; cooling down for 10m",
         "retry_after": int(HTTP_4XX_COOLDOWN_SECONDS),
         "skipped": True,
     }
@@ -502,10 +502,10 @@ def test_core_anonymous_fallback_retries_5xx_and_isolates_4xx_scope(tmp_path: Pa
     )
     papers = core_ok.search("gnn", limit=1)
     assert [p.title for p in papers] == ["Recovered"]
-    assert sess_ok.calls[0]["session_headers"].get("Authorization") == "Bearer bad-key"
-    assert "Authorization" not in sess_ok.calls[1]["session_headers"]
-    assert "Authorization" not in sess_ok.calls[2]["session_headers"]
-    assert core_ok.session.headers.get("Authorization") == "Bearer bad-key"
+    assert sess_ok.calls[0]["request_headers"].get("Authorization") == "Bearer bad-key"
+    assert "Authorization" not in sess_ok.calls[1]["request_headers"]
+    assert "Authorization" not in sess_ok.calls[2]["request_headers"]
+    assert "Authorization" not in core_ok.session.headers
 
     # If anonymous fallback ALSO returns 403 twice, cooldown applies ONLY to anonymous scope.
     for _ in range(2):
@@ -553,3 +553,36 @@ def test_single_id_lookup_404_vs_outage_contract(source_name: str, identifier: s
     lookup_to = c_to.get_paper_by_doi if source_name == "crossref" else c_to.get_paper_by_id
     with pytest.raises(Exception):
         lookup_to(identifier)
+
+
+def test_shared_transport_keeps_provider_credentials_isolated(monkeypatch):
+    """Exercise requests' actual header preparation. No I/O, no live credentials."""
+    from urllib.parse import urlsplit
+
+    from paperx.sources import CORESearcher, OpenAlexSearcher, OpenReviewSearcher, ZenodoSearcher
+
+    session = requests.Session()
+    session.trust_env = False
+    seen = []
+
+    def capture(request, **kwargs):
+        seen.append((urlsplit(request.url).hostname, request.headers.get("Authorization")))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"{}"
+        return response
+
+    monkeypatch.setattr(session, "send", capture)
+    oa = OpenAlexSearcher(api_key="oa-example", session=session)
+    core = CORESearcher(api_key="core-example", session=session)
+    zen = ZenodoSearcher(access_token="zen-example", session=session)
+    review = OpenReviewSearcher(session=session)
+    for provider in (oa, core, zen, review):
+        provider._get()
+    assert seen == [
+        ("api.openalex.org", "Bearer oa-example"),
+        ("api.core.ac.uk", "Bearer core-example"),
+        ("zenodo.org", "Bearer zen-example"),
+        ("api2.openreview.net", None),
+    ]
+    assert "Authorization" not in session.headers and session.auth is None

@@ -24,10 +24,12 @@ import random
 import threading
 import time
 from contextlib import contextmanager
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, Optional, TypeVar
 from urllib.parse import urlsplit
 
 from .config import DEFAULT_INTERVAL, Settings
+
+T = TypeVar("T")
 
 #: Process-wide shared registry. The lock plus the lazy global live here (in
 #: core, importable by every layer) rather than in sources.base, because the

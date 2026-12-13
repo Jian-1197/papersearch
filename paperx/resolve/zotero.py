@@ -351,7 +351,7 @@ def _extract_pmid(paper: Paper) -> str:
 
 
 def _extract_pmcid(paper: Paper) -> str:
-    for candidate in (paper.external_ids.pmcid, paper.paper_id):
+    for candidate in (paper.external_ids.pmcid, paper.paper_id if paper.source == "europepmc" else ""):
         parsed = parse_pmcid(candidate) if candidate else None
         if parsed is not None:
             return parsed.value
@@ -503,6 +503,7 @@ _MAGIC_WAND_SUPPRESS_CODES = frozenset(
         "CROSS_SOURCE_TITLE_MISMATCH",
         "CROSS_SOURCE_AUTHOR_MISMATCH",
         "MULTIPLE_PUBLISHED_CANDIDATES",
+        "PUBLICATION_IDENTITY_CONFLICT",
         "UNCORROBORATED_TITLE_UPGRADE",
         "INSTITUTIONAL_AUTHOR_ANOMALY",
         "SUSPICIOUS_DOI_PROVENANCE",

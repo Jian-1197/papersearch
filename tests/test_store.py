@@ -80,13 +80,14 @@ class TestIndex:
         assert found is not None and found.digest == artifact.digest
         assert store.lookup_metadata(ident, "pdf")["title"] == "A Paper"
 
-    def test_versioned_and_bare_share_record(self, store: Store):
-        """The whole point of splitting version out of the value."""
+    def test_unknown_revision_is_not_a_pinned_download(self, store: Store):
+        """An unversioned request supplies no evidence of the downloaded revision."""
         bare = parse_id("2406.13155")
         versioned = parse_id("2406.13155v3")
         artifact = store.put_bytes(b"%PDF", kind="pdf")
         store.bind(bare, "pdf", artifact)
-        assert store.lookup(versioned, "pdf") is not None
+        assert store.lookup(versioned, "pdf") is None
+        assert store.lookup(bare, "pdf") == artifact
 
     def test_legacy_slash_id(self, store: Store):
         ident = parse_id("hep-th/9901001")
@@ -131,3 +132,35 @@ class TestStats:
 
     def test_empty(self, store: Store):
         assert store.stats() == {"objects": 0, "bytes": 0}
+
+
+@pytest.mark.parametrize("kind", ["pdf", "latex", "html", "meta"])
+def test_legacy_binding_only_matches_its_original_revision(store, kind):
+    import json
+
+    v1 = parse_id("hep-th/9901001v1")
+    v2 = parse_id("hep-th/9901001v2")
+    bare = parse_id("hep-th/9901001")
+    a = store.put_bytes(b"old version", kind=kind)
+    b = store.put_bytes(b"new version", kind=kind)
+    path = store.root / "index" / kind / "hep-th__9901001.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "id_kind": "arxiv", "id_value": v1.value, "id_version": "v1",
+        "artifact_kind": kind, "metadata": {"title": "Old"}, "digest": a.digest,
+    }), encoding="utf-8")
+    assert store.lookup(v1, kind) == a
+    assert store.lookup_metadata(v1, kind)["title"] == "Old"
+    for miss in (bare, v2):
+        assert store.lookup(miss, kind) is None
+        assert not store.lookup_metadata(miss, kind)
+    store.bind(v2, kind, b, title="New")
+    assert store.lookup(v1, kind) == a
+    assert store.lookup(v2, kind) == b
+    assert store.lookup_metadata(v2, kind)["title"] == "New"
+    assert store.gc()["orphans"] == 0
+    store.bind(bare, kind, b, title="Unpinned")
+    assert store.lookup(bare, kind) == b
+    assert store.lookup(v1, kind) == a
+    assert store.lookup(v2, kind) == b
+    assert store.stats()["objects"] == 2

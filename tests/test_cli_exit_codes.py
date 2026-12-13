@@ -9,12 +9,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from paperx.cli import app
-from paperx.cli import commands
-from paperx.cli import search_batch
+from paperx.cli import app, commands, search_batch
 from paperx.cli.output import EXIT_NOT_FOUND, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
 from paperx.core.health import SourceHealth
 from paperx.core.model import Paper
@@ -485,12 +484,13 @@ class TestFetchTexHtmlWatchExitCodes:
         assert html_err["error_kind"] == "http_4xx"
 
         # 3. Timeout on fetch_latex / fetch_html propagates through ensure() -> EXIT_PARTIAL (3).
+        import requests
+
         from paperx import fetch as fetch_mod
-        from paperx.fetch.tex import fetch_latex
-        from paperx.fetch.html import fetch_html
         from paperx.core.ids import parse_id
         from paperx.core.store import Store
-        import requests
+        from paperx.fetch.html import fetch_html
+        from paperx.fetch.tex import fetch_latex
 
         class _TimeoutSession:
             def get(self, *a, **kw):
@@ -526,9 +526,9 @@ class TestFetchTexHtmlWatchExitCodes:
     def test_fetch_exit_codes_for_arxiv_outage_vs_paywall_vs_partial(
         self, tmp_path: Path, monkeypatch, capsys
     ):
-        from paperx.fetch import EnsureResult
         from paperx.core.ids import parse_id
         from paperx.core.store import LATEX, Artifact
+        from paperx.fetch import EnsureResult
 
         monkeypatch.setenv("PAPERX_HOME", str(tmp_path))
 

@@ -7,17 +7,18 @@ Layering (one implementation per concern):
     fetch/        retrieve bytes into the store           -> Artifact
     texsource.py  lossless arXiv LaTeX splicing & figure rendering
     htmlsource.py arXiv HTML (LaTeXML) projection to Markdown & tables
+    resolve/      publication matching, cross-checks and Zotero metadata
     cli/          command-line interface & rendering
 
-Design rule: a layer may call the layer below it and nothing else.
-'sources' never writes to disk; 'fetch' never interprets document content;
-'texsource' and 'htmlsource' never touch the network.
+The core provides shared storage and request policy. Sources record cooldowns
+through core. The TeX and HTML readers operate on local artifacts only.
 """
 
 try:
     from ._version import __version__
 except ImportError:
-    from importlib.metadata import PackageNotFoundError, version as _pkg_version
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as _pkg_version
 
     try:
         __version__ = _pkg_version("paperx")

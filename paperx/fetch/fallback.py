@@ -25,8 +25,8 @@ needs in order to act.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from urllib.parse import quote, urlsplit
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from paperx.core.config import (
@@ -192,6 +191,7 @@ class TestSecretMasking:
 
     def test_cli_config_masks_secrets_and_supports_reveal(self, tmp_path: Path, monkeypatch, capsys):
         import json
+
         from paperx.cli import app
         from paperx.cli.output import EXIT_OK
         from paperx.core.userconfig import load

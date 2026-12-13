@@ -182,3 +182,47 @@ def test_cli_watch_add_rejects_unknown_source(tmp_path: Path, monkeypatch, capsy
     err = capsys.readouterr().err
     assert "unknown source(s): not_a_source" in err
     assert not (tmp_path / "watch.json").exists()
+
+
+def test_conflicting_arxiv_ids_never_merge_on_title_in_search_or_watch(tmp_path, monkeypatch):
+    from paperx.core.model import dedupe
+
+    def paper(identifier):
+        return Paper(title="New Methods", authors=["A. Smith"], source="arxiv", paper_id=identifier)
+
+    a, b, v2 = paper("2401.12345v1"), paper("2402.12345v1"), paper("2401.12345v2")
+    assert len(dedupe([a, b, v2], merge_fuzzy=True)) == 2
+    monkeypatch.setattr("paperx.sources.search_all_sync", _fake_search([[a, b], [v2, b]]))
+    store = WatchStore(tmp_path / "watch.json")
+    store.add("methods")
+    assert store.check("methods")[0]["new"] == 2
+    assert store.check("methods")[0]["new"] == 0
+
+
+def test_v2_history_with_unassociated_doi_does_not_swallow_new_work(tmp_path, monkeypatch):
+    path = tmp_path / "watch.json"
+    path.write_text(json.dumps({"version": 2, "watches": [{
+        "topic": "editorial",
+        "seen": {"doi:10.1234/a": "", "ntitle:editorial|surname:smith": ""},
+    }]}), encoding="utf-8")
+    def paper(doi):
+        return Paper(title="Editorial", authors=["Alice Smith"], source="crossref", doi=doi)
+    papers = [paper("10.1234/a"), paper("10.1234/b")]
+    monkeypatch.setattr("paperx.sources.search_all_sync", _fake_search([papers, papers]))
+    store = WatchStore(path)
+    assert [p["doi"] for p in store.check("editorial")[0]["papers"]] == ["10.1234/b"]
+    assert store.check("editorial")[0]["new"] == 0
+
+
+@pytest.mark.parametrize("invalid", ["{", "[]", '{"watches": [{"topic": "keep"}, {}]}'])
+def test_add_cannot_overwrite_unreadable_history(tmp_path, invalid):
+    path = tmp_path / "watch.json"
+    path.write_text(invalid, encoding="utf8")
+    with pytest.raises(ValueError):
+        WatchStore(path).add("new topic")
+    assert path.read_text(encoding="utf8") == invalid
+
+
+def test_whitespace_topic_rejected(tmp_path):
+    with pytest.raises(ValueError):
+        WatchStore(tmp_path / "watch.json").add("  ")

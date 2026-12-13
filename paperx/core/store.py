@@ -26,13 +26,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Optional
 
 from .config import Settings
-from .ids import PaperId
+from .ids import ARXIV, PaperId
 from .io import atomic_write_bytes, atomic_write_json, format_bytes
 
 #: Kinds of artifact the pipeline can produce.
@@ -45,6 +46,10 @@ META = "meta"
 #: Hard ceilings, matching what the upstream connectors enforced.
 MAX_ARTIFACT_BYTES = 100 * 1024 * 1024  # arXiv PDF limit upstream
 CHUNK = 1 << 16
+
+
+def _valid_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 class StoreError(RuntimeError):
@@ -90,6 +95,8 @@ class Store:
     # -- paths ------------------------------------------------------------
 
     def _object_path(self, digest: str) -> Path:
+        if not _valid_digest(digest):
+            raise StoreError("expected a SHA-256 digest")
         return self.root / "objects" / digest[:2] / digest
 
     def _index_path(self, kind: str, key: str) -> Path:
@@ -126,7 +133,7 @@ class Store:
             )
         digest = hashlib.sha256(data).hexdigest()
         target = self._object_path(digest)
-        if not target.exists():
+        if not target.exists() or target.stat().st_size != len(data):
             atomic_write_bytes(
                 target,
                 data,
@@ -194,9 +201,44 @@ class Store:
 
     # -- index ------------------------------------------------------------
 
+    def _binding_path(self, identifier: PaperId, kind: str) -> Path:
+        """The work stem is versionless. Artifact bindings are revision-specific."""
+        if not identifier.is_known:
+            raise StoreError("cannot bind an unknown identifier")
+        if identifier.kind == ARXIV:
+            key = identifier.filesystem_stem + (identifier.version or ".unversioned")
+        else:
+            # Flattening '/' into '__' was lossy, and unqualified numeric IDs
+            # collided across registries. A digest also preserves case on Windows.
+            canonical = json.dumps(identifier.cache_identity, separators=(",", ":"))
+            key = f"{identifier.kind}-{hashlib.sha256(canonical.encode()).hexdigest()}"
+        return self._index_path(kind, key)
+
+    def _binding(self, identifier: PaperId, kind: str) -> dict[str, Any]:
+        """Read only a binding for this exact request, including legacy indexes.
+
+        Older versions used a single bare path and stored the requested revision
+        inside the JSON. Treat a mismatch or missing version as a cache miss for
+        pinned requests. Never guess which revision an unversioned download was.
+        """
+        path = self._binding_path(identifier, kind)
+        try:
+            if not path.is_file():
+                # Only consult old flat indexes when their name is usable here.
+                path = self._index_path(kind, identifier.filesystem_stem)
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, StoreError):
+            return {}
+        if not isinstance(row, dict) or row.get("artifact_kind") != kind:
+            return {}
+        if not isinstance(row.get("id_value"), str):
+            return {}
+        stored = PaperId(row.get("id_kind"), row["id_value"], row.get("id_version"))
+        return row if stored.cache_identity == identifier.cache_identity else {}
+
     def bind(self, identifier: PaperId, kind: str, artifact: Artifact, **metadata: Any) -> None:
         """Associate an identifier + artifact kind with a stored object."""
-        path = self._index_path(kind, identifier.filesystem_stem)
+        path = self._binding_path(identifier, kind)
         payload = {
             "id_kind": identifier.kind,
             "id_value": identifier.value,
@@ -215,31 +257,17 @@ class Store:
         )
 
     def lookup(self, identifier: PaperId, kind: str) -> Optional[Artifact]:
-        path = self._index_path(kind, identifier.filesystem_stem)
-        if not path.is_file():
-            return None
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        digest = payload.get("digest")
-        if not isinstance(digest, str):
+        row = self._binding(identifier, kind)
+        digest = row.get("digest")
+        if not _valid_digest(digest):
             return None
         artifact = self.get(digest, kind=kind)
-        if artifact is None:
-            # Index without object: treat as a miss so the caller refetches.
+        if artifact is None or row.get("size", artifact.size) != artifact.size:
             return None
         return artifact
 
     def lookup_metadata(self, identifier: PaperId, kind: str) -> dict[str, Any]:
-        path = self._index_path(kind, identifier.filesystem_stem)
-        if not path.is_file():
-            return {}
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        meta = payload.get("metadata")
+        meta = self._binding(identifier, kind).get("metadata")
         return meta if isinstance(meta, dict) else {}
 
     # -- maintenance ------------------------------------------------------
@@ -258,7 +286,7 @@ class Store:
                         total += blob.stat().st_size
         return {"objects": objects, "bytes": total}
 
-    def iter_index(self, kind: Optional[str] = None) -> Iterator[tuple[str, dict[str, Any]]]:
+    def iter_index(self, kind: Optional[str] = None, *, strict: bool = False) -> Iterator[tuple[str, dict[str, Any]]]:
         root = self.root / "index"
         if not root.is_dir():
             return
@@ -267,17 +295,23 @@ class Store:
             kind_dir = root / kind_name
             if not kind_dir.is_dir():
                 continue
-            for entry in kind_dir.glob("*.json"):
+            for entry in kind_dir.iterdir():
+                if entry.suffix != ".json":
+                    continue
                 try:
                     payload = json.loads(entry.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
+                    if not isinstance(payload, dict) or not _valid_digest(payload.get("digest")):
+                        raise ValueError("missing or invalid digest")
+                except (OSError, ValueError) as exc:
+                    if strict:
+                        raise StoreError(f"cannot safely collect objects with unreadable index {entry}") from exc
                     continue
                 yield kind_name, payload
 
     def gc(self, *, dry_run: bool = True) -> dict[str, Any]:
         """Delete objects no index entry points at, or report reclaimable space."""
         referenced: set[str] = set()
-        for _kind, payload in self.iter_index():
+        for _kind, payload in self.iter_index(strict=True):
             digest = payload.get("digest")
             if isinstance(digest, str):
                 referenced.add(digest)
@@ -285,7 +319,9 @@ class Store:
         orphans: list[tuple[Path, int]] = []
         objects_root = self.root / "objects"
         for entry in sorted(objects_root.glob("*/*")) if objects_root.is_dir() else []:
-            if not entry.is_file() or entry.name.startswith("."):
+            if not _valid_digest(entry.name) or entry.parent.name != entry.name[:2]:
+                continue
+            if not entry.is_file() or entry.is_symlink() or not entry.resolve().is_relative_to(objects_root.resolve()):
                 continue
             if entry.name not in referenced:
                 orphans.append((entry, entry.stat().st_size))

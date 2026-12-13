@@ -18,19 +18,19 @@ download_pdf / read_paper / _get_paper_details are gone.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import logging
 import threading
+from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
 import requests
 
 from ..core.dates import parse_publication_date
-from ..core.http import without_session_auth
-from ..core.ids import extract_doi, parse_core
+from ..core.env import get_env
+from ..core.ids import parse_core
 from ..core.model import ExternalIds, Paper
 from ..core.quota import scope_fingerprint
-from .base import BaseSource, get_env, parse_year_range
+from .base import BaseSource, parse_year_range
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +59,11 @@ class CORESearcher(BaseSource):
         self.api_key = (api_key if api_key is not None else get_env("CORE_API_KEY", "")).strip()
         self._anon_local = threading.local()
         super().__init__(registry=registry, session=session)
-        if self.api_key:
-            self.session.headers.update({"Authorization": f"Bearer {self.api_key}"})
-        else:
+        if not self.api_key:
             logger.debug("No CORE API key; using the reduced-quota anonymous tier.")
+
+    def _bearer_token(self) -> str:
+        return "" if getattr(self._anon_local, "active", False) else self.api_key
 
     def _quota_scope(self) -> str:
         if getattr(self._anon_local, "active", False):
@@ -74,8 +75,7 @@ class CORESearcher(BaseSource):
         prev_active = getattr(self._anon_local, "active", False)
         self._anon_local.active = True
         try:
-            with without_session_auth(self.session):
-                yield
+            yield
         finally:
             self._anon_local.active = prev_active
 
@@ -166,8 +166,7 @@ class CORESearcher(BaseSource):
             return None
         if response.status_code in {401, 403} and self.api_key:
             # A rejected key must not turn a working anonymous search into a
-            # hard failure, so fall back once without it. Authorization must
-            # leave session.headers for the duration of the anonymous retry.
+            # hard failure. Only this retry chain runs without credentials.
             logger.warning(
                 "CORE rejected the API key (status=%s); retrying anonymously once.",
                 response.status_code,
@@ -236,8 +235,6 @@ class CORESearcher(BaseSource):
 
         abstract = item.get("abstract", "") or ""
         doi = item.get("doi", "")
-        if not doi and abstract:
-            doi = extract_doi(abstract)
 
         pub_date, _ = parse_publication_date(
             item.get("publishedDate"),

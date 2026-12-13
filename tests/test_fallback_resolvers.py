@@ -356,3 +356,20 @@ def test_fetch_pdf_doi_failing_direct_candidates_fall_back_to_oa_resolvers(tmp_p
     assert rep.ok
     assert [a.origin for a in rep.attempts] == ["crossref", "extra", "unpaywall"]
     assert rep.attempts[2].ok
+
+
+def test_blocked_oa_copy_is_not_a_confirmed_paywall(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPERX_UNPAYWALL_EMAIL", "test@example.org")
+    report = fetch_pdf(
+        parse_id("10.1234/oa"),
+        store=Store(tmp_path),
+        session=_RouterSession(
+            lambda url, kwargs: _FakeResponse(200, json_data={"best_oa_location": {"url_for_pdf": "https://example.org/a.pdf"}})
+            if "unpaywall" in url
+            else _FakeResponse(403)
+        ),
+        allow_title_check=False,
+    )
+    assert report.error_kind == "http_4xx"
+    assert report.error_status == 403
+    assert "403" in report.reason

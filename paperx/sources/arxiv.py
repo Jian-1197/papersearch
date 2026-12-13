@@ -158,16 +158,33 @@ class ArxivSearcher(BaseSource):
         }
         response = self._get_retrying(params=params, check_status=True)
 
-        feed = feedparser.parse(response.content)
+        return self._read_feed(response.content)[:limit]
+
+    @classmethod
+    def _read_feed(cls, content: bytes) -> list[Paper]:
+        """An empty Atom feed is a valid miss. A non-feed or failed query is not."""
+        try:
+            root = ElementTree.fromstring(content)
+        except ElementTree.ParseError as exc:
+            raise ValueError("arXiv returned invalid XML") from exc
+        if root.tag != _ATOM_FEED_TAG:
+            raise ValueError("arXiv returned a non-Atom response")
+        feed = feedparser.parse(content)
         papers: list[Paper] = []
         for entry in feed.entries:
-            try:
-                papers.append(self._paper_from_entry(entry))
-            except Exception as exc:
-                logger.warning("Error parsing arXiv entry: %s", exc)
+            entry_id = str(entry.get("id") or "")
+            if "/api/errors" in entry_id or (
+                not _ENTRY_ID_RE.fullmatch(entry_id) and str(entry.get("title", "")).lower() == "error"
+            ):
+                raise ValueError(f"arXiv API error: {str(entry.get('summary', ''))[:200]}")
+            if not _ENTRY_ID_RE.fullmatch(entry_id) or not str(entry.get("title") or "").strip():
                 continue
-            if len(papers) >= limit:
-                break
+            try:
+                papers.append(cls._paper_from_entry(entry))
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                logger.warning("Error parsing arXiv entry: %s", exc)
+        if not papers and (feed.entries or int(feed.feed.get("opensearch_totalresults", 0)) > 0):
+            raise ValueError("arXiv returned no usable entries in a nonempty feed")
         return papers
 
     def get_paper_by_id(self, arxiv_id: str) -> Optional[Paper]:
@@ -180,18 +197,14 @@ class ArxivSearcher(BaseSource):
         if parsed is None:
             return None
         response = self._get_retrying(params={"id_list": parsed.versioned}, check_status=True)
-        feed = feedparser.parse(response.content)
-        for entry in feed.entries:
-            entry_id = str(entry.get("id") or "")
-            if "/abs/" not in entry_id:
-                continue
-            if not (entry.get("title") or "").strip():
-                continue
-            try:
-                return self._paper_from_entry(entry)
-            except Exception as exc:
-                logger.warning("Error parsing arXiv entry for %s: %s", arxiv_id, exc)
-                return None
+        papers = self._read_feed(response.content)
+        for paper in papers:
+            actual = paper.arxiv_id()
+            if actual and actual.value.lower() == parsed.value.lower():
+                if not parsed.version or parsed.version == actual.version:
+                    return paper
+        if papers:
+            raise ValueError(f"arXiv returned a different identifier or version for {parsed.versioned}")
         return None
 
     # -- request path hooks -----------------------------------------------
@@ -357,7 +370,6 @@ class ArxivSearcher(BaseSource):
         for link in entry.get("links", []):
             if link.get("title") == "doi":
                 doi = doi or extract_doi(link.get("href", ""))
-        doi = doi or extract_doi(entry.get("summary", "")) or extract_doi(entry.get("id", ""))
 
         raw_id = entry["id"].split("/abs/", 1)[-1]
         parsed_id = parse_arxiv(raw_id)

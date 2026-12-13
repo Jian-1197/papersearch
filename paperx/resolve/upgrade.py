@@ -7,11 +7,10 @@ from typing import Optional
 
 from ..core.ids import normalise_bare_doi, parse_doi
 from ..core.model import Paper, normalize_title_key
-from .audit import crosscheck_pair
 from .corroborate import (
     checked_call,
     corroborate_crossref_with_openalex,
-    effective_secondary_refs,
+    corroborate_pair,
     format_unavailable,
     is_upstream_failure,
     lookup_published_doi_checked,
@@ -20,8 +19,7 @@ from .matching import (
     attach_preprint_trace,
     collect_distinct_edition_candidates,
     collect_published_matches,
-    fill_from_secondary,
-    first_author_matches,
+    has_identity_conflict,
     score_and_pick_match,
     title_token_jaccard,
 )
@@ -77,6 +75,8 @@ def promote_openalex_work(
         if arxiv_stem
         else f"preprint:{preprint.doi or preprint.paper_id}"
     )
+    if has_identity_conflict(preprint, work):
+        return UpgradeOutcome(paper=None, note="OpenAlex identity conflict")
     pub_doi = work.biblio.published_doi or (
         work.doi if work.doi and not is_any_preprint_doi(work.doi) else ""
     )
@@ -92,12 +92,7 @@ def promote_openalex_work(
                     if preprint.title and cr.title
                     else 1.0
                 )
-                if (
-                    title_ratio < 0.5
-                    and preprint.authors
-                    and cr.authors
-                    and not first_author_matches(preprint, cr)
-                ):
+                if has_identity_conflict(preprint, cr):
                     logger.warning(
                         "Rejecting mismatched OpenAlex->Crossref link for %s: %r vs %r",
                         pre_label,
@@ -105,15 +100,14 @@ def promote_openalex_work(
                         cr.title,
                     )
                     return UpgradeOutcome(paper=None, note="", had_error=had_error)
-                sec_refs = effective_secondary_refs(work)
                 provenance_link = _has_independent_preprint_link(
                     work, preprint, arxiv_stem
                 ) or _has_independent_preprint_link(cr, preprint, arxiv_stem)
-                fill_from_secondary(cr, work)
+                cc = corroborate_pair(cr, work, "Crossref", "OpenAlex")
+                if cc.status == "conflict":
+                    preprint.extra.setdefault("rejected_publication_dois", []).append(pub_doi)
+                    return UpgradeOutcome(paper=None, note=cc.detail)
                 attach_preprint_trace(cr, preprint, arxiv_stem)
-                cc_warnings = crosscheck_pair(
-                    cr, work, primary_label="Crossref", secondary_label="OpenAlex"
-                )
                 return UpgradeOutcome(
                     paper=cr,
                     note=f"upgraded from {pre_label} via {via} + Crossref ({pub_doi})",
@@ -121,11 +115,11 @@ def promote_openalex_work(
                     path=f"{via.lower().replace(' ', '_')}+crossref",
                     is_title_fallback=is_title_fallback,
                     title_match_ratio=title_ratio if title_ratio < 0.999 else None,
-                    cross_check_warnings=cc_warnings,
-                    cross_check_status="verified",
-                    cross_check_detail="cross-checked Crossref against OpenAlex",
+                    cross_check_warnings=cc.warnings,
+                    cross_check_status=cc.status,
+                    cross_check_detail=cc.detail,
                     has_preprint_provenance=provenance_link,
-                    secondary_reference_count=sec_refs,
+                    secondary_reference_count=cc.secondary_reference_count,
                 )
             if is_non_published_crossref(cr):
                 strip_disqualified_doi(work, pub_doi)
@@ -193,6 +187,11 @@ def upgrade_preprint(
         enriched, errors, cr_exc = lookup_published_doi_checked(rel_doi, factory)
         had_error = had_error or bool(errors)
         if enriched is not None and is_published_candidate(enriched):
+            if has_identity_conflict(preprint, enriched):
+                logger.warning("Rejected conflicting DOI %s for %s", rel_doi, pre_label)
+                preprint.extra.setdefault("rejected_publication_dois", []).append(rel_doi)
+                strip_disqualified_doi(preprint, rel_doi)
+                continue
             sec_refs: Optional[int] = None
             if enriched.source == "crossref":
                 cc = corroborate_crossref_with_openalex(enriched, factory)

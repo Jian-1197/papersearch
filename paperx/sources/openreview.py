@@ -36,14 +36,6 @@ _JOURNAL_VENUE_RE = re.compile(
 )
 
 
-class _AnonymousAuth(requests.auth.AuthBase):
-    def __call__(self, request):
-        # An explicit no-op auth object suppresses requests' .netrc lookup,
-        # while preserving normal proxy and TLS-certificate configuration.
-        request.headers.pop("Authorization", None)
-        return request
-
-
 class OpenReviewError(RuntimeError):
     """The public OpenReview service could not fulfill a request."""
 
@@ -70,11 +62,6 @@ class OpenReviewSearcher(BaseSource):
 
     PAGE_SIZE = 100
     MAX_RESULTS = 1000
-
-    def __init__(self, *, registry: Any = None, session: Any = None) -> None:
-        super().__init__(registry=registry, session=session)
-        # Do not pick up .netrc credentials for this anonymous-only connector.
-        self.session.auth = _AnonymousAuth()
 
     # -- HTTP -------------------------------------------------------------
 

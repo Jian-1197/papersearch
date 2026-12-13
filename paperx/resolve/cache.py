@@ -13,7 +13,7 @@ from .models import ResolutionRecord
 
 logger = logging.getLogger(__name__)
 
-META_SCHEMA_VERSION = 6
+META_SCHEMA_VERSION = 8
 
 
 def load_meta_cache(
@@ -30,7 +30,10 @@ def load_meta_cache(
         return None
     if payload.get("schema_version") != META_SCHEMA_VERSION:
         return None
-    if payload.get("id_kind") != identifier.kind:
+    if not isinstance(payload.get("id_value"), str):
+        return None
+    cached_id = PaperId(payload.get("id_kind"), payload["id_value"], payload.get("id_version"))
+    if cached_id.cache_identity != identifier.cache_identity:
         return None
 
     checked_published = bool(payload.get("checked_published", False))
@@ -78,6 +81,10 @@ def load_meta_cache(
 
 
 def save_meta_cache(store: Store, identifier: PaperId, record: ResolutionRecord) -> None:
+    # A partial verification is useful to this caller, but a later request
+    # should have a chance to corroborate it or retry the upgrade.
+    if record.cross_check_status == "unavailable" or record.upgrade_had_error:
+        return
     if not record.checked_published:
         existing = load_meta_cache(store, identifier, prefer_published=True)
         if existing is not None and existing.upgraded:
@@ -86,6 +93,7 @@ def save_meta_cache(store: Store, identifier: PaperId, record: ResolutionRecord)
         "schema_version": META_SCHEMA_VERSION,
         "id_kind": identifier.kind,
         "id_value": identifier.value,
+        "id_version": identifier.version,
         "checked_published": record.checked_published,
         "upgraded": record.upgraded,
         "note": record.note,

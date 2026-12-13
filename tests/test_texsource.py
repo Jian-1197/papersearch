@@ -200,6 +200,7 @@ class TestP1RenderAndExport:
         """Figure #1 is MISSING and Figure #2 is a .jpg: --render 1 must report
         unresolved, and --render 2 must export Figure #2 with .jpg extension."""
         from types import SimpleNamespace
+
         from paperx.cli.commands import _render_tex_figure
         from paperx.cli.output import EXIT_NOT_FOUND, EXIT_OK
 

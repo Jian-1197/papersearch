@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional, Protocol, Sequence, runtime_checkable
+from urllib.parse import urlsplit
 
 import requests
 
 from .. import __version__
-from ..core.env import get_env
 from ..core.http import (
     DEFAULT_COOLDOWN_4XX_STATUSES,
     DEFAULT_MAX_ATTEMPTS,
@@ -20,7 +20,6 @@ from ..core.http import (
     QuotaExhausted,
     RetryPolicy,
     SourceCooldown,
-    classify_rate_limit,
     configure_session,
     extract_error_detail,
     retry_after,
@@ -32,7 +31,6 @@ from ..core.ratelimit import (
     GateTimeout,
     RateLimiter,
     RateLimiterRegistry,
-    backoff_delay,
     default_registry,
 )
 
@@ -206,11 +204,23 @@ class BaseSource:
 
     # -- quota cooldown ---------------------------------------------------
 
+    def _bearer_token(self) -> str:
+        return ""
+
+    def _authorize(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
+        """Apply credentials to one request without mutating a shared transport."""
+        request.headers.pop("Authorization", None)
+        token = self._bearer_token()
+        if token:
+            target = urlsplit(request.url or "")
+            origin = urlsplit(self.BASE_URL)
+            if (target.scheme, target.netloc) == (origin.scheme, origin.netloc):
+                request.headers["Authorization"] = f"Bearer {token}"
+        return request
+
     def _quota_scope(self) -> str:
-        auth = ""
-        headers = getattr(self.session, "headers", None)
-        if headers is not None:
-            auth = str(headers.get("Authorization") or "")
+        token = self._bearer_token()
+        auth = f"Bearer {token}" if token else ""
         return scope_fingerprint(
             auth,
             str(getattr(self, "api_key", "") or ""),
@@ -320,6 +330,7 @@ class BaseSource:
                     self._resolve_url(url),
                     params=params,
                     headers=headers,
+                    auth=self._authorize,
                     timeout=effective_timeout,
                     **kwargs,
                 )

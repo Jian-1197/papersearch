@@ -1,22 +1,11 @@
-"""Command handlers: parse arguments, call one layer, hand back plain data.
-
-Nothing here formats text and nothing here decides exit codes -- 'app.py' does
-both. Keeping the handlers data-only is what makes '--json' trustworthy: the
-same dict feeds the table renderer and the JSON encoder, so the two can never
-disagree.
-
-Each handler returns 'Outcome(payload, exit_code)'.
-"""
+"""Search, retrieval and metadata commands. Keep the parser-facing API stable."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from ..core.ids import ARXIV, UNKNOWN, canonicalize_arxiv_alias, parse_id
-from ..core.io import DEFAULT_MAX_CHARS, chunk_text, detect_format, format_bytes
-from ..core.model import count_fuzzy_mergeable_duplicates, postprocess_papers
+from ..core.model import count_fuzzy_mergeable_duplicates
 from ..core.store import HTML, LATEX, PDF, Store
 from ..fetch import (
     PREFERRED_ORDER,
@@ -26,31 +15,23 @@ from ..fetch import (
 )
 from ..sources import (
     SOURCES,
-    SearchResult,
     available,
     normalize_graph_identifier,
     search_all_sync,
 )
+from .local import cmd_config as cmd_config
+from .local import cmd_store as cmd_store
+from .local import cmd_watch as cmd_watch
+from .outcome import Outcome, usage_error
 from .output import (
-    EXIT_OK,
     EXIT_USAGE,
     parse_fields,
     project_many,
 )
 from .policy import exit_code_for
-from .search_options import parse_sources_value, validate_search_options
-
-
-@dataclass(slots=True)
-class Outcome:
-    """What a handler produced: data for the renderer and an exit code."""
-
-    payload: Any = None
-    exit_code: int = EXIT_OK
-    message: str = ""
-    #: Set when the payload needs a bespoke rendering (e.g. chunk pagination).
-    kind: str = ""
-
+from .reading import _artifact_payload, read_html, read_tex
+from .reading import _render_tex_figure as _render_tex_figure
+from .search_options import validate_search_options
 
 # -- search ----------------------------------------------------------------
 
@@ -58,14 +39,14 @@ class Outcome:
 def cmd_search(args: Any) -> Outcome:
     """Search every requested source and list the papers."""
     if not str(getattr(args, "query", "") or "").strip():
-        raise SystemExit(_usage("query must not be empty"))
+        raise SystemExit(usage_error("query must not be empty"))
 
     # '--fields' is projected here rather than in the renderer, so '--json'
     # and the table view emit exactly the same projected records.
     try:
         fields = parse_fields(getattr(args, "fields", None))
     except ValueError as exc:
-        raise SystemExit(_usage(str(exc)))
+        raise SystemExit(usage_error(str(exc)))
 
     try:
         opts = validate_search_options(
@@ -79,32 +60,12 @@ def cmd_search(args: Any) -> Outcome:
             merge_fuzzy=bool(getattr(args, "merge_fuzzy", False)),
         )
     except ValueError as exc:
-        raise SystemExit(_usage(str(exc)))
+        raise SystemExit(usage_error(str(exc)))
 
-    search_kwargs = opts.to_search_kwargs()
-    if opts.sort != "relevance":
-        search_kwargs["sort"] = opts.sort
-    if opts.min_citations is not None:
-        search_kwargs["min_citations"] = opts.min_citations
-
-    result: SearchResult = search_all_sync(
-        args.query,
-        list(opts.sources),
-        **search_kwargs,
-    )
-
-    if result.deduped_count is not None:
-        papers = list(result.papers)
-        deduped_count = result.deduped_count
-        filtered_out = result.filtered_out
-    else:
-        papers = postprocess_papers(
-            result.papers,
-            sort=opts.sort,
-            min_citations=opts.min_citations,
-        )
-        deduped_count = len(result.papers)
-        filtered_out = max(0, deduped_count - len(papers))
+    result = opts.execute(args.query, search_all_sync)
+    papers = result.papers
+    deduped_count = result.deduped_count
+    filtered_out = result.filtered_out
 
     records = [paper.to_dict() for paper in papers]
     payload = {
@@ -171,7 +132,7 @@ def cmd_search_batch(args: Any) -> Outcome:
             trust_empty=bool(getattr(args, "trust_empty", False)),
         )
     except BatchInputError as exc:
-        raise SystemExit(_usage(str(exc)))
+        raise SystemExit(usage_error(str(exc)))
 
     exit_code = exit_code_for(
         "search-batch",
@@ -289,9 +250,6 @@ def cmd_tex(args: Any) -> Outcome:
     PDF. Splicing \\input files and stripping comments are the only edits made
     here, and neither removes anything that renders.
     """
-    import tempfile
-    from .. import texsource
-
     identifier = canonicalize_arxiv_alias(parse_id(args.identifier))
     if identifier.kind == UNKNOWN:
         return Outcome(
@@ -347,221 +305,7 @@ def cmd_tex(args: Any) -> Outcome:
             exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
         )
 
-    artifact_info = _artifact_payload(artifact)
-
-    # '--extract' hands back the unpacked tree and stops: the caller wants the
-    # files themselves, including the figure binaries the text can only point at.
-    if getattr(args, "extract", None):
-        target = Path(args.extract).expanduser().resolve()
-        try:
-            files = texsource.unpack(Path(artifact.path), target)
-        except texsource.TexSourceError as exc:
-            return Outcome(
-                payload={
-                    "identifier": str(identifier),
-                    "artifact": artifact_info,
-                    "error": str(exc),
-                    "hint": _tex_fallback_hint(identifier),
-                },
-                kind="tex",
-                exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
-            )
-        return Outcome(
-            payload={
-                "identifier": str(identifier),
-                "artifact": artifact_info,
-                "extracted_to": str(target),
-                "files": files,
-            },
-            kind="tex-extract",
-        )
-
-    workdir = Path(tempfile.mkdtemp(prefix="paperx-tex-"))
-    try:
-        try:
-            document = texsource.read_package(
-                Path(artifact.path),
-                workdir=workdir,
-                entry=getattr(args, "entry", None),
-                keep_comments=getattr(args, "keep_comments", False),
-                include_figures=True,
-            )
-        except texsource.TexSourceError as exc:
-            return Outcome(
-                payload={
-                    "identifier": str(identifier),
-                    "artifact": artifact_info,
-                    "error": str(exc),
-                    "hint": _tex_fallback_hint(identifier),
-                },
-                kind="tex",
-                exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
-            )
-
-        base = {
-            "identifier": str(identifier),
-            "artifact": artifact_info,
-            **document.to_dict(),
-        }
-
-        # '--render N' draws one figure and stops. It is how a vector figure
-        # becomes observable at all: the file holds drawing instructions, not
-        # text, so every other read of it is empty by construction.
-        render_index = getattr(args, "render", None)
-        if render_index is not None:
-            return _render_tex_figure(
-                identifier, base, document, workdir, render_index, args,
-            )
-
-        if getattr(args, "files", False):
-            return Outcome(payload=base, kind="tex-files")
-
-        chunk, next_start = chunk_text(
-            document.text,
-            start=getattr(args, "offset", 0),
-            max_chars=getattr(args, "max_chars", DEFAULT_MAX_CHARS),
-        )
-        base["chunk"] = {
-            "start": getattr(args, "offset", 0),
-            "end": next_start,
-            "total": len(document.text),
-            "done": next_start >= len(document.text),
-            "chars": len(chunk),
-        }
-        base["text"] = chunk
-        return Outcome(payload=base, kind="tex")
-    finally:
-        import shutil as _shutil
-
-        _shutil.rmtree(workdir, ignore_errors=True)
-
-
-def _render_tex_figure(identifier, base: dict, document, workdir: Path, index: int, args) -> Outcome:
-    """Rasterise or export the N-th figure from --files (1-based)."""
-    from .. import texsource
-
-    figures = document.figures
-    if not figures:
-        return Outcome(
-            payload={**base, "error": "no figures found in this package", "text": ""},
-            kind="tex-render",
-            exit_code=exit_code_for("tex", found=False, error_kind="not_found"),
-        )
-    if index < 1 or index > len(figures):
-        return Outcome(
-            payload={
-                **base,
-                "error": f"figure {index} out of range (1..{len(figures)})",
-                "figures": [figure.to_dict() for figure in figures],
-            },
-            kind="tex-render",
-            exit_code=exit_code_for("tex", found=False, error_kind="not_found"),
-        )
-
-    figure = figures[index - 1]
-    if not figure.resolved or not figure.path:
-        return Outcome(
-            payload={
-                **base,
-                "figure": figure.to_dict(),
-                "error": f"figure {index} ({figure.ref}) is unresolved in this package",
-                "hint": f"run 'paperx tex {identifier} --files' to see which figures resolved, "
-                        f"or inspect the compiled PDF (paperx fetch {identifier} --pdf --json)",
-                "text": "",
-            },
-            kind="tex-render",
-            exit_code=exit_code_for("tex", found=False, error_kind="not_found"),
-        )
-
-    source = workdir / figure.path
-    explicit_output = getattr(args, "output", None)
-    if explicit_output:
-        destination = Path(explicit_output)
-    elif figure.kind == "raster":
-        ext = source.suffix.lower() or ".png"
-        destination = Path.cwd() / f"figure-{index}{ext}"
-    else:
-        destination = Path.cwd() / f"figure-{index}.png"
-
-    # A raster figure is copied losslessly when extensions match, or converted
-    # cleanly if the caller explicitly asked for a different format (e.g. .png).
-    if figure.kind == "raster":
-        try:
-            info = texsource.export_raster(source, destination)
-        except texsource.RenderUnavailable as exc:
-            return Outcome(
-                payload={
-                    **base,
-                    "figure": figure.to_dict(),
-                    "error": str(exc),
-                    "hint": f"omit --output or keep {source.suffix} to copy losslessly without PyMuPDF",
-                    "text": "",
-                },
-                kind="tex-render",
-                exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
-            )
-        except (ValueError, OSError) as exc:
-            return Outcome(
-                payload={**base, "figure": figure.to_dict(), "error": str(exc), "text": ""},
-                kind="tex-render",
-                exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
-            )
-        return Outcome(
-            payload={**base, "figure": figure.to_dict(), "rendered": info, "text": ""},
-            kind="tex-render",
-        )
-
-    try:
-        info = texsource.render_figure(
-            source,
-            destination,
-            page=getattr(args, "page", 1),
-            dpi=getattr(args, "dpi", 150),
-        )
-    except texsource.RenderUnavailable as exc:
-        return Outcome(
-            payload={
-                **base,
-                "figure": figure.to_dict(),
-                "error": str(exc),
-                "hint": f"paperx fetch {identifier} --pdf --json",
-                "text": "",
-            },
-            kind="tex-render",
-            exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
-        )
-    except (ValueError, OSError) as exc:
-        return Outcome(
-            payload={**base, "figure": figure.to_dict(), "error": str(exc), "text": ""},
-            kind="tex-render",
-            exit_code=exit_code_for("tex", found=False, error_kind="not_available"),
-        )
-
-    return Outcome(
-        payload={**base, "figure": figure.to_dict(), "rendered": info, "text": ""},
-        kind="tex-render",
-    )
-
-
-def _artifact_payload(artifact) -> dict:
-    """Shape an artifact for output, with its format sniffed from the bytes."""
-    try:
-        fmt = detect_format(Path(artifact.path))
-    except Exception:  # pragma: no cover - the file is in our own store
-        fmt = "unknown"
-    return {
-        "digest": artifact.digest,
-        "size": artifact.size,
-        "path": str(artifact.path),
-        "format": fmt,
-    }
-
-
-def _tex_fallback_hint(identifier) -> str:
-    return (
-        f"paperx fetch {identifier} --pdf --json   "
-        f"(or --html) and read the file at the returned path"
-    )
+    return read_tex(args, identifier, artifact)
 
 
 # -- html ------------------------------------------------------------------
@@ -627,115 +371,7 @@ def cmd_html(args: Any) -> Outcome:
             exit_code=exit_code_for("html", found=False, error_kind="not_available"),
         )
 
-    artifact_info = _artifact_payload(artifact)
-
-    # --raw hands back the stored markup untouched, for a caller that would
-    # rather parse it itself.
-    if getattr(args, "raw", False):
-        try:
-            text = Path(artifact.path).read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            return Outcome(
-                payload={"identifier": str(identifier), "error": str(exc)},
-                kind="html",
-                exit_code=exit_code_for("html", found=False, error_kind="not_available"),
-            )
-        chunk, next_start = chunk_text(
-            text,
-            start=getattr(args, "offset", 0),
-            max_chars=getattr(args, "max_chars", DEFAULT_MAX_CHARS),
-        )
-        return Outcome(
-            payload={
-                "identifier": str(identifier),
-                "artifact": artifact_info,
-                "chunk": {
-                    "start": getattr(args, "offset", 0),
-                    "end": next_start,
-                    "total": len(text),
-                    "done": next_start >= len(text),
-                },
-                "text": chunk,
-            },
-            kind="html-raw",
-        )
-
-    from .. import htmlsource
-
-    try:
-        document = htmlsource.project(Path(artifact.path))
-    except htmlsource.HtmlSourceError as exc:
-        return Outcome(
-            payload={
-                "identifier": str(identifier),
-                "artifact": artifact_info,
-                "error": str(exc),
-                "hint": f"paperx tex {identifier}",
-            },
-            kind="html",
-            exit_code=exit_code_for("html", found=False, error_kind="not_available"),
-        )
-
-    base = {"identifier": str(identifier), "artifact": artifact_info, **document.to_dict()}
-
-    # '--table N' is the reason this command exists: fetch exactly one table
-    # rather than re-reading a whole paper to find it.
-    wanted = getattr(args, "table", None)
-    if wanted is not None:
-        found = _find_table(document.tables, wanted)
-        if found is None:
-            return Outcome(
-                payload={
-                    **base,
-                    "error": f"no table matching {wanted!r}",
-                    "available": [
-                        f"{table.id or '?'}  {(table.caption or '')[:80]}"
-                        for table in document.tables
-                    ],
-                },
-                kind="html-table",
-                exit_code=exit_code_for("html", found=False, error_kind="not_found"),
-            )
-        return Outcome(
-            payload={**base, "table": found.to_dict(), "text": ""},
-            kind="html-table",
-        )
-
-    if getattr(args, "files", False):
-        return Outcome(payload={**base, "text": ""}, kind="html-files")
-
-    chunk, next_start = chunk_text(
-        document.markdown,
-        start=getattr(args, "offset", 0),
-        max_chars=getattr(args, "max_chars", DEFAULT_MAX_CHARS),
-    )
-    base["chunk"] = {
-        "start": getattr(args, "offset", 0),
-        "end": next_start,
-        "total": len(document.markdown),
-        "done": next_start >= len(document.markdown),
-    }
-    base["text"] = chunk
-    return Outcome(payload=base, kind="html")
-
-
-def _find_table(tables, wanted):
-    """Locate a table by 1-based position, LaTeXML id, or caption fragment."""
-    if not tables:
-        return None
-    target = str(wanted).strip()
-    if target.isdigit():
-        index = int(target) - 1
-        if 0 <= index < len(tables):
-            return tables[index]
-    lowered = target.casefold()
-    for table in tables:
-        if (table.id or "").casefold() == lowered:
-            return table
-    for table in tables:
-        if lowered in (table.caption or "").casefold():
-            return table
-    return None
+    return read_html(args, identifier, artifact)
 
 
 # -- resolve ---------------------------------------------------------------
@@ -889,233 +525,6 @@ def cmd_graph(args: Any) -> Outcome:
         kind="graph",
         exit_code=exit_code_for("graph", found=bool(result["total"])),
     )
-
-
-# -- watch -----------------------------------------------------------------
-
-
-def cmd_watch(args: Any) -> Outcome:
-    """Topic watches: a stored query plus a last-checked timestamp."""
-    from .watch import WatchStore
-
-    watches = WatchStore.from_settings()
-
-    if args.action == "list":
-        return Outcome(payload={"watches": watches.list()}, kind="watch-list")
-
-    if args.action == "add":
-        if not args.topic:
-            raise SystemExit(_usage("watch add needs a topic"))
-        try:
-            selected_sources = list(
-                parse_sources_value(
-                    getattr(args, "sources", None) or None,
-                    default_to_all=False,
-                    allow_empty=True,
-                )
-            )
-        except ValueError as exc:
-            raise SystemExit(_usage(str(exc)))
-        record = watches.add(args.topic, sources=selected_sources or None)
-        return Outcome(payload={"watch": record}, kind="watch-add")
-
-    if args.action == "remove":
-        if not args.topic:
-            raise SystemExit(_usage("watch remove needs a topic"))
-        if watches.remove(args.topic):
-            return Outcome(payload={"removed": args.topic}, kind="watch-remove")
-        return Outcome(
-            payload={"error": f"no watch for {args.topic!r}"},
-            kind="watch-remove",
-            exit_code=exit_code_for("watch-remove", found=False),
-        )
-
-    if args.action == "check":
-        try:
-            results = watches.check(args.topic, limit=args.limit, timeout=args.timeout)
-        except KeyError as exc:
-            # A typo'd topic must not look like "no new papers" (exit 0).
-            return Outcome(
-                payload={"topic": args.topic, "error": str(exc.args[0])},
-                kind="watch-check",
-                exit_code=exit_code_for("watch-check", found=False, error_kind="not_found"),
-            )
-        has_source_errors = any(bool(item.get("errors")) for item in results)
-        found = any(int(item.get("total") or 0) > 0 for item in results)
-        return Outcome(
-            payload={"results": results},
-            kind="watch-check",
-            exit_code=exit_code_for(
-                "watch-check",
-                found=found,
-                has_source_errors=has_source_errors,
-                strict=bool(getattr(args, "fail_on_source_error", False)),
-            ),
-        )
-
-    raise SystemExit(_usage(f"unknown watch action {args.action!r}"))
-
-
-# -- config ----------------------------------------------------------------
-
-
-def cmd_config(args: Any) -> Outcome:
-    """Read or write the user config file.
-
-    A command beats a documented environment variable here because the value
-    has to survive across shells, IDE terminals and scheduled tasks; 'setx'
-    only affects processes started afterwards, which fails silently once and
-    then looks like a bug in the tool.
-    """
-    from ..core.userconfig import (
-        KNOWN_KEYS,
-        config_path,
-        is_secret_key,
-        load,
-        mask_secret,
-        redact_values,
-        set_value,
-        unset_value,
-    )
-
-    if args.action == "path":
-        return Outcome(payload={"path": str(config_path())}, kind="config-path")
-
-    if args.action == "list":
-        reveal = bool(getattr(args, "reveal", False))
-        raw_values = load()
-        return Outcome(
-            payload={
-                "path": str(config_path()),
-                "values": raw_values if reveal else redact_values(raw_values),
-                "known": KNOWN_KEYS,
-            },
-            kind="config-list",
-        )
-
-    if args.action == "set":
-        if not args.key or args.value is None:
-            raise SystemExit(_usage("config set needs a key and a value"))
-        try:
-            path = set_value(args.key, args.value)
-        except KeyError as exc:
-            raise SystemExit(_usage(str(exc.args[0] if exc.args else exc)))
-        key = args.key.strip().lower().replace("-", "_")
-        _invalidate_quota_for_config_key(key)
-        display_value = mask_secret(args.value) if is_secret_key(key) else args.value
-        return Outcome(
-            payload={"path": str(path), "key": key, "value": display_value},
-            kind="config-set",
-        )
-
-    if args.action == "unset":
-        if not args.key:
-            raise SystemExit(_usage("config unset needs a key"))
-        key = args.key.strip().lower().replace("-", "_")
-        if key in {"quota", "quota_cache"}:
-            from ..core.quota import QuotaCache
-
-            removed = QuotaCache().clear()
-            return Outcome(
-                payload={"key": key, "removed": removed},
-                kind="config-unset",
-                exit_code=exit_code_for("config-unset", found=removed),
-            )
-        if key.endswith("_quota"):
-            source_name = key[: -len("_quota")]
-            if source_name in SOURCES:
-                from ..core.quota import QuotaCache
-
-                removed = QuotaCache().clear(source_name)
-                return Outcome(
-                    payload={"key": key, "removed": removed},
-                    kind="config-unset",
-                    exit_code=exit_code_for("config-unset", found=removed),
-                )
-        removed = unset_value(args.key)
-        if removed:
-            _invalidate_quota_for_config_key(key)
-        return Outcome(
-            payload={"key": key, "removed": removed},
-            kind="config-unset",
-            exit_code=exit_code_for("config-unset", found=removed),
-        )
-
-    if args.action == "get":
-        if not args.key:
-            raise SystemExit(_usage("config get needs a key"))
-        values = load()
-        key = args.key.lower().replace("-", "_")
-        if key not in values:
-            return Outcome(
-                payload={"key": key, "value": None},
-                kind="config-get",
-                exit_code=exit_code_for("config-get", found=False),
-            )
-        reveal = bool(getattr(args, "reveal", False))
-        raw_value = values[key]
-        display_value = (
-            raw_value if (reveal or not is_secret_key(key)) else mask_secret(raw_value)
-        )
-        return Outcome(payload={"key": key, "value": display_value}, kind="config-get")
-
-    raise SystemExit(_usage(f"unknown config action {args.action!r}"))
-
-
-def _invalidate_quota_for_config_key(key: str) -> None:
-    from ..core.userconfig import quota_sources_for_key
-
-    targets = quota_sources_for_key(key)
-    if not targets:
-        return
-    from ..core.quota import QuotaCache
-
-    cache = QuotaCache()
-    for name in targets:
-        cache.clear(name)
-
-
-# -- store -----------------------------------------------------------------
-
-
-def cmd_store(args: Any) -> Outcome:
-    """Inspect or clean the artifact store."""
-    store = Store.from_settings()
-
-    if args.action == "stats":
-        stats = store.stats()
-        kinds: dict[str, int] = {}
-        for kind, _payload in store.iter_index():
-            kinds[kind] = kinds.get(kind, 0) + 1
-        return Outcome(
-            payload={
-                "root": str(store.root),
-                "objects": stats["objects"],
-                "bytes": stats["bytes"],
-                "human": format_bytes(stats["bytes"]),
-                "by_kind": kinds,
-            },
-            kind="store-stats",
-        )
-
-    if args.action == "gc":
-        return Outcome(
-            payload=store.gc(dry_run=not args.yes),
-            kind="store-gc",
-        )
-
-    raise SystemExit(_usage(f"unknown store action {args.action!r}"))
-
-
-# -- helpers ---------------------------------------------------------------
-
-
-def _usage(message: str) -> int:
-    """Print a usage error to stderr and return the usage exit code."""
-    import sys
-
-    print(f"error: {message}", file=sys.stderr)
-    return EXIT_USAGE
 
 
 def _host_of(url: str) -> str:

@@ -28,8 +28,8 @@ from paperx.core import (  # noqa: E402
     DOI,
     OPENALEX,
     OPT_IN_SOURCES,
-    PMCID,
     PDF,
+    PMCID,
     PMID,
     REGISTERED_SOURCES,
     UNKNOWN,
@@ -304,8 +304,8 @@ def test_store() -> None:
         check("lookup works", store.lookup(ident, PDF) is not None)
         eq("metadata stored", store.lookup_metadata(ident, PDF)["title"], "A Paper")
         check(
-            "versioned resolves to same record",
-            store.lookup(parse_id("2406.13155v3"), PDF) is not None,
+            "pinned lookup cannot use an unknown revision",
+            store.lookup(parse_id("2406.13155v3"), PDF) is None,
         )
         check("miss returns None", store.lookup(parse_id("2406.99999"), PDF) is None)
 

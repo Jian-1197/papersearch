@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import requests
 
-from paperx.cli import app, commands, search_batch
+from paperx.cli import app, commands
 from paperx.cli.output import EXIT_OK, EXIT_USAGE
 from paperx.cli.search_batch import BatchInputError, load_queries, run_batch
 from paperx.core.config import Settings
@@ -566,6 +566,8 @@ class TestSearchBatchEnhancements:
             "timeout": 35.0,
             "year": "2020-2022",
             "filter": "is_oa:true",
+            "sort": "citations",
+            "min_citations": 100,
         }
         assert [p["title"] for p in res1["queries"][0]["papers"]] == ["Top", "Mid"]
 

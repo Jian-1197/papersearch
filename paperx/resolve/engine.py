@@ -168,7 +168,11 @@ def _build_resolve_result(
         prefer_published=prefer_published,
     )
     apply_magic_wand_guard(ids_payload, verification)
-    pdf_lookup_id = choose_pdf_lookup_id(ids_payload, paper)
+    requested = canonicalize_arxiv_alias(parsed)
+    pdf_lookup_id = (
+        requested.versioned if requested.kind == ARXIV and requested.version
+        else choose_pdf_lookup_id(ids_payload, paper)
+    )
 
     return ResolveResult(
         identifier=str(parsed),
@@ -237,6 +241,11 @@ def _resolve_arxiv(
     arxiv_paper, exc = checked_call(lambda: factory("arxiv").get_paper_by_id(identifier.versioned))
     if arxiv_paper is None:
         if exc is not None and not is_not_found_exc(exc):
+            if identifier.version:
+                # OpenAlex knows only the work DOI, never the requested revision.
+                return upstream_error_record(
+                    [("arxiv", exc)], verification_urls=[f"https://arxiv.org/abs/{identifier.versioned}"]
+                )
             oa_paper, oa_exc = checked_call(
                 lambda: factory("openalex").get_paper_by_id(
                     f"doi:10.48550/arXiv.{identifier.value}"
