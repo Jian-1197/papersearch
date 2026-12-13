@@ -2,34 +2,34 @@
 
 [简体中文](README.md) | English
 
-**Unified academic literature CLI: multi-source search, open-access fetching, citation graphs, and lossless arXiv reading.**
+**A command-line tool for searching academic sources, downloading open-access papers, tracing citations and reading arXiv source files, tables and figures.**
 
-**Motivation**: Globally mounting academic search and paper-reading MCP servers injects dozens of tool schemas into every prompt—wasting context window even in non-research projects. `paperx` consolidates and refactors the core capabilities of two mature academic MCP servers into a **CLI + Skill** workflow: zero baseline context overhead, loaded on demand only when searching or reading papers, backed by a single `Paper` model, a shared per-host rate limiter, and a content-addressed local store.
+Use `paperx` directly in a terminal or let an agent call it through the companion skill. This keeps academic search and reading tools available without loading multiple MCP servers' tool definitions into unrelated tasks. Codex, for example, starts with metadata such as the skill name and description. It reads the instructions when it selects the skill and looks up flags and output fields as needed.
 
 ## Features
 
-- **Role-Separated Multi-Source Search + Merge-Enrich Deduplication**: Defaults to 5 high-signal search connectors (`arxiv`, `openreview`, `europepmc`, `openalex`, `crossref`), while keeping `core` and `zenodo` as opt-in (`-s`) discovery sources (`core` also serves OA PDF fallback); merges cross-source duplicates and upgrades preprints with formal titles, authors, publication dates, DOIs, venues, biblio fields, and citations.
-- **Resumable Batch Search**: `paperx search-batch` runs JSON/JSONL query lists serially with atomic per-item checkpoints.
-- **OA Fallback & Verification**: Content-addressed (`sha256`) storage for PDF / LaTeX / HTML with OpenAIRE / CORE / Europe PMC / Unpaywall fallback, magic-byte validation, and title-similarity checks.
-- **Lossless arXiv Reading**: `tex` splices `\input` trees while keeping tables, equations, and citations intact (plus PyMuPDF PNG rendering for vector figures); `html` projects LaTeXML into Markdown with expanded rectangular tables.
-- **Authoritative ID & Zotero Resolution, Citation Graph & Topic Watch**: `resolve` upgrades preprints to formal published versions by default (`--preprint` opt-out), separates `published_doi` vs `preprint_doi`, and emits Zotero-validated structured metadata with cross-source verification warnings (supporting arXiv, DOI, OpenAlex, OpenReview, Zenodo, CORE, and PMID/PMCID), alongside 1-hop OpenAlex citation graphs (`graph`) and local topic tracking (`watch`).
-- **Unified Rate Limiting & 429 Handling**: Shared per-host gates across search and fetch, distinguishing transient throttling from quota exhaustion.
+- **Multi-source search.** `search` queries `arxiv`, `openreview`, `europepmc`, `openalex` and `crossref` concurrently by default. It merges records by identifier and fills in publication details and citation counts. Use `-s` to select sources, including `core` and `zenodo`.
+- **Resumable batches.** `search-batch` runs queries from JSON or JSONL in sequence and saves each result. Each process limits requests per host and distinguishes temporary throttling from exhausted quotas.
+- **Full-text downloads.** `fetch` checks file formats and caches PDFs, LaTeX and HTML by content hash. DOI lookups use Unpaywall by default. Add `--deep` to also try CORE, Europe PMC and OpenAIRE.
+- **arXiv reading.** `tex` expands `\input` files, preserves equations, tables and citations, and can render vector figures. `html` converts the text to Markdown and expands merged table cells.
+- **Publication checks.** `resolve` accepts [paper identifiers](skills/paperx/reference.md#标识符) such as DOIs, arXiv IDs and PMIDs. It looks for the published version by default. Use `--preprint` to keep the preprint. Results separate published and preprint DOIs and include structured Zotero metadata and cross-check warnings.
+- **Citations and topic tracking.** `graph` uses OpenAlex to find references and citing papers. `watch` saves topics locally. Run `watch check` to see new papers.
 
 ## Installation
 
-Requires Python 3.11+.
+Requires Python 3.11+. Choose one of the following [uv](https://docs.astral.sh/uv/guides/tools/) commands. Replace `<tag>` and `<version>` with the tag and matching version from [GitHub Releases](https://github.com/Jian-1197/papersearch/releases), for example `v0.3.0` and `0.3.0`.
 
-**Direct installation (recommended, no manual clone required)**:
+**Direct installation**
 
 ```bash
-# Install a wheel directly from GitHub Releases (see the Releases page for tags)
+# Install a released wheel
 uv tool install "https://github.com/Jian-1197/papersearch/releases/download/<tag>/paperx-<version>-py3-none-any.whl"
 
-# Or install directly from a Git tag/branch (add [pdf] for PDF title verification on download)
+# Or install from a Git tag with the optional [pdf] extra for PDF title checks
 uv tool install "paperx[pdf] @ git+https://github.com/Jian-1197/papersearch.git@<tag>"
 ```
 
-**Local / editable development installation**:
+**Editable installation from source**
 
 ```bash
 git clone https://github.com/Jian-1197/papersearch.git
@@ -42,43 +42,66 @@ uv tool install -e ".[pdf]"    # or simply: uv tool install -e .
 pip install -e ".[pdf]"        # or simply: pip install -e .
 ```
 
-Configure a contact email once (automatically shared by Unpaywall OA lookups and the Crossref / OpenAlex polite pools):
+### Quick start
+
+Check the installation, then run one query against two sources. `-n 5` requests up to five results **per source**, so the merged list may contain more than five papers.
+
+```bash
+paperx --version
+paperx search "graph neural networks" -s arxiv,openalex -n 5 --json
+```
+
+Use [`search-batch`](skills/paperx/reference.md#search-batch-条目与续跑) for multiple independent queries. Rate limits are shared only within a process. Avoid running multiple processes against the same source at once.
+
+### Upgrading from 0.2.x
+
+For a `uv tool` installation, add `--reinstall` after `install` in the original command and use `v0.3.0` and `0.3.0` for the tag and version. For an editable installation, update the source and run `uv tool install --reinstall -e ".[pdf]"` from the repository root. Check `paperx --version` and update the Agent skill to match.
+
+- **Cache and revisions.** Keep `~/.paperx`. Older metadata is refreshed on the next lookup. Matching full-text files can still be reused. For a specific revision, keep the suffix in `fetch`, `tex` and `html`, as in `paperx fetch 1706.03762v7 --pdf`. Unversioned requests use a separate cache entry. Refresh it with `-f`.
+- **Scripts and citations.** Check `errors` even when a search returns papers. Pass `--fail-on-source-error` to require all requested sources to succeed. The `resolve` field `verification.checks.cross_check_status` now supports `conflict`. Review the original record when sources conflict or `magic_wand_id` is empty. The `extra.abstract_dois` list contains only DOI mentions in the abstract.
+
+### Configuration Keys
+
+Unpaywall requires a contact email. Without one, `fetch` skips that service. Ordinary searches still work. Replace the example address with your own. Crossref and OpenAlex can use this address too.
 
 ```bash
 paperx config set email you@example.org
 ```
 
-### Configuration Keys
-
-Persist settings to `~/.paperx/config.json` with `paperx config set <key> <value>` (inspect with `paperx config list`), or override per invocation via environment variables (precedence: `PAPERX_<VAR>` > `<VAR>` > config file):
+`paperx config set <key> <value>` writes to `~/.paperx/config.json` by default. `paperx config list` shows only file settings. Environment variables take precedence over the file, and the `PAPERX_` form of each variable takes precedence over the unprefixed form. Within each source, provider-specific emails take precedence over the shared email. See the [lookup order](skills/paperx/reference.md#配置键与环境变量).
 
 | Key | Environment Variable | Purpose |
 |---|---|---|
-| `email` | `PAPERX_EMAIL` / `EMAIL` | **Recommended**: default contact email automatically reused by Unpaywall, Crossref, and OpenAlex when provider-specific emails are unset |
-| `unpaywall_email` | `UNPAYWALL_EMAIL` | Optional; Unpaywall-specific email overriding `email` |
-| `crossref_email` | `CROSSREF_EMAIL` | Optional; Crossref-specific email overriding `email` |
-| `openalex_email` | `OPENALEX_EMAIL` | Optional; OpenAlex-specific email overriding `email` |
-| `openalex_api_key` | `OPENALEX_API_KEY` | Optional; raises OpenAlex rate/quota limits |
-| `core_api_key` | `CORE_API_KEY` | Optional; raises CORE rate limits (anonymous tier allows only a few requests/min) |
-| `zenodo_access_token` | `ZENODO_ACCESS_TOKEN` | Optional; raises Zenodo rate limits and unlocks restricted records |
+| `email` | `PAPERX_EMAIL` / `EMAIL` | Shared contact email |
+| `unpaywall_email` | `PAPERX_UNPAYWALL_EMAIL` / `UNPAYWALL_EMAIL` | Unpaywall contact email |
+| `crossref_email` | `PAPERX_CROSSREF_EMAIL` / `CROSSREF_EMAIL` | Crossref contact email |
+| `openalex_email` | `PAPERX_OPENALEX_EMAIL` / `OPENALEX_EMAIL` | OpenAlex contact email |
+| `openalex_api_key` | `PAPERX_OPENALEX_API_KEY` / `OPENALEX_API_KEY` | Use your OpenAlex account quota |
+| `core_api_key` | `PAPERX_CORE_API_KEY` / `CORE_API_KEY` | Use your CORE account quota |
+| `zenodo_access_token` | `PAPERX_ZENODO_ACCESS_TOKEN` / `ZENODO_ACCESS_TOKEN` | Access Zenodo records your account can read |
 
-> Runtime environment variables: `PAPERX_HOME` overrides the data/config directory (default `~/.paperx`); `PAPERX_NO_COLOR=1` or `NO_COLOR=1` disables ANSI colors.
+> `PAPERX_HOME` sets the data and configuration directory, which defaults to `~/.paperx`. Set `PAPERX_NO_COLOR=1` or `NO_COLOR=1` to disable ANSI colors.
 
 ## Agent Skill & Full Usage Guide
 
-Detailed CLI workflows, command flags, JSON output schemas, exit codes, and known pitfalls are bundled as a ready-to-use AI Agent skill inside this repository (in Chinese):
+For terminal use, the CLI is all you need. To use `paperx` with an agent, first check that `paperx --version` works in the agent's shell, then install the skill.
 
-- Skill guide: [skills/paperx/SKILL.md](skills/paperx/SKILL.md)
-- Full `--help` & JSON reference: [skills/paperx/reference.md](skills/paperx/reference.md)
+Download `paperx-skill-<tag>.zip` for your CLI version from [GitHub Releases](https://github.com/Jian-1197/papersearch/releases) and extract its `paperx/` folder into the skills directory. Alternatively, copy or symlink [skills/paperx/](skills/paperx/) from this repository. Keep the two Chinese-language files together.
 
-Copy or symlink `skills/paperx` into your agent's skills directory (e.g., `~/.codex/skills/paperx`, `~/.claude/skills/paperx`), download the ready-to-unzip `paperx-skill-<tag>.zip` archive attached to each [GitHub Release](https://github.com/Jian-1197/papersearch/releases), or run `paperx --help` directly.
+- [SKILL.md](skills/paperx/SKILL.md) guides command selection, result interpretation and fallbacks.
+- [reference.md](skills/paperx/reference.md) provides the full `--help` text, batch input examples, JSON fields, exit codes and troubleshooting guidance on demand.
+
+| Local client | All projects for this user | Current project only |
+|---|---|---|
+| [Codex](https://learn.chatgpt.com/docs/build-skills) | `~/.agents/skills/paperx/` | `.agents/skills/paperx/` |
+| [Claude Code](https://code.claude.com/docs/en/skills) | `~/.claude/skills/paperx/` | `.claude/skills/paperx/` |
 
 ## Architecture
 
 ```text
 paperx/
 ├── core/          # Paper model, ID normalization, per-host rate limiter, 429 handling, CAS store, config
-├── sources/       # 7 registered connectors (5 default search + opt-in core/zenodo) + OpenAlex citation graph (never writes to disk)
+├── sources/       # 7 search connectors and the OpenAlex citation graph
 ├── fetch/         # Atomic staging downloads, OA fallback resolvers, magic-byte & title verification
 ├── resolve/       # Authoritative ID resolution, preprint upgrade, cross-source audit & Zotero metadata mapping
 ├── texsource.py   # Lossless arXiv LaTeX splicing & PyMuPDF figure rendering (never touches network)
@@ -86,9 +109,10 @@ paperx/
 └── cli/           # argparse command tree, search-batch, watch, and table/JSON rendering
 skills/paperx/     # AI Agent skill package & full CLI reference
 docs/design.md     # Architecture & design rationale for developers
+docs/git-workflow.md  # Commits, tags and releases
 ```
 
-> For architectural layering, rate-limiting strategy, and why `paperx` uses lossless `tex` + `html` backends, see [docs/design.md](docs/design.md).
+See the [architecture and design rationale](docs/design.md) and the [commit and release guide](docs/git-workflow.md).
 
 ## Testing & Verification
 

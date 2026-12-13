@@ -50,9 +50,22 @@
    - 标题已足够清晰时可省略；若改动涉及**为什么这样改**、缓存版本号递增（如 `META_SCHEMA_VERSION`）、或实测约束，在空一行后补充要点说明。
 3. **原子性原则**：
    - 不要把不相关的多件事混在同一个 commit；测试与对应源码/文档调整放在同一或紧邻的 commit，确保每个 commit 都能独立通过 `pytest` 与 AST 分层门禁。
-   - `.github/workflows/release.yml` 每次发版都会把 `skills/paperx/` 直接打包为 `paperx-skill-<tag>.zip`，因此**修改 CLI 参数、退出码或 `--json` 字段时，务必同步更新 `skills/paperx/`**。`tests/test_skill_docs.py` 会比对 `reference.md` 与 `build_parser()` 的实际参数集合（新增/删除 flag、缺少子命令 `--help` 都会失败），是最直接的防漂移门禁。
+   - 更改 CLI 参数、退出码或 `--json` 字段时，同步更新受影响的技能文档和示例。
 
-### 1.4 禁止提交到本地仓库的文件
+### 1.4 同步 CLI 与技能文档
+
+[发布工作流](../.github/workflows/release.yml) 单独打包 `skills/paperx/`，生成 `paperx-skill-<tag>.zip`。下载技能包的用户可能没有仓库 README。根据变更影响选择要更新的文件。
+
+| 变更内容 | 更新位置 |
+|---|---|
+| 命令选择、结果判断、失败回退、独立使用所需的最短安装提示 | [SKILL.md](../skills/paperx/SKILL.md) |
+| 参数、帮助文本、输入输出示例、配置、退出码、故障排查 | [reference.md](../skills/paperx/reference.md) |
+| 项目用途、安装、快速开始、技能启用方式 | [中文 README](../README.md) 和 [英文 README](../README_en.md) |
+| 实现原理、设计取舍、分层约束 | [设计文档](design.md) |
+
+用 `uv run pytest tests/test_skill_docs.py -q` 检查技能包和 CLI 帮助的一致性。若修改了 JSON 示例或操作流程，还要核对对应命令的实际输出或离线测试。若更改了小节标题，检查指向该小节的链接。
+
+### 1.5 禁止提交到本地仓库的文件
 
 以下路径已在 `.gitignore` 中排除，提交前用 `git status` 检查不要误加（尤其是 `git add -f`）：
 
@@ -66,10 +79,11 @@
 
 ## 2. 版本号与 Tag 规范
 
-### 2.1 版本号唯一真相：`hatch-vcs` + Git Tag
+### 2.1 版本号来源
 
-- 本项目在 [pyproject.toml](../pyproject.toml) 中配置了 `[tool.hatch.version] source = "vcs"`（无手工硬编码版本号，`fallback_version = "0.1.0"`）。
-- `paperx --version`、wheel 包版本与 sdist 包版本**完全由最新的可达 Git Tag 决定**（格式 `vX.Y.Z`，可通过 `git tag -l --sort=-v:refname` 查看已有标签）。
+[pyproject.toml](../pyproject.toml) 使用 `hatch-vcs` 在构建时根据 Git 状态计算版本，无法获取版本时回退到 `0.1.0`。在干净的发布标签 `vX.Y.Z` 上构建时，包版本为 `X.Y.Z`。标签后的提交或工作区改动可能产生开发版本号。
+
+`paperx --version` 优先读取构建时生成的 `paperx/_version.py`。本地切换提交或新建标签后，已有环境可能仍显示上次构建的版本。见[发版步骤](#32-打-tag-与发布流程)中的重新安装命令。
 
 ### 2.2 语义化版本（SemVer）递进规则
 
@@ -85,19 +99,19 @@
 
 ### 2.3 预发布版本（Prerelease）格式约定
 
-[.github/workflows/release.yml](../.github/workflows/release.yml) 第 68 行对预发布标签的识别规则为：
+[发布工作流](../.github/workflows/release.yml) 使用以下正则表达式识别预发布标签。
 
 ```bash
 ^v[0-9]+\.[0-9]+\.[0-9]+(-|a|b|rc|dev)
 ```
 
-同时 `hatch-vcs` / `uv build` 严格校验 **PEP 440** 版本号。为同时兼容二者，**禁止使用带连字符的 `-rc.1` / `-alpha.1`**，请统一采用 PEP 440 写法：
+为保持标签与构建产物的版本写法一致，本仓库统一使用 [PEP 440 规范化形式](https://peps.python.org/pep-0440/#pre-release-separators)，省略 `-rc.1`、`-alpha.1` 等写法中的分隔符。
 
 - Alpha：`vX.Y.Za1`
 - Beta：`vX.Y.Zb1`
 - Release Candidate：`vX.Y.Zrc1`
 
-上述写法既能被 `hatch-vcs` 无警告打包，也会自动触发 `gh release create --prerelease`。
+上述标签会让发布工作流为 `gh release create` 加上 `--prerelease`。
 
 ---
 
@@ -118,11 +132,11 @@ uv run python scripts/verify_sources.py
 uv run python scripts/verify_fetch.py
 uv run python scripts/verify_cli.py
 
-# 4. 可选：代码风格检查（pyproject.toml 已配 ruff 规则，dev 依赖未内置 ruff）
-uvx ruff check paperx tests scripts
+# 4. 代码风格检查（pyproject.toml 已配 ruff 规则，dev 依赖未内置 ruff）
+uvx ruff@0.17.7 check paperx tests scripts
 ```
 
-> 注：[.github/workflows/ci.yml](../.github/workflows/ci.yml) 会在 `push` 到 `main` 及所有 PR 上自动运行 Python `3.11` / `3.12` / `3.13` 矩阵的 `uv run pytest tests -q`（其中 `@pytest.mark.live` 用例在未设 `PAPERX_LIVE_TESTS=1` 时自动跳过）。
+> [.github/workflows/ci.yml](../.github/workflows/ci.yml) 在推送到 `main` 或提交 PR 时运行 Python 3.11 至 3.14 的离线 pytest 和四个独立验证脚本。3.11 任务还检查 Ruff。手动触发工作流可在 3.14 上追加联网实测。
 
 ### 3.2 打 Tag 与发布流程
 
@@ -148,8 +162,8 @@ git push origin main
 # 4. 创建附注标签（Annotated Tag，不要用轻量 tag）
 git tag -a <tag> -m "Release <tag>"
 
-# 5. 同步本地构建元数据并核对 CLI 版本号输出是否与目标版本一致
-uv sync --all-extras
+# 5. 重新构建本地 paperx，确认输出与目标版本一致
+uv sync --all-extras --reinstall-package paperx
 uv run paperx --version
 
 # 6. 仅推送该新标签触发 Release 工作流（避免 --tags 误推临时本地标签）

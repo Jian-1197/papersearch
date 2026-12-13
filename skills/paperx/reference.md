@@ -1,13 +1,12 @@
 # paperx CLI 参考手册
 
-> 本手册由 `paperx --help` 与各子命令（含子动作）`--help` 的实际输出整理，对应 paperx 0.2.x。
-> 版本号以 `paperx --version` 为准；参数有疑问时优先看本文，仍不确定就直接跑 `paperx <command> --help`。
-> `tests/test_skill_docs.py` 会逐块比对本文的 `--help` 片段与 `build_parser()` 输出，改动 CLI 后若不同步会直接失败。
+> 适用版本为 paperx 0.3.x。若与本机版本不同，以 `paperx --version` 和 `paperx <command> --help` 为准。
 
 ## 目录
 
 - [顶层 `paperx --help`](#顶层-paperx---help)
 - [子命令 `--help`](#子命令---help)
+- [标识符](#标识符)
 - [search 参数详解](#search-参数详解)
 - [search-batch 条目与续跑](#search-batch-条目与续跑)
 - [resolve 输出详解](#resolve-输出详解)
@@ -17,6 +16,7 @@
 - [`--json` 输出结构](#--json-输出结构)
 - [核验告警码](#核验告警码)
 - [退出码](#退出码)
+- [故障排查](#故障排查)
 
 ## 顶层 `paperx --help`
 
@@ -161,6 +161,8 @@ options:
 ```
 
 > 默认同时尝试 `latex + html + pdf`（`--tex/--html/--pdf` 三选一互斥）。`--tex` / `--html` 仅对 arXiv 有效；PDF 直链与 OA 回退覆盖 arXiv / DOI / PMCID，`PMID`、`openreview:`、`zenodo:`、`core:`、`W...` 需先 `resolve` 取 `pdf_lookup_id` 或 DOI。
+
+带版本号的 arXiv 请求只使用对应版本的文件。裸编号单独缓存，使用 `fetch -f` 更新。指定版本的 PDF 不会回退到版本未知的出版商文件。
 
 ### tex
 
@@ -448,7 +450,25 @@ options:
 
 `config list` / `config get` 默认对 `*_key`、`*_token`、`*_secret`、`*_password` 键掩码（含 `--json`），`--reveal` 才显示明文。
 
+## 标识符
+
+- arXiv：`1706.03762`、`1706.03762v3`、`hep-th/9901001`、`arxiv.org` URL
+- DOI：`10.1038/...`、`doi:...`、`doi.org` URL
+- OpenReview：`openreview:<id>`、`openreview.net/forum?id=...`
+- Zenodo：`zenodo:<id>`、`zenodo.org/records/<id>`
+- CORE：`core:<id>`、`core.ac.uk/works/<id>`
+- PubMed 和 PMC 支持裸 PMID、`pmid:<id>`、`PMC...` 及官方文章链接，例如 `https://pubmed.ncbi.nlm.nih.gov/26017442/`、`https://pmc.ncbi.nlm.nih.gov/articles/PMC8373642/`。
+- OpenAlex：`W...`
+
 ## search 参数详解
+
+```bash
+paperx search "attention is all you need" -s arxiv,crossref -n 5
+paperx search "graph neural networks" --year 2020-2025 --fields title,venue,doi,year
+paperx search "transformer" --sort citations --min-citations 100
+paperx search "diffusion" -s openalex --filter "is_oa:true,type:article,cited_by_count:>100"
+paperx search "graph learning" -s crossref --filter "type:journal-article,has-abstract:true"
+```
 
 - **`--year`**
   - 单年（`2024`）或区间（`2020-2025`、`2022-`、`-2024`）；区间非法或 `start > end` 退 `1`。
@@ -461,13 +481,35 @@ options:
   - 仅支持单源 `openalex` 或 `crossref`（多源或其它单源报错退 `1`）。
   - 上游因字段 / 语法错返回 HTTP 400 时，`errors` / `warnings` 会带上游报错摘要。
 - **`--merge-fuzzy`**
-  - 在硬标识符去重之外，额外按归一化完整标题 + 第一作者姓氏合并（拒绝出版商 DOI 冲突）。
+  - 在硬标识符去重之外，额外按归一化完整标题 + 第一作者姓氏合并（拒绝出版 DOI、arXiv 主编号、PMID 或 PMCID 冲突）。
   - 默认关闭；`search` 与 `search-batch` 均支持。
 - **`--fields`**：只保留指定列，`--json` 与表格输出同一套投影；未知字段直接报错退 `1`。
 
 ## search-batch 条目与续跑
 
-- 输入：JSON 数组或 JSONL，每项为字符串或对象。
+输入文件采用 UTF-8 JSON 数组或 JSONL，每项为字符串或对象。例如 `queries.json` 可以写成下面的数组。
+
+```json
+[
+  {
+    "id": "q1",
+    "query": "multi-organ segmentation",
+    "sources": ["arxiv", "openalex"],
+    "limit": 8,
+    "year": "2020-2025",
+    "sort": "citations",
+    "min_citations": 10,
+    "timeout": 45
+  },
+  {"id": "q2", "query": "diffusion", "sources": "openalex", "filter": "is_oa:true,type:article"},
+  "segment anything medical"
+]
+```
+
+```bash
+paperx search-batch queries.json -o results.json
+```
+
 - 条目允许字段：`id`、`query`、`sources`、`limit`、`year`、`timeout`、`sort`、`min_citations`、`filter`（仅单源 `openalex` / `crossref`）、`merge_fuzzy`。
   - 未知字段报错；省略 `id` 自动编号为 `q001` 起。
 - 每条完成后原子落盘，`status` 取值：
@@ -478,14 +520,13 @@ options:
   - `error`：零结果且源失败 / 异常。
   - `cached`：本次由缓存复用。
 - 条目记录 `options`、`cache_key`、`per_source`、`errors`、`source_status`、`completed_at`、`retry_after`。
-- 续跑规则：
-  - `ok`：永久复用。
+- 输出文件兼作续跑记录。沿用同一输出路径，保持条目 ID、查询式和检索参数一致。仅调整 `timeout` 不会使缓存失效。续跑时先恢复已有成功记录，再重试失败项。再次中断仍保留后续可复用记录。
+  - `ok`：默认复用，没有时间上限。
   - `empty`：默认重查，传 `--trust-empty` 才复用。
   - `partial`：仅当全部失败源都有 `retry_after`（如配额冷却）且仍在窗口内才复用；窗口到期或无 `retry_after` 的超时条目自动重取。
   - `error`：一律重试。
   - `--fresh`：忽略所有缓存条目，全量重跑。
-- `cache_key` 规范化：`2024` / `"2024"` / `"2024-2024"` 归一化为整数 `2024`，区间字符串去首尾空格；未传 `sort` / `min_citations` / `filter` 或保持默认 `sort="relevance"` 时与旧 checkpoint 兼容。
-- 输出文件同时是续跑状态，`config_fingerprint` 变化时不会错误复用旧结果。
+- `cached` 只表示复用了旧条目。检查 `errors` 和 `source_status` 以识别部分失败。
 
 ## resolve 输出详解
 
@@ -502,15 +543,18 @@ options:
 - `zotero`：按 Zotero `itemTypeFields` 白名单过滤后的 `{itemType, creators, ...}`，优先原生 `firstName` / `lastName`，清洗 JATS / HTML 标签。
 - `verification`：`{status, confidence, needs_verification, verification_reason, warnings, checks, verification_urls}`。
   - `verification_reason`：`verified` | `upstream_unavailable` | `data_issue` | `upstream_and_data`。
-  - `checks`：`cross_check_status`、`upstream_degraded`、`data_warnings`、`magic_wand_suppressed`、`upgrade_path`、`title_match_ratio`。
+  - `checks` 包含 `cross_check_status`、`upstream_degraded`、`data_warnings`、`magic_wand_suppressed`、`upgrade_path`、`title_match_ratio`。
+  - `cross_check_status` 取值为 `verified`、`conflict`、`unavailable`、`not_found` 或 `not_applicable`。`conflict` 表示来源冲突，冲突记录不会用于补全摘要或标识符。`unavailable` 表示服务暂时不可用，下次核验会重试。
 
 失败条目字段：`identifier`、`error`、可选 `error_kind` 与 `verification`（含 `UPSTREAM_LOOKUP_FAILED` 告警与 `verification_urls`）。
 
-`pdf_lookup_id`：传给 `paperx fetch <id> --pdf --deep --json` 取 OA 附件的最佳 ID。
+`pdf_lookup_id` 是下载候选标识。输入带版本号的 arXiv 编号时会保留版本号。先检查它是否为 arXiv ID、DOI 或 PMCID，再传给 `paperx fetch <id> --pdf --deep --json`。只有 PMID 或 OpenReview ID 等时，该字段可能仍是原标识。
 
 ## 配置键与环境变量
 
-配置文件：`~/.paperx/config.json`（`PAPERX_HOME` 可改根目录）。优先级：`PAPERX_<VAR>` > `<VAR>` > 配置文件。
+配置文件为 `~/.paperx/config.json`，可用 `PAPERX_HOME` 改根目录。`paperx config list` 仅展示文件配置。环境变量优先于文件设置，同一变量优先读取带 `PAPERX_` 前缀的值。
+
+Unpaywall 依次尝试 `PAPERX_UNPAYWALL_EMAIL`、`UNPAYWALL_EMAIL`、`PAPERX_EMAIL`、`EMAIL`，再读取配置文件的 `unpaywall_email` 和 `email`。全部为空时才因缺少邮箱跳过该服务。需要持久设置时可用 `paperx config set email you@example.org`，将示例地址替换为用户指定的邮箱。
 
 | 配置键 | 对应环境变量 | 说明 |
 |---|---|---|
@@ -530,7 +574,7 @@ options:
 | `PAPERX_NO_COLOR` / `NO_COLOR` | 关闭终端配色 |
 | `PAPERX_DEBUG` | 异常时打印完整 traceback（默认只输出一行错误） |
 
-`paperx config unset quota` 清除全部配额冷却缓存；`paperx config unset <source>_quota`（如 `openalex_quota`）只清该源。`config set` 更新对应 key / email 时会自动失效相关源的冷却。
+`config set` 更新对应密钥或邮箱后会清除相关来源的本地冷却。需要手动清理时，`paperx config unset <source>_quota` 仅清指定来源，`paperx config unset quota` 清除全部。清除本地记录不会重置上游额度。
 
 ## `--fields` 可用字段
 
@@ -541,7 +585,7 @@ options:
 
 ## `--filter` 速查表
 
-仅限 `-s openalex` 或 `-s crossref`（多源或其它单源报错退 `1`）。多条件用英文逗号 `,` 表示 **AND**；同字段多值 **OR**：OpenAlex 用竖线 `|`（如 `type:article|review`），Crossref 用逗号重复同一键（如 `type:journal-article,type:proceedings-article`，Crossref 不接受 `|`）。
+`search` 和 `search-batch` 的检索过滤仅限 `-s openalex` 或 `-s crossref`（多源或其它单源报错退 `1`）。多条件用英文逗号 `,` 表示 **AND**；同字段多值 **OR**：OpenAlex 用竖线 `|`（如 `type:article|review`），Crossref 用逗号重复同一键（如 `type:journal-article,type:proceedings-article`，Crossref 不接受 `|`）。
 
 > **防混写**：OpenAlex 字段名用下划线 `_`（`is_oa`、`cited_by_count`、`from_publication_date`）；Crossref 字段名用连字符 `-`（`has-abstract`、`has-full-text`、`from-pub-date`）。
 
@@ -592,6 +636,7 @@ options:
 }
 ```
 
+- `extra.abstract_dois` 仅记录摘要中提到的 DOI，不可直接用来核验、下载或导入本篇论文。
 - `papers`：去重后的记录数组；带 `--fields` 时只含所选字段。
 - `per_source`：每源原始条数（失败源为 0）。
 - `errors`：源名 → 错误消息（仅失败源）。
@@ -603,6 +648,8 @@ options:
 
 ### search-batch
 
+本例只展示每篇论文的部分字段。
+
 ```json
 {
   "schema_version": 1,
@@ -613,11 +660,11 @@ options:
     {
       "id": "q1",
       "query": "diffusion",
-      "options": {"sources": ["arxiv"], "limit": 8, "year": "2020-2025", "timeout": 45.0, "sort": "citations", "min_citations": 10},
+      "options": {"sources": ["arxiv"], "limit": 8, "year": "2020-2025", "timeout": 45.0, "sort": "date"},
       "cache_key": "...",
       "status": "ok",
-      "papers": [],
-      "per_source": {"arxiv": 8},
+      "papers": [{"title": "Diffusion models …", "source": "arxiv"}],
+      "per_source": {"arxiv": 1},
       "errors": {},
       "source_status": {},
       "error": null,
@@ -627,7 +674,7 @@ options:
   ],
   "failed": 0,
   "source_errors": {},
-  "stats": {"total": 1, "pending": 0, "ok": 1, "empty": 0, "partial": 0, "error": 0, "cached": 0, "failed": 0, "completed": 1, "papers": 8, "source_errors": 0}
+  "stats": {"total": 1, "pending": 0, "ok": 1, "empty": 0, "partial": 0, "error": 0, "cached": 0, "failed": 0, "completed": 1, "papers": 1, "source_errors": 0}
 }
 ```
 
@@ -717,27 +764,33 @@ options:
 
 ### graph
 
+示例只展示论文的部分字段。
+
 ```json
 {
   "identifier": "10.1038/nature12373",
   "requested": "10.1038/nature12373",
   "direction": "references",
   "work_id": "W2046820098",
-  "count": 10,
+  "count": 1,
   "total_available": 42,
   "truncated": true,
-  "stop_reason": "page_budget",
-  "papers": [],
-  "note": "optional substitution note"
+  "stop_reason": "max_results",
+  "papers": [{"title": "…", "source": "openalex"}]
 }
 ```
 
+- `graph --filter` 使用 OpenAlex 原生语法。例如 `cites:W123` 表示引用 W123 的论文。按日期过滤被引论文可用 `paperx graph 10.1038/nature12373 --cited-by --filter "from_publication_date:2024-01-01"`。
 - `direction`：`references`（它引用了谁）/ `cited-by`（谁引用了它）。
 - `truncated` + `stop_reason`：是否因 `--max-requests` / `--limit` 提前停止；`total_available` 为上游总数。
 - 传入 arXiv ID 时会转成 DataCite DOI（`10.48550/arXiv.<id>`）查询，`note` 记录该替换。
 - 参数范围：`-n/--limit` 为 1–500，`--max-requests` 为 2–8，`--timeout` 为 `(0, 60]` 秒；越界按用法错误退 `1`。`PMID` / `PMCID` / 标题会被拒绝（OpenAlex 不按它们索引引文图）。
 
 ### watch / store / config
+
+`store gc` 默认预览无引用文件，`store gc -y` 才会实际删除。遇到损坏的索引时回收会停止。请先备份数据并检查报错中的索引文件。升级时无需清空全文缓存。
+
+订阅按论文主编号识别 arXiv 的不同版本。标题与第一作者姓氏相同，但出版 DOI、arXiv 主编号、PMID 或 PMCID 冲突时，分别报告。旧订阅文件会在检查时自动更新。无法读取的订阅文件不会被新记录覆盖。
 
 | 命令 | `--json` 主要字段 |
 |---|---|
@@ -762,14 +815,14 @@ options:
 | 类别 | 告警码 |
 |---|---|
 | 跨源冲突 | `CROSS_SOURCE_TITLE_MISMATCH`、`CROSS_SOURCE_AUTHOR_MISMATCH`、`CROSS_SOURCE_YEAR_MISMATCH` |
-| 版本 / 定版 | `UPGRADE_CHECK_INCOMPLETE`、`JOURNAL_REF_OR_COMMENT_UNRESOLVED`、`MULTIPLE_PUBLISHED_CANDIDATES`、`FUZZY_TITLE_MATCH`、`AUTHOR_COUNT_CHANGED`、`PUBLICATION_YEAR_ANOMALY`、`UNCORROBORATED_TITLE_UPGRADE` |
+| 版本 / 定版 | `PUBLICATION_IDENTITY_CONFLICT`、`UPGRADE_CHECK_INCOMPLETE`、`JOURNAL_REF_OR_COMMENT_UNRESOLVED`、`MULTIPLE_PUBLISHED_CANDIDATES`、`FUZZY_TITLE_MATCH`、`AUTHOR_COUNT_CHANGED`、`PUBLICATION_YEAR_ANOMALY`、`UNCORROBORATED_TITLE_UPGRADE` |
 | 交叉核验缺失 | `CROSS_CHECK_UNAVAILABLE`、`SINGLE_SOURCE_UNVERIFIED`、`OPENREVIEW_VIA_OPENALEX_FALLBACK`、`ARXIV_VIA_FALLBACK`、`UPSTREAM_LOOKUP_FAILED` |
 | 类型歧义 | `TYPE_AMBIGUITY_BOOK_CHAPTER_VS_CONF`、`TYPE_AMBIGUITY_JOURNAL_VS_CONF`、`NO_DOI_MAGIC_WAND_UNAVAILABLE` |
 | DOI 真伪 | `INSTITUTIONAL_AUTHOR_ANOMALY`、`SUSPICIOUS_DOI_PROVENANCE`、`SPARSE_DOI_PROVENANCE` |
 | 字段质量 | `MISSING_TITLE`、`MISSING_AUTHORS`、`ABBREVIATED_AUTHORS`、`HEURISTIC_AUTHOR_SPLIT`、`MISSING_DATE`、`MISSING_VENUE`、`MISSING_ABSTRACT`、`ALL_CAPS_METADATA`、`ARTICLE_NUMBER_AS_PAGES` |
 
 以下告警码会抑制 `magic_wand_id`（`checks.magic_wand_suppressed == true`）：
-`CROSS_SOURCE_TITLE_MISMATCH`、`CROSS_SOURCE_AUTHOR_MISMATCH`、`MULTIPLE_PUBLISHED_CANDIDATES`、`UNCORROBORATED_TITLE_UPGRADE`、`INSTITUTIONAL_AUTHOR_ANOMALY`、`SUSPICIOUS_DOI_PROVENANCE`。
+`PUBLICATION_IDENTITY_CONFLICT`、`CROSS_SOURCE_TITLE_MISMATCH`、`CROSS_SOURCE_AUTHOR_MISMATCH`、`MULTIPLE_PUBLISHED_CANDIDATES`、`UNCORROBORATED_TITLE_UPGRADE`、`INSTITUTIONAL_AUTHOR_ANOMALY`、`SUSPICIOUS_DOI_PROVENANCE`。
 
 ## 退出码
 
@@ -784,13 +837,22 @@ options:
 判定细节：
 
 - **`search`**：有源失败且 `count == 0` 必退 `3`；`count > 0` 默认 `0`，仅传 `--fail-on-source-error` 时退 `3`；无源失败且零结果退 `0`。
-- **`search-batch`**：任一查询 `status == "error"`（`failed > 0`）必退 `3`；无 `error` 但有 `source_errors` 时默认 `0`，传 `--fail-on-source-error` 退 `3`；全部 `ok` / `empty` / `cached` 退 `0`。
+- **`search-batch`**：任一查询 `status == "error"`（`failed > 0`）必退 `3`；无 `error` 但有 `source_errors` 时默认 `0`，传 `--fail-on-source-error` 退 `3`；无失败条目且无来源错误则退 `0`。复用的 `cached` 条目仍可能保留来源错误。
 - **`resolve`**：全成功退 `0`；混批含失败条目（无论 `not_found` 还是上游错误）退 `3`；全失败且全为标识符无效 / 未找到退 `2`；全失败且含配额 / 超时 / 网络 / 上游故障退 `3`。
 - **`fetch` / `tex` / `html`**：拿到产物退 `0`；资源确实不存在（`not_available` / `not_found` / 未识别标识符）退 `2`；上游故障（超时、配额、网络、5xx、未确认 403）退 `3`。
 - **`graph`**：HTTP 404 与目标无引文关系退 `2`；配额耗尽（含缓存跳过）、超时、网络或 5xx 退 `3`。
 - **`watch check`**：与 `search` 同策略（支持 `--fail-on-source-error`）；查不存在的 topic 退 `2`。
 - **`watch remove` / `config get` / `config unset`**：未命中退 `2`。
-- **`argparse`**：默认用法错误退 `2`，CLI 已重映射为 `1`（`2` 专用于"未找到"或未识别标识符）；`watch` / `store` / `config` 缺少 `<action>` 也退 `1`。
-- **Windows PowerShell**：`paperx` 向 `stderr` 输出 warning 时外层 `pwsh` 进程退出码可能变成 `1`，脚本应读 `$LASTEXITCODE`（或先重定向 `stderr`）。
+- `watch` / `store` / `config` 缺少 `<action>` 时退出 `1`。
+- **PowerShell** 脚本可在命令结束后立即读取 `$LASTEXITCODE`。
 
-各命令的行为陷阱与并发限制见 [SKILL.md](SKILL.md#注意事项与已知陷阱)。
+## 故障排查
+
+| 现象 | 处理 |
+|---|---|
+| 来源因配额被跳过，或收到 HTTP 429 | 检查 `source_status` 和 `retry_after`，按上游提示等待。可用时先处理其他来源的结果。 |
+| `HTTP 401/403/406` 反复出现 | 检查访问条件和配置。短时间内重复拒绝可能触发约 10 分钟的本地冷却。单次 403 不足以判定付费墙。 |
+| `nothing fetched` 或 `no retrievable copy found` | 查看 `fetch --pdf --json` 的 `notes` 和 `errors`。若提示 `Unpaywall was not queried`，检查[邮箱配置](#配置键与环境变量)。 |
+| `is a PDF, not a LaTeX source package` 或 `no .tex files` | 旧 arXiv 记录的源码链接可能返回 PDF。按产物的 `format` 判断，改读 `html` 或下载 PDF。 |
+| `no table matching` | 用返回的 `available` 或 `html --files` 查表格 ID，也可以传标题片段。 |
+| Windows PowerShell 5.1 写出的 JSON 无法解析 | 避免用 `>` 写成 UTF-16 LE。改用 `Out-File -Encoding utf8` 或 PowerShell 7。 |
