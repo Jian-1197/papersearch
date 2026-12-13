@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -15,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Check out repository
@@ -30,10 +31,30 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --all-extras
+        run: uv sync --frozen --all-extras
+
+      - name: Lint Python
+        if: matrix.python-version == '3.11'
+        run: uvx ruff@0.17.7 check paperx tests scripts
 
       - name: Run test suite
-        run: uv run pytest tests -q
+        run: uv run --frozen pytest tests -m "not live" -q
+
+      - name: Run offline behavioral checks
+        run: |
+          uv run --frozen python scripts/verify_core.py
+          uv run --frozen python scripts/verify_sources.py
+          uv run --frozen python scripts/verify_fetch.py
+          uv run --frozen python scripts/verify_cli.py
 
       - name: Check CLI version
-        run: uv run paperx --version
+        run: uv run --frozen paperx --version
+
+      - name: Live smoke tests
+        if: github.event_name == 'workflow_dispatch' && matrix.python-version == '3.14'
+        env:
+          PAPERX_LIVE_TESTS: '1'
+        run: |
+          uv run --frozen pytest tests -m live -q -rs
+          uv run --frozen python scripts/verify_sources.py --online
+          uv run --frozen python scripts/verify_fetch.py --online
