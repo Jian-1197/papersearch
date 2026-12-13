@@ -553,20 +553,22 @@ def test_latex() -> None:
     finally:
         tmp2.cleanup()
 
-    # -- path traversal in archive members must be refused
-    evil = make_targz({"../../../etc/passwd": b"root", "ok.tex": b"fine"})
+    # Keep the would-be escaped file inside the test's own temporary tree.
+    # A pre-existing system directory says nothing about what was extracted.
+    outside_member = "../outside.tex"
+    evil = make_targz({outside_member: b"outside", "ok.tex": b"fine"})
     store3, tmp3 = temp_store()
     try:
         session = FakeSession(FakeResponse(200, [evil]))
         report = fetch_latex(parse_id("2406.88888"), store=store3, session=session)
-        check("traversal members are skipped", "../../../etc/passwd" not in report.files, str(report.files))
+        check("traversal members are skipped", outside_member not in report.files, str(report.files))
         check("safe members survive", "ok.tex" in report.files)
 
         out = Path(tmp3.name) / "extracted"
         written = safe_extract_archive(report.artifact.path, out)
         names = sorted(written)
         eq("extraction writes only safe members", names, ["ok.tex"])
-        check("nothing escaped the destination", not (Path(tmp3.name) / ".." / ".." / "etc").exists())
+        check("nothing escaped the destination", not (out.parent / "outside.tex").exists())
     finally:
         tmp3.cleanup()
 
