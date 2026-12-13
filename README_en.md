@@ -17,17 +17,15 @@ Use `paperx` directly in a terminal or let an agent call it through the companio
 
 ## Installation
 
-Requires Python 3.11+. Choose one of the following [uv](https://docs.astral.sh/uv/guides/tools/) commands. Replace `<tag>` and `<version>` with the tag and matching version from [GitHub Releases](https://github.com/Jian-1197/papersearch/releases), for example `v0.3.1` and `0.3.1`.
+Requires Python 3.11+. Install the latest version from the default branch with [uv](https://docs.astral.sh/uv/guides/tools/) (the optional `[pdf]` extra enables PDF title verification on download).
 
 **Direct installation**
 
 ```bash
-# Install a released wheel
-uv tool install "https://github.com/Jian-1197/papersearch/releases/download/<tag>/paperx-<version>-py3-none-any.whl"
-
-# Or install from a Git tag with the optional [pdf] extra for PDF title checks
-uv tool install "paperx[pdf] @ git+https://github.com/Jian-1197/papersearch.git@<tag>"
+uv tool install "paperx[pdf] @ git+https://github.com/Jian-1197/papersearch.git"
 ```
+
+To pin a specific release, append `@<tag>` to the Git URL, or install a released wheel from [GitHub Releases](https://github.com/Jian-1197/papersearch/releases/latest) with `uv tool install`.
 
 **Editable installation from source**
 
@@ -54,15 +52,6 @@ paperx search "graph neural networks" -s arxiv,openalex -n 5 --json
 Use [`search-batch`](skills/paperx/reference.md#search-batch-条目与续跑) for multiple independent queries. Rate limits are shared only within a process. Avoid running multiple processes against the same source at once.
 
 To inspect figure groups, run `paperx tex 1706.03762 --files`. The two panels of Figure 2 use `--render 2` and `--render 3`. Figure 3 uses `--render 4`. Check captions and table positions with `paperx html 1706.03762 --files`, then select a table with `--table N`. Positions start at 1. An out-of-range position returns exit code 2.
-
-### Upgrading to 0.3.1
-
-For a `uv tool` installation, add `--reinstall` after `install` in the original command and use `v0.3.1` and `0.3.1` for the tag and version. For an editable installation, update the source and run `uv tool install --reinstall -e ".[pdf]"` from the repository root. Check `paperx --version` and update the Agent skill to match.
-
-If you are upgrading from 0.2.x, also review the following changes.
-
-- **Cache and revisions.** Keep `~/.paperx`. Older metadata is refreshed on the next lookup. Matching full-text files can still be reused. For a specific revision, keep the suffix in `fetch`, `tex` and `html`, as in `paperx fetch 1706.03762v7 --pdf`. Unversioned requests use a separate cache entry. Refresh it with `-f`.
-- **Scripts and citations.** Check `errors` even when a search returns papers. Pass `--fail-on-source-error` to require all requested sources to succeed. The `resolve` field `verification.checks.cross_check_status` now supports `conflict`. Review the original record when sources conflict or `magic_wand_id` is empty. The `extra.abstract_dois` list contains only DOI mentions in the abstract.
 
 ### Configuration Keys
 

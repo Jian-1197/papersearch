@@ -17,17 +17,15 @@
 
 ## 安装
 
-需要 Python 3.11+。以下直接安装命令使用 [uv](https://docs.astral.sh/uv/guides/tools/)，任选一种。将 `<tag>` 和 `<version>` 替换为 [GitHub Releases](https://github.com/Jian-1197/papersearch/releases) 中的标签和对应版本号，例如 `v0.3.1` 和 `0.3.1`。
+需要 Python 3.11+。推荐使用 [uv](https://docs.astral.sh/uv/guides/tools/) 直接安装默认分支最新版（带 `[pdf]` 可额外启用下载 PDF 标题校验）。
 
 **直接安装**
 
 ```bash
-# 安装已发布的 wheel
-uv tool install "https://github.com/Jian-1197/papersearch/releases/download/<tag>/paperx-<version>-py3-none-any.whl"
-
-# 或从 Git 标签安装，带 [pdf] 可额外启用 PDF 标题校验
-uv tool install "paperx[pdf] @ git+https://github.com/Jian-1197/papersearch.git@<tag>"
+uv tool install "paperx[pdf] @ git+https://github.com/Jian-1197/papersearch.git"
 ```
+
+如需锁定特定发布版本，可在仓库地址后追加 `@<tag>`，或通过 `uv tool install` 安装 [GitHub Releases](https://github.com/Jian-1197/papersearch/releases/latest) 中的对应 wheel。
 
 **从本地源码安装**
 
@@ -54,15 +52,6 @@ paperx search "graph neural networks" -s arxiv,openalex -n 5 --json
 多个独立查询式请用 [`search-batch`](skills/paperx/reference.md#search-batch-条目与续跑)。限流器只在进程内共享，避免同时启动多个进程访问同一来源。
 
 精读图表时，先用 `paperx tex 1706.03762 --files` 查看主图分组。图 2 的两幅子图对应 `--render 2` 和 `--render 3`，图 3 对应 `--render 4`。用 `paperx html 1706.03762 --files` 核对图注和表格位置，再用 `--table N` 提取第 N 张表。数字从 1 起，越界返回退出码 2。
-
-### 升级到 0.3.1
-
-用 `uv tool` 安装的用户可以在原安装命令的 `install` 后加 `--reinstall`，将标签和版本换成 `v0.3.1`、`0.3.1`。本地可编辑安装请在更新源码后，从仓库根目录运行 `uv tool install --reinstall -e ".[pdf]"`。升级后用 `paperx --version` 确认版本，并同步更新 Agent 技能包。
-
-从 0.2.x 升级时，另请注意以下变化。
-
-- **缓存与版本**　无需删除 `~/.paperx`。首次核验会重新获取旧版元数据，可匹配的旧全文仍可复用。精读指定版本时，在 `fetch`、`tex` 和 `html` 中保留版本号，例如 `paperx fetch 1706.03762v7 --pdf`。不带版本号的请求单独缓存，使用 `-f` 刷新。
-- **脚本与引用**　检索有结果时请同时检查 `errors`，需要任一来源失败就返回非零退出码时加 `--fail-on-source-error`。`resolve` 的 `verification.checks.cross_check_status` 新增 `conflict`。遇到冲突或 `magic_wand_id` 为空时，请先核对原始记录。`extra.abstract_dois` 只列出摘要中提到的 DOI。
 
 ### 可配置参数
 
