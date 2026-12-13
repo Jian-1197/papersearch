@@ -172,7 +172,7 @@ def _add_tex(subparsers, parent) -> None:
         parents=[parent],
     )
     parser.add_argument("identifier", help="arXiv id (LaTeX source exists only for arXiv)")
-    parser.add_argument("--files", action="store_true", help="list package members and figures, no text")
+    parser.add_argument("--files", action="store_true", help="list files, figure groups and render indices")
     parser.add_argument("--entry", metavar="FILE", help="force the entry .tex file")
     parser.add_argument("--extract", metavar="DIR", help="unpack the package into DIR and stop")
     parser.add_argument(
@@ -193,7 +193,7 @@ def _add_tex(subparsers, parent) -> None:
         "--render",
         type=int,
         metavar="N",
-        help="render or export the N-th figure from --files (1-based)",
+        help="export image #N from --files (1-based, may differ from PDF figure numbers)",
     )
     parser.add_argument("--output", metavar="FILE", help="where to write the rendered figure")
     parser.add_argument("--page", type=_positive_int, default=1, help="page inside a multi-page figure file")
@@ -221,7 +221,7 @@ def _add_html(subparsers, parent) -> None:
     parser.add_argument(
         "--table",
         metavar="N",
-        help="show one table by position (1-based), id, or caption text",
+        help="select by 1-based position (numeric input), id, or caption text",
     )
     parser.add_argument("--offset", type=_non_negative_int, default=0, help="start character")
     parser.add_argument(

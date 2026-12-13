@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from textwrap import shorten
 from typing import Any
 
 from ..core.health import STATUS_TAGS
@@ -262,6 +263,16 @@ def _render_tex_files(payload: dict, output: Output) -> None:
         marker = " *" if name in payload.get("included", []) else "  "
         output.write(f" {marker} {name}")
 
+    groups = payload.get("figure_groups", [])
+    if groups:
+        output.heading("figure groups (source order, may differ from PDF numbering)")
+        for group in groups:
+            indices = ", ".join(map(str, group["render_indices"]))
+            label = group.get("label") or "-"
+            output.write(f"  group {group['index']}  {label}  [render #: {indices}]")
+            if group.get("caption"):
+                output.write(f"    {group['caption']}")
+
     figures = payload.get("figures", [])
     if figures:
         by_kind: dict[str, int] = {}
@@ -274,13 +285,16 @@ def _render_tex_files(payload: dict, output: Output) -> None:
         rows = [
             [
                 str(idx),
+                str(figure.get("group_index") or "-"),
+                str(figure.get("panel_index") or "-"),
                 figure.get("label") or "-",
                 figure.get("path") or figure.get("ref"),
                 figure.get("kind") or "MISSING",
+                figure.get("sub_caption") or "",
             ]
             for idx, figure in enumerate(figures, start=1)
         ]
-        output.table(rows, headers=["#", "label", "file", "kind"])
+        output.table(rows, headers=["#", "group", "panel", "label", "file", "kind", "panel caption"])
         if by_kind.get("vector"):
             ident = payload.get("identifier") or "<id>"
             output.write()
@@ -305,6 +319,11 @@ def _render_tex_render(payload: dict, output: Output) -> None:
         return
     rendered = payload.get("rendered", {})
     output.write(f"{payload.get('identifier', '')}  figure {figure.get('label') or figure.get('ref')}")
+    if figure.get("group_index"):
+        output.write(
+            f"  source group {figure['group_index']}  panel {figure['panel_index']}  "
+            f"render #{figure['render_index']}"
+        )
     output.write(f"  source: {figure.get('path')}  [{figure.get('kind')}]")
     if figure.get("caption"):
         output.write(f"  caption: {figure['caption']}")
@@ -355,6 +374,8 @@ def _render_html(payload: dict, output: Output) -> None:
 
 
 def _render_html_table(payload: dict, output: Output) -> None:
+    for warning in payload.get("warnings", []):
+        output.warn(warning)
     if "error" in payload:
         output.error(payload["error"])
         for line in payload.get("available", []):
@@ -389,33 +410,40 @@ def _render_html_files(payload: dict, output: Output) -> None:
     if tables:
         rows = [
             [
+                str(index),
                 t.get("id") or "-",
                 f"{t.get('rows', 0)}x{t.get('columns', 0)}" if t.get("extractable") else "image",
                 (t.get("caption") or "")[:70],
             ]
-            for t in tables
+            for index, t in enumerate(tables, 1)
         ]
-        output.table(rows, headers=["id", "size", "caption"])
+        output.table(rows, headers=["#", "id", "size", "caption"])
     figures = payload.get("figures", [])
     output.heading(f"figures ({len(figures)})")
     if figures:
         rows = []
         for f in figures:
-            fid = f.get("id") or "-"
-            kind = f.get("kind") or "-"
-            urls = f.get("urls") or ([f["url"]] if f.get("url") else [])
-            if urls:
-                rows.append([fid, kind, urls[0]])
-                for extra_url in urls[1:]:
-                    rows.append(["", "", extra_url])
-            elif kind == "inline-svg":
-                count = f.get("inline_svg") or 1
-                rows.append([fid, kind, f"({count} inline <svg> diagram(s); see PDF or --raw)"])
-            elif kind == "missing":
-                rows.append([fid, kind, "(missing image in HTML rendering)"])
-            else:
-                rows.append([fid, kind, ""])
-        output.table(rows, headers=["id", "kind", "url"], truncate_last=False)
+            panels = f.get("panels")
+            if panels:
+                caption = shorten(f.get("caption") or "", width=80, placeholder="…")
+                rows.append([f.get("id") or "-", f.get("kind") or "-", caption])
+            for panel in panels or [f]:
+                label = panel.get("id") or "-"
+                if panels:
+                    label = f"  {panel['index']} {label}"
+                kind = panel.get("kind") or "-"
+                parts = []
+                if panel.get("caption"):
+                    parts.append(shorten(panel["caption"], width=80, placeholder="…"))
+                parts.extend(panel.get("urls") or ([panel["url"]] if panel.get("url") else []))
+                if kind == "inline-svg":
+                    count = panel.get("inline_svg") or 1
+                    parts.append(f"({count} inline <svg> diagram(s); see PDF or --raw)")
+                elif kind == "missing":
+                    parts.append("(missing image in HTML rendering)")
+                rows.append([label, kind, parts[0] if parts else ""])
+                rows.extend(["", "", part] for part in parts[1:])
+        output.table(rows, headers=["id", "kind", "caption / url"], truncate_last=False)
     for warning in payload.get("warnings", []):
         output.warn(warning)
 

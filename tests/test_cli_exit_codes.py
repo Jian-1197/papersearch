@@ -17,6 +17,7 @@ from paperx.cli import app, commands, search_batch
 from paperx.cli.output import EXIT_NOT_FOUND, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
 from paperx.core.health import SourceHealth
 from paperx.core.model import Paper
+from paperx.core.store import HTML, Artifact
 from paperx.sources import SearchResult
 
 
@@ -51,6 +52,37 @@ def batch_paths(tmp_path: Path):
     query_file = tmp_path / "queries.json"
     query_file.write_text(json.dumps(["a", "b"]), encoding="utf-8")
     return query_file, tmp_path / "results.json"
+
+
+class TestTableSelection:
+    @pytest.fixture()
+    def paper(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PAPERX_HOME", str(tmp_path))
+        path = tmp_path / "paper.html"
+        path.write_text(
+            '<article class="ltx_document"><figure class="ltx_table" id="S6.T2">'
+            '<figcaption>Table 1: newstest2014 and -1</figcaption>'
+            '<table id="T1"><tr><td>27.3</td></tr></table>'
+            '<figcaption>Table 2: Ensembles</figcaption>'
+            '<table id="T2"><tr><td>3.57</td></tr></table>'
+            '</figure></article>', encoding="utf-8",
+        )
+        artifact = Artifact("test", path, path.stat().st_size, HTML)
+        monkeypatch.setattr(commands, "ensure", lambda *args, **kwargs: artifact)
+        return ["html", "1706.03762", "--json", "--table"]
+
+    @pytest.mark.parametrize("selector", ["0", " 0 ", "2014", "4", "-1", "+2014", " ", "9" * 5000])
+    def test_invalid_positions_cannot_select_caption_substrings(self, paper, selector, capsys):
+        assert app.main([*paper, selector]) == EXIT_NOT_FOUND
+        payload = json.loads(capsys.readouterr().out)
+        assert "table" not in payload and len(payload["available"]) == 2
+
+    @pytest.mark.parametrize("selector", ["2", "02", "t2", "ENSEMBLES"])
+    def test_position_id_and_caption_return_the_same_table(self, paper, selector, capsys):
+        assert app.main([*paper, selector]) == EXIT_OK
+        table = json.loads(capsys.readouterr().out)["table"]
+        assert table["id"] == "T2" and "3.57" in table["markdown"]
+        assert table["caption"] == "Table 2: Ensembles"
 
 
 class TestSearchExitCodes:

@@ -15,6 +15,87 @@ def _touch_images(root: Path, names: list[str]) -> None:
 
 
 class TestFigureAnnotations:
+    def test_source_groups_keep_flat_render_numbers_even_when_images_are_missing(self, tmp_path: Path):
+        import io
+
+        from paperx.cli.output import Output
+        from paperx.cli.renderers import _render_tex_files
+
+        _touch_images(tmp_path, ["logo.png", "plot.pdf"])
+        text = r"""
+        \includegraphics{logo.png}
+        \begin{table}\includegraphics{logo.png}\caption{Table}\end{table}
+        \begin{figure}\caption{No external file}\end{figure}
+        \begin{figure*}\includegraphics{missing}\includegraphics{plot}
+        \caption{Pair}\label{fig:pair}\end{figure*}
+        \includegraphics{logo.png}
+        \begin{figure}\includegraphics{plot}\caption{Again}\label{fig:pair}\end{figure}
+        """
+        figs = texsource.resolve_figures(text, tmp_path)
+        data = texsource.TexDocument("main.tex", text, figures=figs).to_dict()
+        assert [f["render_index"] for f in data["figures"]] == [1, 2, 3, 4, 5, 6]
+        assert [f["group_index"] for f in data["figures"]] == [None, None, 1, 1, None, 2]
+        assert [f.panel_index for f in figs] == [None, None, 1, 2, None, 1]
+        assert not figs[2].resolved and figs[3].resolved
+        assert data["figure_groups"] == [
+            {"index": 1, "label": "fig:pair", "caption": "Pair", "render_indices": [3, 4]},
+            {"index": 2, "label": "fig:pair", "caption": "Again", "render_indices": [6]},
+        ]
+        stream = io.StringIO()
+        _render_tex_files(data, Output(stream=stream, colour=False))
+        assert "group 1  fig:pair  [render #: 3, 4]" in stream.getvalue()
+        assert "MISSING" in stream.getvalue()
+
+    def test_panel_commands_and_multi_file_subfigures(self, tmp_path: Path):
+        text = r"""
+        \begin{figure}
+          \subfloat[Short][Left\label{fig:left}]{\includegraphics{a}}
+          \subfigure[Right]{\includegraphics{b}\label{fig:right}}
+          \begin{subfigure}{.5\linewidth}
+            \includegraphics{c}\includegraphics{d}\caption{Two files}
+          \end{subfigure}
+          \subfloat{\includegraphics{e}}
+          \caption{Overall}\label{fig:main}
+        \end{figure}
+        """
+        figs = texsource.resolve_figures(text, tmp_path)
+        assert [f.panel_index for f in figs] == [1, 2, 3, 3, 4]
+        assert [f.sub_caption for f in figs] == ["Left", "Right", "Two files", "Two files", None]
+        assert [f.sub_label for f in figs] == ["fig:left", "fig:right", None, None, None]
+        assert figs[0].caption == "[Left] Overall"
+        assert figs[1].label == "fig:right"
+        assert figs[2].label == "fig:main"
+        assert all(f.group.label == "fig:main" and f.group.caption == "Overall" for f in figs)
+
+    def test_no_outer_caption_never_inherits_a_panel_caption(self, tmp_path: Path):
+        text = r"""
+        \begin{figure}
+          \begin{subfigure}{.5\linewidth}\includegraphics{a}\caption{A}\end{subfigure}
+          \begin{subfigure}{.5\linewidth}\includegraphics{b}\caption{B}\end{subfigure}
+        \end{figure}
+        """
+        a, b = texsource.resolve_figures(text, tmp_path)
+        assert a.group is b.group and a.group.caption is None
+        assert (a.caption, b.caption) == ("A", "B")
+
+    def test_duplicate_extension_recovery_obeys_paths_and_exact_matches(self, tmp_path: Path):
+        _touch_images(tmp_path, ["LaTeX/result_ACDC.png.png", "elsewhere/result_ACDC.png.png"])
+        ref = r"\includegraphics{LaTeX/result_ACDC.png}"
+        fig = texsource.resolve_figures(ref, tmp_path)[0]
+        assert fig.path == "LaTeX/result_ACDC.png.png" and fig.kind == "raster"
+        assert fig.ref == "LaTeX/result_ACDC.png"
+        _touch_images(tmp_path, ["LaTeX/result_ACDC.png"])
+        assert texsource.resolve_figures(ref, tmp_path)[0].path == "LaTeX/result_ACDC.png"
+
+    def test_duplicate_extensions_in_graphicspath_must_be_unique(self, tmp_path: Path):
+        _touch_images(tmp_path, ["a/result.png.png", "b/chart.pdf"])
+        text = r"\graphicspath{{a/}{b/}}\includegraphics{result.PNG}\includegraphics{chart.pdf.pdf}"
+        first, second = texsource.resolve_figures(text, tmp_path)
+        assert first.path == "a/result.png.png" and second.path == "b/chart.pdf"
+        _touch_images(tmp_path, ["b/result.png.png"])
+        assert not texsource.resolve_figures(text, tmp_path)[0].resolved
+        assert not texsource.resolve_figures(r"\includegraphics{result.png}", tmp_path)[0].resolved
+
     def test_includegraphics_outside_figure_does_not_shift_later_labels(self, tmp_path: Path):
         """Matches 2506.21546: logo/teaser outside \\begin{figure} used to shift
         every subsequent figure's label and caption by +2."""

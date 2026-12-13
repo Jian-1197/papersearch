@@ -141,6 +141,9 @@ _SUBFIGURE_BLOCK_RE = re.compile(
     r"\\begin\{(subfigure\*?)\}(.*?)\\end\{\1\}",
     re.DOTALL,
 )
+_SUBFIGURE_CMD_RE = re.compile(
+    r"\\(?:subfloat|subfigure)\*?\s*(?:\[([^\]]*)\]\s*){0,2}\{"
+)
 
 _CAPTION_RE = re.compile(r"\\caption\*?(?!of\b)\s*(?:\[[^\]]*\])?\s*\{", re.IGNORECASE)
 _CAPTIONOF_RE = re.compile(r"\\captionof\s*\{([^}]+)\}\s*(?:\[[^\]]*\])?\s*\{", re.IGNORECASE)
@@ -603,6 +606,24 @@ def _splice_target(
 
 
 @dataclass(slots=True)
+class FigureGroup:
+    """One graphics-bearing figure environment in source order."""
+
+    index: int
+    label: Optional[str]
+    caption: Optional[str]
+    render_indices: list[int] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "index": self.index,
+            "label": self.label,
+            "caption": self.caption,
+            "render_indices": list(self.render_indices),
+        }
+
+
+@dataclass(slots=True)
 class Figure:
     """One figure reference and the file it actually names.
 
@@ -617,6 +638,11 @@ class Figure:
     resolved: bool = False
     label: Optional[str] = None
     caption: Optional[str] = None
+    render_index: Optional[int] = None
+    group: Optional[FigureGroup] = None
+    panel_index: Optional[int] = None
+    sub_label: Optional[str] = None
+    sub_caption: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -626,6 +652,11 @@ class Figure:
             "resolved": self.resolved,
             "label": self.label,
             "caption": self.caption,
+            "render_index": self.render_index,
+            "group_index": self.group.index if self.group else None,
+            "panel_index": self.panel_index,
+            "sub_label": self.sub_label,
+            "sub_caption": self.sub_caption,
         }
 
 
@@ -636,18 +667,19 @@ def resolve_figures(text: str, root: Path) -> list[Figure]:
     resolve is indistinguishable from a missing figure unless the same three
     steps are applied:
 
-    1. '\\graphicspath{{figs/}}' prefixes are tried before the bare name.
+    1. Try the bare name, then '\\graphicspath{{figs/}}' prefixes.
     2. A name with no extension may match any of the known image suffixes.
     3. Matching is case-insensitive: packages authored on Windows routinely
        cite 'Fig1.png' for a file stored as 'fig1.png'.
     """
     root = Path(root)
-    available: dict[str, Path] = {}
+    available: dict[str, Optional[Path]] = {}
     for path in root.rglob("*"):
         if not path.is_file():
             continue
         relative = str(path.relative_to(root)).replace("\\", "/").lower()
-        available[relative] = path
+        # Case-insensitive lookup must not choose between two distinct files.
+        available[relative] = None if relative in available else path
 
     prefixes = [""]
     for match in _GRAPHICSPATH_RE.finditer(text):
@@ -656,13 +688,35 @@ def resolve_figures(text: str, root: Path) -> list[Figure]:
             for group in re.findall(r"\{([^}]*)\}", match.group(1))
         )
 
-    blocks = _parse_figure_blocks(text)
-
+    blocks = iter(_parse_figure_blocks(text))
+    block = next(blocks, None)
+    group_index = 0
+    group = None
+    last_sub = None
+    panel_index = 0
     figures: list[Figure] = []
-    for match in _GRAPHICS_RE.finditer(text):
+    for index, match in enumerate(_GRAPHICS_RE.finditer(text), 1):
         reference = match.group(1).strip()
         target = _resolve_one(reference, available, prefixes)
-        label, caption = _annotation_at(blocks, match.start())
+        pos = match.start()
+        while block and block.end <= pos:
+            block = next(blocks, None)
+            group = None
+        owner = block if block and block.start <= pos else None
+        sub = owner.subfigure_at(pos) if owner else None
+        # Keep logos and images in tables in the flat render list. Only
+        # graphics-bearing figure floats get a group, even when labels repeat.
+        if owner and not owner.is_table:
+            if group is None:
+                group_index += 1
+                group = FigureGroup(group_index, owner.label, _shorten(owner.caption))
+                panel_index = 0
+                last_sub = None
+            if sub is None or sub is not last_sub:
+                panel_index += 1
+            last_sub = sub
+            group.render_indices.append(index)
+        label, caption = _annotation(owner, sub)
         figures.append(
             Figure(
                 ref=reference,
@@ -671,13 +725,18 @@ def resolve_figures(text: str, root: Path) -> list[Figure]:
                 resolved=target is not None,
                 label=label,
                 caption=caption,
+                render_index=index,
+                group=group,
+                panel_index=panel_index if group else None,
+                sub_label=sub.label if sub else None,
+                sub_caption=_shorten(sub.caption) if sub else None,
             )
         )
     return figures
 
 
 def _resolve_one(
-    reference: str, available: dict[str, Path], prefixes: list[str]
+    reference: str, available: dict[str, Optional[Path]], prefixes: list[str]
 ) -> Optional[Path]:
     """Find the file a \\includegraphics argument names, or None."""
     name = reference.replace("\\", "/").lstrip("./").lower()
@@ -686,18 +745,34 @@ def _resolve_one(
 
     for prefix in prefixes:
         for candidate in tries:
-            hit = available.get(prefix + candidate)
-            if hit is not None:
-                return hit
+            if prefix + candidate in available:
+                return available[prefix + candidate]
 
-    # LaTeX also finds a figure that lives in a subdirectory when the author
-    # wrote only its basename. This is the last useful fallback, not a guess:
-    # the stem has to match exactly.
+    # Some packages contain e.g. plot.png.png for a reference to plot.png.
+    # Try this only after exact matches and never pick an arbitrary directory.
+    alternatives: set[str] = set()
+    for candidate in tries:
+        ext = Path(candidate).suffix
+        alternatives.add(candidate + ext)
+        if candidate.endswith(ext + ext):
+            alternatives.add(candidate[:-len(ext)])
+    matches = {available[p + alt] for p in prefixes for alt in alternatives if p + alt in available}
+    if matches:
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    # A bare name may refer to a file in a subdirectory. Never break ties
+    # by filesystem traversal order, including for doubled extensions.
     stem = Path(name).stem
+    matches = set()
     for candidate, path in available.items():
-        if Path(candidate).suffix in IMAGE_SUFFIXES and Path(candidate).stem == stem:
-            return path
-    return None
+        key = Path(candidate)
+        if key.suffix in IMAGE_SUFFIXES and (
+            key.stem == stem or ("/" not in name and key.name in alternatives)
+        ):
+            matches.add(path)
+            if len(matches) > 1:
+                return None
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def _figure_kind(path: Optional[Path]) -> Optional[str]:
@@ -726,6 +801,10 @@ class _FigureBlock:
     label: Optional[str]
     caption: Optional[str]
     subfigures: list[_SubfigureSpan]
+    is_table: bool
+
+    def subfigure_at(self, pos: int) -> Optional[_SubfigureSpan]:
+        return next((sub for sub in self.subfigures if sub.start <= pos < sub.end), None)
 
 
 def _inside_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
@@ -767,15 +846,34 @@ def _parse_figure_blocks(text: str) -> list[_FigureBlock]:
                 )
             )
 
+        # The last optional argument of \subfloat[short][caption]{...}
+        # or \subfigure[caption]{...} belongs to the panel. A label can
+        # live in the caption itself or inside the braced image group.
+        for command in _SUBFIGURE_CMD_RE.finditer(body):
+            if _inside_spans(command.start(), raw_ranges):
+                continue
+            contents = _read_group(body, command.end() - 1)
+            end = command.end() + len(contents) + 1
+            if end > len(body):
+                continue
+            raw_ranges.append((command.start(), end))
+            panel_caption = command.group(1) or ""
+            panel_label = _LABEL_RE.search(panel_caption) or _LABEL_RE.search(contents)
+            sub_spans.append(
+                _SubfigureSpan(
+                    start=body_offset + command.start(),
+                    end=body_offset + end,
+                    label=panel_label.group(1).strip() if panel_label else None,
+                    caption=_LABEL_RE.sub("", panel_caption).strip() or None,
+                )
+            )
+
         # Prefer the outer block's own \caption (not inside any subfigure).
         outer_caps = [
             m for m in _CAPTION_RE.finditer(body)
             if not _inside_spans(m.start(), raw_ranges)
         ]
         main_cap_match = outer_caps[-1] if outer_caps else None
-        if main_cap_match is None:
-            all_caps = list(_CAPTION_RE.finditer(body))
-            main_cap_match = all_caps[-1] if all_caps else None
         main_caption = (
             _read_group(body, main_cap_match.end() - 1).strip()
             if main_cap_match is not None
@@ -813,31 +911,23 @@ def _parse_figure_blocks(text: str) -> list[_FigureBlock]:
                 label=main_label or None,
                 caption=main_caption,
                 subfigures=sub_spans,
+                is_table=block.group(1).startswith("table"),
             )
         )
     return parsed
 
 
-def _annotation_at(
-    blocks: list[_FigureBlock], pos: int
+def _annotation(
+    block: Optional[_FigureBlock], sub: Optional[_SubfigureSpan]
 ) -> tuple[Optional[str], Optional[str]]:
-    """Return (label, caption) for an \\includegraphics at character offset 'pos'."""
-    for block in blocks:
-        if block.start <= pos < block.end:
-            sub_label: Optional[str] = None
-            sub_caption: Optional[str] = None
-            for sub in block.subfigures:
-                if sub.start <= pos < sub.end:
-                    sub_label = sub.label
-                    sub_caption = sub.caption
-                    break
-            label = sub_label or block.label
-            if block.caption and sub_caption and sub_caption != block.caption:
-                combined = f"[{sub_caption}] {block.caption}"
-            else:
-                combined = block.caption or sub_caption
-            return label, _shorten(combined)
-    return None, None
+    """Keep the combined label and caption for existing readers."""
+    if not block:
+        return None, None
+    label = sub.label if sub and sub.label else block.label
+    caption = block.caption
+    if sub and sub.caption and sub.caption != caption:
+        caption = f"[{sub.caption}] {caption}" if caption else sub.caption
+    return label, _shorten(caption)
 
 
 def _read_group(text: str, brace_index: int) -> str:
@@ -882,12 +972,18 @@ class TexDocument:
     figures: list[Figure] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
+    @property
+    def figure_groups(self) -> list[FigureGroup]:
+        groups = {f.group.index: f.group for f in self.figures if f.group}
+        return list(groups.values())
+
     def to_dict(self) -> dict:
         return {
             "entry": self.entry,
             "files": list(self.files),
             "included": list(self.included),
             "figures": [figure.to_dict() for figure in self.figures],
+            "figure_groups": [group.to_dict() for group in self.figure_groups],
             "warnings": list(self.warnings),
             "chars": len(self.text),
         }
@@ -1169,6 +1265,7 @@ def render_figure(
 
 __all__ = [
     "Figure",
+    "FigureGroup",
     "IMAGE_SUFFIXES",
     "MAX_FLATTENED_CHARS",
     "MAX_INCLUDE_DEPTH",

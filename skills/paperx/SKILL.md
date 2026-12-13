@@ -36,8 +36,8 @@ description: 用 paperx 单次或批量检索学术论文、下载全文、精�
 - 指定 arXiv 版本时保留 `vN` 后缀。`resolve` 返回的 `pdf_lookup_id` 会保留所请求的版本。
 - 从 `artifacts.pdf.path` 读取 PDF。未取到时查 `notes` 和 `errors`。DOI 查不到开放版本时可加 `--deep`。若提示 `Unpaywall was not queried`，按[配置说明](reference.md#配置键与环境变量)检查联系邮箱。
 - `tex` 和 `html` 只支持 arXiv。读长文时若 `chunk.done` 为 `false`，用 `--offset` 传入 `chunk.end` 续读。没有 LaTeX 源码时试 `html`，再回退到 PDF。
-- **取表格**用 `paperx html <arxiv-id> --table N`，也可传表格 ID 或标题片段。位置从 1 起，可能与论文编号不同，不确定时先用 `html --files` 确认。图片型表格或 LaTeXML 报错时回查 `tex` 或 PDF。表格截断时用 `html --raw` 或 `tex`。
-- **看插图**时用 `paperx tex <arxiv-id> --files` 查序号，再用 `paperx tex <arxiv-id> --render N --output figure.png`。纯 TikZ 或无法渲染的 EPS 改看 PDF。查多子图链接用 `html --files`。
+- **取表格**用 `paperx html <arxiv-id> --table N`，也可传表格 ID 或标题片段。纯数字只按 `html --files` 中从 1 起的位置查找，可能与论文编号不同。表题配对告警、图片型表格或 LaTeXML 报错时回查原文。表格截断时用 `html --raw` 或 `tex`。
+- **看插图**先用 `paperx tex <arxiv-id> --files --json`，按图注和标签定位 `figure_groups`，再对该组的 `render_indices` 逐个用 `--render N --output figure-N.png`。组号、图片序号和论文图号可能不同。用 `html --files --json` 对照图号与子图 `panels`。纯 TikZ 或无法渲染的 EPS 改看 PDF。
 
 ## 版本核验与 Zotero
 

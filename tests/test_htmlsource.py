@@ -167,6 +167,55 @@ class TestMultiRowHeadersAndSpans:
 
 
 class TestMultiTableAndNestedTables:
+    def test_sibling_tables_have_distinct_captions_in_markdown_and_json(self):
+        # ResNet S4.T5: each table ends with its own caption outside the wrapper div.
+        markup = _wrap(
+            '<figure class="ltx_table" id="S4.T5">'
+            '<div><table id="T4"><tr><td>single</td><td>4.49</td></tr></table></div>'
+            '<figcaption class="ltx_caption">Table 4: Single model</figcaption>'
+            '<div><table id="T5"><tr><td>ensemble</td><td>3.57</td></tr></table></div>'
+            '<figcaption class="ltx_caption">Table 5: Ensembles</figcaption>'
+            '</figure>'
+        )
+        doc = htmlsource.project(markup)
+        assert [(t.id, t.caption) for t in doc.tables] == [
+            ("T4", "Table 4: Single model"), ("T5", "Table 5: Ensembles")
+        ]
+        assert doc.markdown.index("Table 4") < doc.markdown.index("4.49")
+        assert doc.markdown.index("4.49") < doc.markdown.index("Table 5") < doc.markdown.index("3.57")
+        assert doc.to_dict()["tables"][1]["caption"] == "Table 5: Ensembles"
+        hidden = htmlsource.project(markup, keep_captions=False)
+        assert "Table 5" not in hidden.markdown and hidden.tables == doc.tables
+
+    def test_leading_captions_do_not_leak_across_nested_tables(self):
+        markup = _wrap(
+            '<figure class="ltx_table"><figcaption>Parent</figcaption>'
+            '<figure class="ltx_table" id="T">'
+            '<figcaption><span class="ltx_caption">Left</span></figcaption>'
+            '<span class="ltx_tabular"><span class="ltx_tr"><span class="ltx_td">A</span></span></span>'
+            '<figcaption>Right</figcaption><table><tr><td>B</td></tr></table>'
+            '</figure></figure>'
+        )
+        doc = htmlsource.project(markup)
+        assert [t.caption for t in doc.tables] == ["Parent — Left", "Parent — Right"]
+
+    def test_ambiguous_captions_warn_instead_of_reusing_first_title(self):
+        markup = _wrap(
+            '<figure class="ltx_table" id="T"><figcaption>First</figcaption><figcaption>Second</figcaption>'
+            + '<table><tr><td>X</td></tr></table>' * 3 + '</figure>'
+        )
+        doc = htmlsource.project(markup)
+        assert len(doc.tables) == 3 and all(t.caption is None for t in doc.tables)
+        assert "First" in doc.markdown and "Second" in doc.markdown
+        assert any("cannot pair" in warning for warning in doc.warnings)
+
+    def test_empty_caption_does_not_shift_the_next_title(self):
+        markup = _wrap(
+            '<figure class="ltx_table"><table><tr><td>1</td></tr></table><figcaption></figcaption>'
+            '<table><tr><td>2</td></tr></table><figcaption>Table 2</figcaption></figure>'
+        )
+        assert [t.caption for t in htmlsource.project(markup).tables] == [None, "Table 2"]
+
     def test_multiple_tables_in_one_figure_all_extracted(self):
         markup = _wrap(
             '<figure class="ltx_table" id="S3.T1">'
@@ -178,6 +227,8 @@ class TestMultiTableAndNestedTables:
         doc = htmlsource.project(markup)
         assert len(doc.tables) == 2
         assert [t.id for t in doc.tables] == ["S3.T1.1", "S3.T1.2"]
+        assert all(t.caption == "Table 1: Left and Right." for t in doc.tables)
+        assert doc.markdown.count("Left and Right.") == 1
         assert "1" in doc.tables[0].markdown
         assert "2" in doc.tables[1].markdown
 
@@ -256,6 +307,34 @@ class TestMultiTableAndNestedTables:
 
 
 class TestP1FiguresCellsAndCounters:
+    def test_mixed_svg_and_image_keep_source_order(self):
+        markup = _wrap(
+            '<figure class="ltx_figure"><img src="left.png"/>'
+            '<svg><svg><circle/></svg></svg><object data="right.svg"></object></figure>'
+        )
+        doc = htmlsource.project(markup)
+        assert [p.kind for p in doc.figures[0].panels] == ["raster", "inline-svg", "vector"]
+        assert doc.markdown.index("left.png") < doc.markdown.index("inline SVG") < doc.markdown.index("right.svg")
+
+    def test_explicit_panels_group_urls_without_stealing_the_main_caption(self):
+        doc = htmlsource.project(_wrap(
+            '<figure class="ltx_figure" id="F1">'
+            '<figure class="ltx_figure" id="F1.a"><img src="a.png"/><img src="b.png"/>'
+            '<figcaption>Pair</figcaption></figure>'
+            '<img src="c.png"/>'
+            '<figure class="ltx_figure" id="F1.c"><img class="ltx_missing_image" src=""/>'
+            '<figcaption>No image</figcaption></figure></figure>'
+        ))
+        fig = doc.to_dict()["figures"][0]
+        assert fig["caption"] is None
+        assert [p["index"] for p in fig["panels"]] == [1, 2, 3]
+        assert fig["panels"][0]["id"] == "F1.a" and fig["panels"][0]["caption"] == "Pair"
+        assert fig["panels"][0]["urls"] == fig["urls"][:2]
+        assert fig["panels"][1]["url"] == fig["urls"][2]
+        assert fig["panels"][2]["kind"] == "missing"
+        assert doc.markdown.count("Pair") == doc.markdown.count("a.png") == 1
+        assert "missing image" in doc.markdown
+
     def test_multi_image_figure_preserves_all_urls_and_cli_no_truncation(self):
         import io
 
@@ -277,6 +356,7 @@ class TestP1FiguresCellsAndCounters:
         expected_2 = "https://arxiv.org/html/" + long_url_2
         assert fig.url == expected_1
         assert fig.urls == [expected_1, expected_2]
+        assert [p.url for p in fig.panels] == fig.urls
 
         buf = io.StringIO()
         _render_html_files({"identifier": "arxiv:2504.06921", **doc.to_dict()}, Output(stream=buf, colour=False))

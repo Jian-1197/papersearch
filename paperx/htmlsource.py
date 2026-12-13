@@ -130,6 +130,7 @@ class Figure:
     urls: list[str] = field(default_factory=list)
     kind: Optional[str] = None
     inline_svg: int = 0
+    panels: list[Figure] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         data = {
@@ -141,6 +142,10 @@ class Figure:
         }
         if self.inline_svg:
             data["inline_svg"] = self.inline_svg
+        if self.panels:
+            data["panels"] = [
+                {"index": index, **panel.to_dict()} for index, panel in enumerate(self.panels, 1)
+            ]
         return data
 
 
@@ -352,8 +357,9 @@ class _Projector:
     # -- tables ------------------------------------------------------------
 
     def _table_figure(self, node, *, outer_caption: Optional[str] = None) -> None:
-        own_caption = _caption_of(node)
-        caption = _combine_captions(outer_caption, own_caption)
+        captions = _owned_captions(node)
+        shared = captions[0] if len(captions) == 1 else None
+        caption = _combine_captions(outer_caption, shared)
 
         # LaTeX subtables render as nested <figure class="ltx_table"> inside an
         # outer <figure class="ltx_table">. Emit each subtable with its own id
@@ -379,12 +385,26 @@ class _Projector:
             for tbl in _top_level_tables(node)
             if tbl.find_parent("figure") is node and not _is_image_only_table(tbl)
         ]
+        # LaTeXML can put independently numbered tables (e.g. ResNet Tables
+        # 4 and 5) in one float. Captions may precede or follow their tables.
+        paired = len(captions) > 1 and len(captions) == len(tables)
+        if len(captions) > 1 and not paired:
+            self.document.warnings.append(
+                f"table {node.get('id') or '?'}: cannot pair {len(captions)} captions "
+                f"with {len(tables)} tables; check the original HTML"
+            )
+            if self.keep_captions:
+                for text in captions:
+                    if text:
+                        self.emit(f"*{text}*")
+                self.emit()
         notes = _table_notes(node, caption)
         emitted_direct = False
         if tables:
             fig_id = node.get("id")
             multi = len(tables) > 1
             for idx, tbl in enumerate(tables, start=1):
+                table_caption = _combine_captions(outer_caption, captions[idx - 1]) if paired else caption
                 sub_id = (
                     (tbl.get("id") or (f"{fig_id}.{idx}" if fig_id else None))
                     if multi
@@ -393,9 +413,9 @@ class _Projector:
                 if self._emit_table(
                     tbl,
                     node,
-                    caption=caption,
+                    caption=table_caption,
                     identifier=sub_id,
-                    emit_caption=(not emitted_direct),
+                    emit_caption=paired or not emitted_direct,
                 ):
                     emitted_direct = True
 
@@ -464,8 +484,6 @@ class _Projector:
         )
         if notes:
             markdown = markdown + "\n\n" + "\n\n".join(notes)
-        if caption is None and wrapper is not None:
-            caption = _caption_of(wrapper)
         if identifier is None:
             if wrapper is not None:
                 identifier = wrapper.get("id")
@@ -499,42 +517,24 @@ class _Projector:
     # -- figures -----------------------------------------------------------
 
     def _plain_figure(self, node) -> None:
-        caption = _caption_of(node)
-        sources = _graphic_sources(node)
-        inline_svgs = _inline_svg_count(node)
-        has_missing_img = bool(
-            not sources and not inline_svgs and node.find(class_="ltx_missing_image")
-        )
-
-        kind = _figure_kind(sources)
-        if kind is None:
-            if inline_svgs:
-                kind = "inline-svg"
-            elif has_missing_img:
-                kind = "missing"
-
-        self.document.figures.append(
-            Figure(
-                id=node.get("id"),
-                caption=caption,
-                url=sources[0] if sources else None,
-                urls=sources,
-                kind=kind,
-                inline_svg=inline_svgs,
-            )
-        )
+        figure = _figure_details(node)
+        figure.panels = _figure_panels(node)
+        self.document.figures.append(figure)
 
         self.blank()
-        if caption and self.keep_captions:
-            self.emit("*" + caption + "*")
-        for url in sources:
-            self.emit("![](" + url + ")")
-        if not sources and inline_svgs:
-            self.emit(
-                f"*[inline SVG figure ({inline_svgs} diagram(s)); see PDF or --raw HTML]*"
-            )
-        elif has_missing_img:
-            self.emit("*[missing image in HTML rendering]*")
+        if figure.caption and self.keep_captions:
+            self.emit("*" + figure.caption + "*")
+        for panel in figure.panels or [figure]:
+            if panel is not figure and panel.caption and self.keep_captions:
+                self.emit("*" + panel.caption + "*")
+            for url in panel.urls:
+                self.emit("![](" + url + ")")
+            if not panel.urls and panel.inline_svg:
+                self.emit(
+                    f"*[inline SVG figure ({panel.inline_svg} diagram(s)); see PDF or --raw HTML]*"
+                )
+            elif panel.kind == "missing":
+                self.emit("*[missing image in HTML rendering]*")
         self.emit()
 
         # Authors sometimes place a table inside \begin{figure} using
@@ -614,21 +614,22 @@ def _classes(node) -> list[str]:
     return value if isinstance(value, list) else [value]
 
 
+def _owned_captions(node) -> list[str]:
+    """Captions in document order, excluding nested figures and caption markup."""
+    captions = []
+    for candidate in node.select(f"figcaption, .{CAPTION_CLASS}"):
+        if candidate.find_parent("figure") is not node:
+            continue
+        if candidate.find_parent("figcaption") or candidate.find_parent(class_=CAPTION_CLASS):
+            continue
+        # Keep empty slots so that the next title cannot slide onto this table.
+        captions.append(_text_of(candidate))
+    return captions
+
+
 def _caption_of(node) -> Optional[str]:
-    """Caption belonging to 'node' itself, not to a nested subfigure/subtable."""
-    for candidate in node.find_all(class_=CAPTION_CLASS):
-        if node.name == "figure":
-            if candidate.find_parent("figure") is not node:
-                continue
-        text = _text_of(candidate)
-        if text:
-            return text
-    # Fallback when a figure only has nested captions and no outer caption.
-    caption = node.find(class_=CAPTION_CLASS)
-    if caption is None:
-        return None
-    text = _text_of(caption)
-    return text or None
+    captions = _owned_captions(node)
+    return next((text for text in captions if text), None)
 
 
 def _combine_captions(outer: Optional[str], inner: Optional[str]) -> Optional[str]:
@@ -642,6 +643,50 @@ def _inline_svg_count(node) -> int:
     return sum(
         1 for svg in node.find_all("svg") if svg.find_parent("svg") is None
     )
+
+
+def _figure_details(node) -> Figure:
+    urls = _graphic_sources(node)
+    svgs = _inline_svg_count(node)
+    kind = _figure_kind(urls)
+    if not kind and svgs:
+        kind = "inline-svg"
+    elif not urls and node.find(class_="ltx_missing_image"):
+        kind = "missing"
+    return Figure(
+        id=node.get("id"),
+        caption=_caption_of(node),
+        url=urls[0] if urls else None,
+        urls=urls,
+        kind=kind,
+        inline_svg=svgs,
+    )
+
+
+def _figure_panels(node) -> list[Figure]:
+    """Keep named subfigures intact and interleave bare images in source order."""
+    panels = []
+    explicit = False
+    for child in node.find_all(["figure", "img", "object", "svg"]):
+        if child.find_parent("figure") is not node:
+            continue
+        if child.name == "figure":
+            if FIGURE_CLASS in _classes(child):
+                panels.append(_figure_details(child))
+                explicit = True
+            continue
+        if child.name == "svg":
+            if not child.find_parent("svg"):
+                panels.append(Figure(id=child.get("id"), kind="inline-svg", inline_svg=1))
+            continue
+        url = _absolute_url(child.get("src") or child.get("data") or "")
+        if url:
+            panels.append(Figure(id=child.get("id"), url=url, urls=[url], kind=_figure_kind([url])))
+        elif "ltx_missing_image" in _classes(child):
+            panels.append(Figure(id=child.get("id"), kind="missing"))
+    if explicit or (len(panels) > 1 and any(not panel.inline_svg for panel in panels)):
+        return panels
+    return []
 
 
 def _graphic_sources(node) -> list[str]:

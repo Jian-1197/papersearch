@@ -332,10 +332,16 @@ def _find_table(tables, wanted):
     if not tables:
         return None
     target = str(wanted).strip()
-    if target.isdigit():
-        index = int(target) - 1
-        if 0 <= index < len(tables):
-            return tables[index]
+    if not target:
+        return None
+    # A position must never fall through to a substring of a year in a caption.
+    digits = target[1:] if target[0] in "+-" else target
+    if digits.isdigit():
+        try:
+            position = int(target)
+        except ValueError:  # e.g. oversized decimal input
+            return None
+        return tables[position - 1] if 1 <= position <= len(tables) else None
     lowered = target.casefold()
     for table in tables:
         if (table.id or "").casefold() == lowered:

@@ -178,15 +178,15 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --json                emit machine-readable JSON instead of tables
-  --files               list package members and figures, no text
+  --files               list files, figure groups and render indices
   --entry FILE          force the entry .tex file
   --extract DIR         unpack the package into DIR and stop
   --keep-comments       do not strip percent comments
   --offset OFFSET       start character for text mode
   --max-chars MAX_CHARS
                         maximum characters to emit
-  --render N            render or export the N-th figure from --files
-                        (1-based)
+  --render N            export image #N from --files (1-based, may differ from
+                        PDF figure numbers)
   --output FILE         where to write the rendered figure
   --page PAGE           page inside a multi-page figure file
   --dpi DPI             raster resolution for --render
@@ -207,8 +207,8 @@ options:
   --json                emit machine-readable JSON instead of tables
   --raw                 emit the stored HTML untouched instead of a projection
   --files               list tables and figures, no body text
-  --table N             show one table by position (1-based), id, or caption
-                        text
+  --table N             select by 1-based position (numeric input), id, or
+                        caption text
   --offset OFFSET       start character
   --max-chars MAX_CHARS
                         maximum characters to emit
@@ -712,7 +712,11 @@ Unpaywall 依次尝试 `PAPERX_UNPAYWALL_EMAIL`、`UNPAYWALL_EMAIL`、`PAPERX_EM
   "included": ["paper459.tex"],
   "figures": [
     {"ref": "overlap-tile", "path": "overlap-tile.pdf", "kind": "vector",
-     "resolved": true, "label": "fig:overlap-tile", "caption": "Overlap-tile strategy ..."}
+     "resolved": true, "label": "fig:overlap-tile", "caption": "Overlap-tile strategy ...",
+     "render_index": 1, "group_index": 1, "panel_index": 1, "sub_label": null, "sub_caption": null}
+  ],
+  "figure_groups": [
+    {"index": 1, "label": "fig:overlap-tile", "caption": "Overlap-tile strategy ...", "render_indices": [1]}
   ],
   "warnings": [],
   "chars": 21201,
@@ -722,9 +726,11 @@ Unpaywall 依次尝试 `PAPERX_UNPAYWALL_EMAIL`、`UNPAYWALL_EMAIL`、`PAPERX_EM
 ```
 
 - `included`：真正拼进来的 `.tex`（`\input` 展开后，字面路径优先再补 `.tex`），多文件包有多项。
-- `figures[].kind`：`vector`（矢量 PDF/SVG/EPS，必须 `--render` 才能看；EPS 若无伴随 `*-eps-converted-to.pdf` 需回退 PDF）、`raster`（png/jpg 可直接看）、`null` + `resolved:false`（源包里就没有）。
+- `figures[].kind` 为 `vector`（PDF/SVG/EPS，使用 `--render`）或 `raster`（PNG/JPEG 等）。文件缺失或候选有歧义时为 `null` 且 `resolved:false`。重复扩展名仅在常规匹配失败且候选唯一时兼容。
 - `warnings`：多入口冲突、未解析 `\input`、纯 `\begin{tikzpicture}` 代码绘图提醒。
-- `--files`：只回清单不解析正文（`figures` 带 1-based `#` 列，与 `--render N` 严格一致），不含 `chunk` / `text`。
+- `--files` 返回清单，不含 `chunk` / `text`。图片序号 `render_index` 对应文本清单的 `#` 列和 `--render N`，从 1 起，含未定位图片。
+- `figure_groups` 按含图片引用的主图环境在源码中的顺序排列，`index` 可能与 PDF 图号不同。按主图的 `label` 和 `caption` 确认目标，再读取 `render_indices`。例如 `1706.03762v7` 的图 2 对应 `[2, 3]`，图 3 对应 `[4]`。
+- `figures[].group_index` 指向主图组，`panel_index` 为组内从 1 起的子图位置。同一显式子图中的多个图片引用共享位置，独立图片各占一个位置。正文和表格中的图片保留渲染序号，两个分组字段均为 `null`。`sub_label` 和 `sub_caption` 单独保存子图标签和图注，原有 `label` 和 `caption` 仍提供合并信息。
 - `--extract DIR`：回 `extracted_to` + `files`，不含正文。
 - `--render N`：回 `figure` + `rendered`。矢量图含 `path` / `width` / `height` / `dpi` / `bytes` / `page` / `pages`；raster 图默认沿用源扩展名无损复制（`rendered.copied: true`），显式传不同后缀的 `--output` 时转码并记录 `rendered.converted_from`。缺 PyMuPDF 或 EPS 无法直渲时回 `error` + `hint`，退 `2`。
 
@@ -755,8 +761,10 @@ Unpaywall 依次尝试 `PAPERX_UNPAYWALL_EMAIL`、`UNPAYWALL_EMAIL`、`PAPERX_EM
 - `tables`：支持标准 `<table>` 与 `\resizebox` / `\adjustbox` 产生的 CSS 表格（`.ltx_tabular`）、单 figure 多表 / 子表及 `ltx_figure` 内嵌表；`extractable: false` 表示图片型表格（若有图片链接则出现在 `urls` 与正文，`--files` 显示 `size=image`）。
 - `markdown`：已展开 `rowspan` / `colspan`、折叠多行表头（`父分组 / 子列名`）、保留单元格内嵌表与 `<br>`、正文最优值加粗（`**...**`）/ 次优下划线（`<u>...</u>`）与表外脚注；超过 400 行截断并在表尾与 `warnings` 注明；Algorithm 伪代码保留为 `text` 代码块。
 - `figures[].url` 为首图绝对 URL，`urls` 为该 figure 全部子图完整 URL（`--files` 不截断）；`kind` 可为 `vector`、`raster`、`inline-svg`（附 `inline_svg` 计数，需看 PDF 或 `--raw`）、`missing` 或 `null`。
+- `figures[].panels` 按 HTML 顺序列出显式子图或同一主图的多幅图片，每项含 `index`、`id`、`caption`、`kind` 和 `urls`。HTML 子图位置与 TeX 渲染序号独立。
 - `math` / `latex_errors` 如实统计公式数与 `ltx_ERROR` 数（有渲染报错时同步写入 `warnings`）。
-- `--table N`：顶层额外返回命中的 `table` 对象（文本模式仅渲染该表）；`--raw`：回原始 HTML 的 `chunk` + `text`。
+- `--table N` 只按清单中从 1 起的位置解释整数，越界返回退出码 2。非数字参数先匹配 ID，再匹配标题片段。返回的 `table` 包含对应的标题和数据。一个容器内有多表多标题时按顺序配对，数量不一致时检查 `warnings` 并对照 `--raw` 或 PDF。
+- `--raw` 返回原始 HTML 的 `chunk` 和 `text`。
 
 ### resolve
 
