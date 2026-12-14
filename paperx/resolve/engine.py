@@ -115,7 +115,7 @@ def resolve_many(
                             "severity": "high",
                             "category": "upstream",
                             "message": resolved.error,
-                            "hint": "Verify this identifier online (e.g. via Chrome DevTools MCP).",
+                            "hint": "Open verification_urls in a built-in browser or via CDP to verify this identifier.",
                         }
                     ],
                     "verification_urls": list(resolved.extra_verification_urls),
@@ -531,8 +531,8 @@ def _resolve_openreview(
             return ResolutionRecord(
                 paper=Paper(title="", source="openreview"),
                 error=(
-                    f"{or_error_msg}, and OpenAlex has no indexed record for this forum URL; "
-                    "verify this OpenReview forum directly in browser (CDP MCP) or resolve via arXiv id / DOI"
+                    f"{or_error_msg}, and OpenAlex has no indexed record for this forum URL. "
+                    "Check the OpenReview forum in a built-in browser or via CDP, or resolve using an arXiv ID or DOI."
                 ),
                 error_kind="http_4xx",
                 extra_verification_urls=[forum_url],

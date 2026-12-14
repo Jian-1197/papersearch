@@ -446,7 +446,7 @@ class TestResolveExitCodes:
                         "severity": "medium",
                         "category": "upstream",
                         "message": "Secondary source cross-check was unavailable.",
-                        "hint": "Retry when quota recovers or verify via Chrome DevTools MCP.",
+                        "hint": "Retry when the upstream quota resets or check the paper's landing page.",
                     }
                 ],
                 "checks": {

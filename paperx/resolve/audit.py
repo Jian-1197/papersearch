@@ -30,6 +30,11 @@ _UPSTREAM_WARNING_CODES = frozenset(
 )
 _SPARSE_DOI_CITATION_THRESHOLD = 100
 _SPARSE_CHECK_TYPES = frozenset({"journal-article", "proceedings-article", "book", "book-chapter", ""})
+_CROSS_CHECK_HINTS = {
+    "CROSS_SOURCE_TITLE_MISMATCH": "Check the DOI landing page to confirm the official title.",
+    "CROSS_SOURCE_AUTHOR_MISMATCH": "Verify the author list on the publisher's page.",
+    "CROSS_SOURCE_YEAR_MISMATCH": "Check print vs online publication year on the publisher page.",
+}
 
 _ARXIV_PUB_HINT_RE = re.compile(
     r"\b(?:"
@@ -77,7 +82,6 @@ def crosscheck_pair(
                         f"{primary_label} title {primary.title!r} differs from "
                         f"{secondary_label} title {secondary.title!r} (token Jaccard {ratio:.2f})."
                     ),
-                    "hint": "Open the DOI landing page via Chrome DevTools MCP to confirm which title is canonical.",
                 }
             )
     if primary.authors and secondary.authors and not first_author_matches(primary, secondary):
@@ -89,7 +93,6 @@ def crosscheck_pair(
                     f"{primary_label} first author ({primary.authors[0]}) disagrees with "
                     f"{secondary_label} ({secondary.authors[0]})."
                 ),
-                "hint": "Verify author list on the publisher page via Chrome DevTools MCP.",
             }
         )
     y1 = extract_year(primary)
@@ -100,9 +103,10 @@ def crosscheck_pair(
                 "code": "CROSS_SOURCE_YEAR_MISMATCH",
                 "severity": "medium",
                 "message": f"{primary_label} year ({y1}) differs from {secondary_label} year ({y2}) by >1 year.",
-                "hint": "Check print vs online publication year on the publisher page.",
             }
         )
+    for warning in warnings:
+        warning["hint"] = _CROSS_CHECK_HINTS[warning["code"]]
     return warnings
 
 
@@ -129,7 +133,7 @@ def _audit_upgrade_signals(
                 "code": "UPGRADE_CHECK_INCOMPLETE",
                 "severity": "high",
                 "message": "Published-version lookup hit an upstream failure; cannot confirm whether this preprint was formally published.",
-                "hint": "Retry later or check online via Chrome DevTools MCP.",
+                "hint": "Retry later or check the publisher's site for a published version.",
             }
         )
 
@@ -141,7 +145,7 @@ def _audit_upgrade_signals(
                     "code": "JOURNAL_REF_OR_COMMENT_UNRESOLVED",
                     "severity": "high",
                     "message": f"Preprint record carries publication hint ({hint_text}), but no formal published record could be verified.",
-                    "hint": "Open the arXiv page or search the venue via Chrome DevTools MCP to confirm formal publication details.",
+                    "hint": "Check the arXiv page or the venue's website to confirm publication details.",
                 }
             )
 
@@ -155,7 +159,7 @@ def _audit_upgrade_signals(
                 "code": "MULTIPLE_PUBLISHED_CANDIDATES",
                 "severity": "high",
                 "message": f"Multiple distinct published DOIs matched this paper (possible conference vs journal-extension edition): {alt_desc}.",
-                "hint": "Inspect both DOIs via Chrome DevTools MCP to confirm which edition matches your target citation.",
+                "hint": "Compare the DOI landing pages to identify the edition you intend to cite.",
             }
         )
 
@@ -183,7 +187,7 @@ def _audit_upgrade_signals(
                     "message": (
                         f"Author count changed between preprint ({len(pre_authors)}) and published version ({len(pub_authors)})."
                     ),
-                    "hint": "Verify author list on the published landing page via Chrome DevTools MCP.",
+                    "hint": "Verify the author list on the publisher's page.",
                 }
             )
         pre_year = extract_year(resolved.preprint)
@@ -216,7 +220,7 @@ def _audit_venue_and_fallbacks(
                 "code": "TYPE_AMBIGUITY_BOOK_CHAPTER_VS_CONF",
                 "severity": "medium",
                 "message": f"Crossref classifies {venue_text!r} as 'book-chapter' (mapped to Zotero 'bookSection'), which for LNCS/proceedings series is often cited as 'conferencePaper'.",
-                "hint": "Check your target citation style or inspect the proceedings page via Chrome DevTools MCP.",
+                "hint": "Check your target citation style or inspect the proceedings page.",
             }
         )
     elif crossref_type == "journal-article" and CONF_VENUE_RE.search(venue_text) and not JOURNAL_VENUE_RE.search(venue_text):
@@ -235,7 +239,7 @@ def _audit_venue_and_fallbacks(
                 "code": "OPENREVIEW_VIA_OPENALEX_FALLBACK",
                 "severity": "medium",
                 "message": "OpenReview direct lookup required an interactive challenge; metadata was resolved via OpenAlex fallback.",
-                "hint": "Open the OpenReview forum URL in Chrome DevTools MCP to verify acceptance status and official booktitle.",
+                "hint": "Open the OpenReview forum in a built-in browser or via CDP to verify acceptance status and the official proceedings title.",
             }
         )
 
@@ -245,7 +249,7 @@ def _audit_venue_and_fallbacks(
                 "code": "ARXIV_VIA_FALLBACK",
                 "severity": "medium",
                 "message": "arXiv API lookup failed; metadata came from OpenAlex fallback without full Crossref confirmation.",
-                "hint": "Verify title, authors, and publication status on the arXiv landing page via Chrome DevTools MCP.",
+                "hint": "Verify the title, authors, and publication status on the arXiv page.",
             }
         )
 
@@ -255,7 +259,7 @@ def _audit_venue_and_fallbacks(
                 "code": "NO_DOI_MAGIC_WAND_UNAVAILABLE",
                 "severity": "medium",
                 "message": "Accepted venue has no formal publisher DOI; Zotero Magic Wand cannot build this conferencePaper cleanly (pasting arXiv ID would create a Preprint).",
-                "hint": "Create the Zotero item using the structured 'zotero' JSON (via zotero-local-api) after verifying venue via Chrome DevTools MCP if needed.",
+                "hint": "Verify the venue on the conference website if needed, then use the structured 'zotero' JSON with zotero-local-api.",
             }
         )
     return warnings
@@ -297,7 +301,7 @@ def _audit_corroboration(
                     "and could not be corroborated by a second authoritative source"
                     + (f" ({detail})." if detail else ".")
                 ),
-                "hint": "Verify on the publisher landing page via Chrome DevTools MCP before importing into Zotero.",
+                "hint": "Confirm the match on the publisher's page before importing into Zotero.",
             }
         )
 
@@ -310,7 +314,7 @@ def _audit_corroboration(
                     "Secondary source cross-check was unavailable"
                     + (f": {detail}." if detail else ".")
                 ),
-                "hint": "Retry when upstream quota recovers or inspect the landing page via Chrome DevTools MCP.",
+                "hint": "Retry when the upstream quota resets or check the paper's landing page.",
             }
         )
     elif cc_status == "not_found" and not _is_single_source_exempt(paper, resolved, pub_status):
@@ -322,7 +326,7 @@ def _audit_corroboration(
                     f"Record came from a single source ({paper.source}) and was not found in secondary cross-check"
                     + (f" ({detail})." if detail else ".")
                 ),
-                "hint": "Confirm canonical metadata on the publisher page via Chrome DevTools MCP.",
+                "hint": "Confirm the metadata on the publisher's page.",
             }
         )
     return warnings
@@ -341,7 +345,7 @@ def _audit_metadata_quality(
                 "code": "MISSING_TITLE",
                 "severity": "high",
                 "message": "Resolved record has an empty title.",
-                "hint": "Verify online via Chrome DevTools MCP.",
+                "hint": "Check the title on the paper's official page.",
             }
         )
     if not zotero.get("creators"):
@@ -350,7 +354,7 @@ def _audit_metadata_quality(
                 "code": "MISSING_AUTHORS",
                 "severity": "high",
                 "message": "Resolved record has no authors.",
-                "hint": "Verify author list online via Chrome DevTools MCP.",
+                "hint": "Check the author list on the paper's official page.",
             }
         )
     if paper.authors_abbreviated:
@@ -378,7 +382,7 @@ def _audit_metadata_quality(
                 "code": "MISSING_DATE",
                 "severity": "high",
                 "message": "Resolved record has no publication date.",
-                "hint": "Verify publication year/date online via Chrome DevTools MCP.",
+                "hint": "Check the publication date on the paper's official page.",
             }
         )
     if pub_status == "published" and zotero.get("itemType") in {"journalArticle", "conferencePaper"}:
@@ -389,7 +393,7 @@ def _audit_metadata_quality(
                     "code": "MISSING_VENUE",
                     "severity": "high",
                     "message": f"Published record is missing {venue_key}.",
-                    "hint": "Verify venue name online via Chrome DevTools MCP.",
+                    "hint": "Check the journal or proceedings title on the publisher's page.",
                 }
             )
     if _is_all_caps(zotero.get("title", "")) or (
@@ -410,7 +414,7 @@ def _audit_metadata_quality(
                 "code": "MISSING_ABSTRACT",
                 "severity": "low",
                 "message": "No abstract was available across queried metadata sources (abstractNote omitted).",
-                "hint": "Optional: fetch abstract from publisher page via Chrome DevTools MCP if needed.",
+                "hint": "If needed, retrieve the abstract from the publisher's page.",
             }
         )
     return warnings
@@ -438,7 +442,7 @@ def _audit_provenance_and_suspicion(
                         "Author list contains an institutional/affiliation string instead of an individual researcher "
                         f"({org_authors[0]!r}), which is common in hijacked or corrupted DOI metadata."
                     ),
-                    "hint": "Open verification_urls via Chrome DevTools MCP (CDP) to verify true authorship and publisher legitimacy.",
+                    "hint": "Open verification_urls in a built-in browser or via CDP to verify authorship and publisher legitimacy.",
                 }
             )
 
@@ -468,7 +472,7 @@ def _audit_provenance_and_suspicion(
                     f"(0 references across checked sources, citations={paper.citations}, "
                     f"type={crossref_type or item_type})."
                 ),
-                "hint": "Verify the landing page and publisher authenticity via Chrome DevTools MCP (CDP) before importing into Zotero.",
+                "hint": "Open the DOI landing page in a built-in browser or via CDP to verify the publisher's authenticity before importing into Zotero.",
             }
         )
     elif crossref_type in _SPARSE_CHECK_TYPES:
@@ -480,7 +484,7 @@ def _audit_provenance_and_suspicion(
                     f"Published DOI record reports 0 references (with {paper.citations} citations) "
                     "and no secondary reference list was found."
                 ),
-                "hint": "Open verification_urls via Chrome DevTools MCP (CDP) to confirm publisher authenticity before importing into Zotero.",
+                "hint": "Open verification_urls in a built-in browser or via CDP to confirm publisher authenticity before importing into Zotero.",
             }
         )
     return warnings
@@ -547,6 +551,9 @@ def build_verification_audit(
         if wk not in seen_w:
             seen_w.add(wk)
             entry = dict(w)
+            # Older META records can carry obsolete tool-specific instructions.
+            if resolved.cached and w["code"] in _CROSS_CHECK_HINTS:
+                entry["hint"] = _CROSS_CHECK_HINTS[w["code"]]
             entry.setdefault(
                 "category",
                 "upstream" if entry.get("code") in _UPSTREAM_WARNING_CODES else "data",

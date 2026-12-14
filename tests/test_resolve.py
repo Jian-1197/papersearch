@@ -583,6 +583,19 @@ class TestResolveZoteroAndValidation:
         assert res.verification["checks"]["cross_check_status"] == "conflict"
         assert res.identifiers["magic_wand_id"] == ""
 
+        # Old cache entries should retain the conflict but use today's verification guidance.
+        ident = parse_id(cr_lncs.doi)
+        record = json.loads(store.lookup(ident, META).read_text(encoding="utf-8"))
+        for warning in record["cross_check_warnings"]:
+            if warning["code"] in {"CROSS_SOURCE_TITLE_MISMATCH", "CROSS_SOURCE_AUTHOR_MISMATCH"}:
+                warning["hint"] = "Obsolete tool-specific instructions"
+        artifact = store.put_bytes(json.dumps(record).encode("utf-8"), kind=META)
+        store.bind(ident, META, artifact, source=cr_lncs.source, title=cr_lncs.title, upgraded=False)
+        cached = resolve_many([cr_lncs.doi], store=store, source_factory=_StubSources({}))[0]
+        assert cached.cached
+        assert cached.verification == res.verification
+        assert cached.identifiers["magic_wand_id"] == ""
+
     @pytest.mark.parametrize("old_schema", [2, 6, 7])
     def test_stale_meta_cache_is_invalidated(self, tmp_path: Path, old_schema):
         store = self._make_store(tmp_path)
@@ -1350,7 +1363,7 @@ class TestFakeDoiDetectionAndMagicWandGuard:
     def _make_store(self, tmp_path: Path) -> Store:
         return Store(tmp_path / "store")
 
-    def test_fake_doi_indexed_in_openalex_triggers_cdp_warning_and_suppresses_magic_wand(
+    def test_fake_doi_indexed_in_openalex_requires_verification_and_suppresses_magic_wand(
         self, tmp_path: Path
     ):
         # Tier-2 title upgrade hits a clone journal-article within 3y matching authors,
@@ -1435,15 +1448,15 @@ class TestFakeDoiDetectionAndMagicWandGuard:
         assert res.verification["needs_verification"] is True
         assert res.verification["confidence"] == "low"
         assert res.verification["verification_reason"] == "data_issue"
-        codes = {w["code"] for w in res.verification["warnings"]}
-        assert "SUSPICIOUS_DOI_PROVENANCE" in codes
-        assert any("Chrome DevTools MCP" in w["hint"] for w in res.verification["warnings"] if w["code"] == "SUSPICIOUS_DOI_PROVENANCE")
+        hints = {w["code"]: w["hint"] for w in res.verification["warnings"]}
+        hint = hints["SUSPICIOUS_DOI_PROVENANCE"]
+        assert "built-in browser" in hint and "CDP" in hint
         assert res.identifiers["magic_wand_id"] == ""
         assert res.identifiers["published_doi"] == "10.64030/3067-2457.02.01.02"
         assert res.verification["checks"]["magic_wand_suppressed"] is True
         assert "https://doi.org/10.64030/3067-2457.02.01.02" in res.verification["verification_urls"]
 
-    def test_direct_fake_doi_and_reprint_chapter_warn_with_cdp_hints(self, tmp_path: Path):
+    def test_direct_fake_doi_and_reprint_chapter_warn_and_suppress_magic_wand(self, tmp_path: Path):
         # Real WeCMELive fake MoCo pattern: institutional author + ref=0 + cited=3
         fake_direct = Paper(
             title="Momentum Contrast for Unsupervised Visual Representation Learning",

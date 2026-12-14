@@ -518,7 +518,7 @@ def apply_magic_wand_guard(
     """Suppress ``magic_wand_id`` when high-risk identity or authenticity conflicts exist.
 
     Keeps ``published_doi`` and ``verification_urls`` intact so users can still
-    verify the candidate via Chrome DevTools MCP before manual import.
+    verify the candidate on the official page before manual import.
     """
     if not identifiers.get("magic_wand_id"):
         return False

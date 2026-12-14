@@ -44,7 +44,7 @@ description: 用 paperx 单次或批量检索学术论文、下载全文、精�
 用 `resolve --json` 获取建条目所需字段，避免直接采用 `search` 的 DOI 和日期。`extra.abstract_dois` 只代表摘要中出现的 DOI。默认优先正式版，用户指定预印本时加 `--preprint`。
 
 1. 逐项检查 `entries[]`。有 `error` 的条目单独报告，区分未找到与上游故障。
-2. 若 `verification.needs_verification` 为真或 `verification.checks.cross_check_status` 为 `conflict`，使用可用的浏览器或网页工具打开 `verification.verification_urls`，根据 `verification.warnings[].hint` 核对官方页面中的出版信息。无法确认或仍有冲突时标注待核验，暂缓建条目。
+2. 若 `verification.needs_verification` 为真或 `verification.checks.cross_check_status` 为 `conflict`，打开 `verification.verification_urls` 中的官方页面，按 `verification.warnings[].hint` 核对出版信息。优先用智能体自带的浏览器（如侧边栏浏览器），也可通过 CDP（如 Chrome DevTools MCP）连接外部浏览器，或用其他能读取原页面的网页工具。无法确认或仍有冲突时标注待核验，暂缓建条目。
 3. `identifiers.magic_wand_id` 为空时，不要自行补入旧 ID 或未核实的 DOI。核验后使用 `zotero` 对象。只有用户要求写入文献库时才执行相应操作。
 
 字段含义见[定版结果](reference.md#resolve-输出详解)和[核验告警码](reference.md#核验告警码)。

@@ -528,7 +528,7 @@ def _render_resolve(payload: dict, output: Output) -> None:
         if ids.get("magic_wand_id"):
             mw_id = ids["magic_wand_id"]
         elif checks.get("magic_wand_suppressed"):
-            mw_id = "(suppressed - verify via CDP first)"
+            mw_id = "(suppressed - verify in a built-in browser or via CDP first)"
         else:
             mw_id = "(none - use structured zotero metadata)"
         mw_kind = f" ({ids['magic_wand_kind']})" if ids.get("magic_wand_kind") else ""
