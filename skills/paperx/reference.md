@@ -462,7 +462,7 @@ options:
 
 ## search 参数详解
 
-```bash
+```powershell
 paperx search "attention is all you need" -s arxiv,crossref -n 5
 paperx search "graph neural networks" --year 2020-2025 --fields title,venue,doi,year
 paperx search "transformer" --sort citations --min-citations 100
@@ -506,7 +506,7 @@ paperx search "graph learning" -s crossref --filter "type:journal-article,has-ab
 ]
 ```
 
-```bash
+```powershell
 paperx search-batch queries.json -o results.json
 ```
 

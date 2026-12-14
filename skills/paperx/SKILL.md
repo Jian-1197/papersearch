@@ -60,6 +60,6 @@ description: 用 paperx 单次或批量检索学术论文、下载全文、精�
 
 若 `paperx --version` 提示找不到命令，且用户未要求安装，提供下面的安装方式（需要 Python 3.11+；如需锁定特定版本可在仓库地址后追加 `@<tag>`）。
 
-```bash
+```powershell
 uv tool install "paperx[pdf] @ git+https://github.com/Jian-1197/papersearch.git"
 ```
